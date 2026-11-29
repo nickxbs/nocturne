@@ -1,0 +1,640 @@
+<script lang="ts">
+  import * as Dialog from "#lib/components/ui/dialog/index.js";
+  import { Button } from "#lib/components/ui/button/index.js";
+  import { Input } from "#lib/components/ui/input/index.js";
+  import { Label } from "#lib/components/ui/label/index.js";
+  import { Switch } from "#lib/components/ui/switch/index.js";
+  import { ReservoirReportKind } from "#lib/api/index.js";
+  import { createEntry } from "#lib/api/entries.remote.js";
+  import { remoteErrorMessage } from "#lib/api/remote-error.js";
+  import { getProfileSummary } from "#lib/api/generated/profiles.generated.remote.js";
+  import { create as createReservoirReport } from "#lib/api/generated/reservoirReports.generated.remote.js";
+  import { getRealtimeStore } from "#lib/stores/realtime-store.svelte.js";
+  import { timeStringToSeconds } from "#lib/utils/formatting.js";
+  import { toast } from "svelte-sonner";
+  import Calendar from "@lucide/svelte/icons/calendar";
+  import Check from "@lucide/svelte/icons/check";
+  import Droplet from "@lucide/svelte/icons/droplet";
+  import Loader2 from "@lucide/svelte/icons/loader-circle";
+  import Minus from "@lucide/svelte/icons/minus";
+  import Plus from "@lucide/svelte/icons/plus";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Save from "@lucide/svelte/icons/save";
+  import Syringe from "@lucide/svelte/icons/syringe";
+
+  interface Props {
+    open: boolean;
+    currentReservoir?: number | null;
+    onSaved?: () => void;
+  }
+
+  let {
+    open = $bindable(false),
+    currentReservoir = null,
+    onSaved,
+  }: Props = $props();
+
+  type BasalDrugCode = "GLA" | "DET" | "TOU" | "DEG";
+
+  const basalInsulinTypes: Array<{
+    code: BasalDrugCode;
+    label: string;
+    brand: string;
+    kinetics: string;
+  }> = [
+    { code: "GLA", label: "Glargine", brand: "Lantus", kinetics: "24h" },
+    { code: "DET", label: "Detemir", brand: "Levemir", kinetics: "16-24h" },
+    { code: "TOU", label: "Toujeo", brand: "Glargine U300", kinetics: "24-36h" },
+    { code: "DEG", label: "Degludec", brand: "Tresiba", kinetics: "42h" },
+  ];
+
+  const realtimeStore = getRealtimeStore();
+  const profileQuery = getProfileSummary(undefined);
+  const profileSummary = $derived(profileQuery.current);
+
+  let pumpEnabled = $state(true);
+  let pumpStateSynced = $state(false);
+  let togglingPump = $state(false);
+  let submitting = $state(false);
+  let savingReservoir = $state(false);
+
+  // MDI state (when pumpEnabled === false)
+  let selectedBasalDrug = $state<BasalDrugCode>("GLA");
+  let basalMdiUnits = $state(18);
+
+  // Pump Basal Profile state (when pumpEnabled === true)
+  let basalNight = $state(0.8);
+  let basalMorning = $state(0.8);
+  let basalAfternoon = $state(0.8);
+  let basalEvening = $state(0.8);
+  let basalInitialized = $state(false);
+
+  // Pump Reservoir state
+  let reservoirCapacity = $state<100 | 200 | 300>(200);
+
+  const activeProfileName = $derived.by(() => {
+    const settings = profileSummary?.therapySettings ?? [];
+    const def = settings.find((s) => s.isDefault) ?? settings[0];
+    return def?.profileName ?? "Default";
+  });
+
+  const activeBasalScheduleEntries = $derived.by(() => {
+    const schedule = (profileSummary?.basalSchedules ?? []).find(
+      (b) => b.profileName === activeProfileName,
+    );
+    return schedule?.entries ?? [];
+  });
+
+  const hasActivePumpSchedule = $derived(
+    activeBasalScheduleEntries.some((e) => typeof e.value === "number" && e.value > 0),
+  );
+
+  $effect(() => {
+    if (!open) {
+      pumpStateSynced = false;
+      basalInitialized = false;
+      submitting = false;
+      return;
+    }
+
+    if (profileSummary && !pumpStateSynced) {
+      pumpEnabled = hasActivePumpSchedule;
+      pumpStateSynced = true;
+    }
+
+    if (profileSummary && !basalInitialized) {
+      const entries = activeBasalScheduleEntries;
+      if (entries.some((e) => typeof e.value === "number" && e.value > 0)) {
+        const rateAt = (hour: number) => {
+          const targetSec = hour * 3600;
+          let current = entries[0]?.value ?? 0.8;
+          for (const e of entries) {
+            const sec =
+              e.timeAsSeconds ?? (e.time ? timeStringToSeconds(e.time) : 0);
+            if (sec <= targetSec && typeof e.value === "number") {
+              current = e.value;
+            }
+          }
+          return Number(current.toFixed(2));
+        };
+        basalMorning = rateAt(6);
+        basalAfternoon = rateAt(11);
+        basalEvening = rateAt(18);
+        basalNight = rateAt(23);
+      }
+      basalInitialized = true;
+    }
+  });
+
+  function stepValue(
+    current: number,
+    delta: number,
+    min: number,
+    max: number,
+    decimals: number,
+  ): number {
+    const factor = Math.pow(10, decimals);
+    const next = Math.round((current + delta) * factor) / factor;
+    return Math.max(min, Math.min(max, next));
+  }
+
+  function commonMeta() {
+    const now = new Date();
+    return {
+      timestamp: now,
+      utcOffset: -now.getTimezoneOffset(),
+      app: "nocturne-careportal",
+      dataSource: "manual",
+    };
+  }
+
+  async function setPumpActiveState(nextEnabled: boolean) {
+    if (togglingPump || submitting) return;
+    togglingPump = true;
+    pumpEnabled = nextEnabled;
+
+    try {
+      const meta = commonMeta();
+      if (nextEnabled) {
+        const morning = basalMorning > 0 ? basalMorning : 0.8;
+        const afternoon = basalAfternoon > 0 ? basalAfternoon : 0.8;
+        const evening = basalEvening > 0 ? basalEvening : 0.8;
+        const night = basalNight > 0 ? basalNight : 0.8;
+        await createEntry({
+          kind: "basalSchedule",
+          data: {
+            profileName: activeProfileName,
+            timestamp: meta.timestamp,
+            dataSource: "manual",
+            entries: [
+              { time: "00:00", timeAsSeconds: 0, value: night },
+              { time: "06:00", timeAsSeconds: 6 * 3600, value: morning },
+              { time: "11:00", timeAsSeconds: 11 * 3600, value: afternoon },
+              { time: "18:00", timeAsSeconds: 18 * 3600, value: evening },
+              { time: "23:00", timeAsSeconds: 23 * 3600, value: night },
+            ],
+          },
+        });
+        toast.success("Microinfusore attivato (Pump ON)");
+      } else {
+        await createEntry({
+          kind: "basalSchedule",
+          data: {
+            profileName: activeProfileName,
+            timestamp: meta.timestamp,
+            dataSource: "manual",
+            entries: [{ time: "00:00", timeAsSeconds: 0, value: 0 }],
+          },
+        });
+        toast.success("Microinfusore disattivato (Modalità Basali MDI)");
+      }
+      await profileQuery.refresh();
+      realtimeStore.noteTreatmentWrite();
+    } catch (err) {
+      toast.error(remoteErrorMessage(err, "Impossibile cambiare modalità microinfusore"));
+    } finally {
+      togglingPump = false;
+    }
+  }
+
+  async function handleRefillReservoir() {
+    if (savingReservoir) return;
+    savingReservoir = true;
+    try {
+      const meta = commonMeta();
+      await createReservoirReport({
+        units: reservoirCapacity,
+        kind: ReservoirReportKind.Fill,
+        timestamp: meta.timestamp,
+        utcOffset: meta.utcOffset,
+        app: meta.app,
+      });
+      realtimeStore.noteTreatmentWrite();
+      toast.success(`Serbatoio ricaricato (${reservoirCapacity} U)`);
+    } catch (err) {
+      toast.error(remoteErrorMessage(err, "Impossibile registrare ricarica serbatoio"));
+    } finally {
+      savingReservoir = false;
+    }
+  }
+
+  async function handlePrimarySave() {
+    if (submitting) return;
+    submitting = true;
+    const meta = commonMeta();
+
+    try {
+      if (pumpEnabled) {
+        await createEntry({
+          kind: "basalSchedule",
+          data: {
+            profileName: activeProfileName,
+            timestamp: meta.timestamp,
+            dataSource: "manual",
+            entries: [
+              { time: "00:00", timeAsSeconds: 0, value: basalNight },
+              { time: "06:00", timeAsSeconds: 6 * 3600, value: basalMorning },
+              { time: "11:00", timeAsSeconds: 11 * 3600, value: basalAfternoon },
+              { time: "18:00", timeAsSeconds: 18 * 3600, value: basalEvening },
+              { time: "23:00", timeAsSeconds: 23 * 3600, value: basalNight },
+            ],
+          },
+        });
+        await profileQuery.refresh();
+        realtimeStore.noteTreatmentWrite();
+        toast.success("Profilo basale aggiornato");
+      } else {
+        const noteText = `${selectedBasalDrug} ${basalMdiUnits}`;
+        await createEntry({
+          kind: "basalInjection",
+          data: {
+            ...meta,
+            units: basalMdiUnits,
+            notes: noteText,
+          },
+        });
+        await createEntry({
+          kind: "note",
+          data: {
+            ...meta,
+            text: noteText,
+            eventType: "Announcement",
+            isAnnouncement: true,
+          },
+        });
+        realtimeStore.noteTreatmentWrite();
+        toast.success(`Basale (${selectedBasalDrug} ${basalMdiUnits} U) registrata`);
+      }
+
+      open = false;
+      onSaved?.();
+    } catch (err) {
+      toast.error(remoteErrorMessage(err, "Impossibile salvare le impostazioni basali"));
+    } finally {
+      submitting = false;
+    }
+  }
+</script>
+
+<Dialog.Root bind:open>
+  <Dialog.Content class="max-w-lg p-0 overflow-hidden gap-0" showClose={false}>
+    <Dialog.Title class="sr-only">
+      {pumpEnabled ? "Pump Settings" : "Basal Settings"}
+    </Dialog.Title>
+
+    <!-- 1. TOP SECTION: PUMP ENABLED SWITCH -->
+    <div class="px-5 py-3.5 border-b bg-muted/30 flex items-center justify-between gap-3">
+      <div class="flex items-center gap-2.5">
+        <span
+          class="h-2.5 w-2.5 rounded-full {pumpEnabled
+            ? 'bg-emerald-500'
+            : 'bg-amber-500'}"
+        ></span>
+        <div>
+          <Label for="pump-enabled-switch" class="text-sm font-bold leading-tight cursor-pointer">
+            Pump
+          </Label>
+          <div class="text-xs text-muted-foreground">
+            {pumpEnabled
+              ? "Infusione basale continua a fasce orarie"
+              : "Iniezioni di insulina basale lenta (GLA / DET / TOU / DEG)"}
+          </div>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2 shrink-0">
+        {#if togglingPump}
+          <Loader2 class="size-3.5 animate-spin text-muted-foreground" />
+        {/if}
+        <span
+          class="font-mono text-xs font-semibold {pumpEnabled
+            ? 'text-emerald-600 dark:text-emerald-400'
+            : 'text-muted-foreground'}"
+        >
+          {pumpEnabled ? "ON" : "OFF"}
+        </span>
+        <Switch
+          id="pump-enabled-switch"
+          checked={pumpEnabled}
+          disabled={togglingPump}
+          onCheckedChange={(checked) => void setPumpActiveState(checked)}
+        />
+      </div>
+    </div>
+
+    <!-- 2. BODY CONTENT -->
+    <div class="p-5 space-y-4 max-h-[78vh] overflow-y-auto">
+      {#if !pumpEnabled}
+        <!-- ============================================== -->
+        <!-- PUMP OFF: 4 BASALI + QTA DA EROGARE            -->
+        <!-- ============================================== -->
+        <div class="rounded-xl border bg-muted/20 p-3.5 space-y-3">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-semibold flex items-center gap-1.5">
+              <Syringe class="size-3.5 text-primary" />
+              Seleziona Insulina Basale
+            </span>
+            <span class="font-mono text-xs text-muted-foreground">
+              Codice: <strong class="text-foreground">{selectedBasalDrug} {basalMdiUnits}</strong>
+            </span>
+          </div>
+
+          <!-- 4 Basal Insulin Cards -->
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {#each basalInsulinTypes as item (item.code)}
+              <button
+                type="button"
+                onclick={() => (selectedBasalDrug = item.code)}
+                class="rounded-xl border p-2.5 text-left transition-all {selectedBasalDrug ===
+                item.code
+                  ? 'border-primary bg-primary/10 ring-1 ring-primary'
+                  : 'bg-background hover:bg-accent'}"
+              >
+                <div class="flex items-center justify-between">
+                  <span class="font-mono text-xs font-black text-primary">{item.code}</span>
+                  <span class="font-mono text-[10px] text-muted-foreground">{item.kinetics}</span>
+                </div>
+                <div class="text-xs font-bold mt-1">{item.label}</div>
+                <div class="text-[11px] text-muted-foreground truncate">{item.brand}</div>
+              </button>
+            {/each}
+          </div>
+
+          <!-- Basal Units Stepper -->
+          <div class="pt-1 space-y-2">
+            <Label for="mdi-units" class="text-xs font-semibold">
+              Quantità da erogare (U)
+            </Label>
+
+            <div class="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                class="h-10 w-10 shrink-0"
+                onclick={() => (basalMdiUnits = stepValue(basalMdiUnits, -1, 1, 100, 0))}
+              >
+                <Minus class="size-4" />
+              </Button>
+
+              <div class="relative flex-1">
+                <Input
+                  id="mdi-units"
+                  type="number"
+                  min="1"
+                  max="100"
+                  step="1"
+                  class="text-center font-mono text-xl font-bold h-10"
+                  value={basalMdiUnits}
+                  oninput={(e) => {
+                    const parsed = parseInt((e.currentTarget as HTMLInputElement).value, 10);
+                    basalMdiUnits = Number.isNaN(parsed)
+                      ? 1
+                      : Math.max(1, Math.min(100, parsed));
+                  }}
+                />
+                <span class="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground font-mono">
+                  U
+                </span>
+              </div>
+
+              <Button
+                type="button"
+                variant="default"
+                size="icon"
+                class="h-10 w-10 shrink-0"
+                onclick={() => (basalMdiUnits = stepValue(basalMdiUnits, 1, 1, 100, 0))}
+              >
+                <Plus class="size-4" />
+              </Button>
+            </div>
+
+            <!-- Presets -->
+            <div class="grid grid-cols-4 gap-1.5">
+              {#each [10, 15, 20, 25] as preset (preset)}
+                <button
+                  type="button"
+                  onclick={() => (basalMdiUnits = preset)}
+                  class="py-1 rounded-lg border text-xs font-mono transition-colors {basalMdiUnits ===
+                  preset
+                    ? 'border-primary bg-primary/10 text-primary font-bold'
+                    : 'bg-background hover:bg-accent text-muted-foreground'}"
+                >
+                  {preset} U
+                </button>
+              {/each}
+            </div>
+          </div>
+        </div>
+      {:else}
+        <!-- ============================================== -->
+        <!-- PUMP ON: PROFILI BASALI + SERBATOIO            -->
+        <!-- ============================================== -->
+
+        <!-- 1. Basal Profile (4 time blocks) -->
+        <div class="rounded-xl border bg-muted/20 p-3.5 space-y-3">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-semibold flex items-center gap-1.5">
+              <Calendar class="size-3.5 text-primary" />
+              Profilo Basale ({activeProfileName})
+            </span>
+            <span class="font-mono text-xs text-muted-foreground">U/h</span>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2.5">
+            <!-- Morning 06-11 -->
+            <div class="rounded-lg border bg-background p-2.5 space-y-1.5">
+              <div class="text-[11px] font-medium text-muted-foreground">Mattina (06:00 - 11:00)</div>
+              <div class="flex items-center justify-between gap-1">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon"
+                  class="h-7 w-7"
+                  onclick={() => (basalMorning = stepValue(basalMorning, -0.05, 0, 20, 2))}
+                >
+                  <Minus class="size-3" />
+                </Button>
+                <span class="font-mono text-sm font-bold tabular-nums">
+                  {basalMorning.toFixed(2)}
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon"
+                  class="h-7 w-7"
+                  onclick={() => (basalMorning = stepValue(basalMorning, 0.05, 0, 20, 2))}
+                >
+                  <Plus class="size-3" />
+                </Button>
+              </div>
+            </div>
+
+            <!-- Afternoon 11-18 -->
+            <div class="rounded-lg border bg-background p-2.5 space-y-1.5">
+              <div class="text-[11px] font-medium text-muted-foreground">Pomeriggio (11:00 - 18:00)</div>
+              <div class="flex items-center justify-between gap-1">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon"
+                  class="h-7 w-7"
+                  onclick={() => (basalAfternoon = stepValue(basalAfternoon, -0.05, 0, 20, 2))}
+                >
+                  <Minus class="size-3" />
+                </Button>
+                <span class="font-mono text-sm font-bold tabular-nums">
+                  {basalAfternoon.toFixed(2)}
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon"
+                  class="h-7 w-7"
+                  onclick={() => (basalAfternoon = stepValue(basalAfternoon, 0.05, 0, 20, 2))}
+                >
+                  <Plus class="size-3" />
+                </Button>
+              </div>
+            </div>
+
+            <!-- Evening 18-23 -->
+            <div class="rounded-lg border bg-background p-2.5 space-y-1.5">
+              <div class="text-[11px] font-medium text-muted-foreground">Sera (18:00 - 23:00)</div>
+              <div class="flex items-center justify-between gap-1">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon"
+                  class="h-7 w-7"
+                  onclick={() => (basalEvening = stepValue(basalEvening, -0.05, 0, 20, 2))}
+                >
+                  <Minus class="size-3" />
+                </Button>
+                <span class="font-mono text-sm font-bold tabular-nums">
+                  {basalEvening.toFixed(2)}
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon"
+                  class="h-7 w-7"
+                  onclick={() => (basalEvening = stepValue(basalEvening, 0.05, 0, 20, 2))}
+                >
+                  <Plus class="size-3" />
+                </Button>
+              </div>
+            </div>
+
+            <!-- Night 23-06 -->
+            <div class="rounded-lg border bg-background p-2.5 space-y-1.5">
+              <div class="text-[11px] font-medium text-muted-foreground">Notte (23:00 - 06:00)</div>
+              <div class="flex items-center justify-between gap-1">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon"
+                  class="h-7 w-7"
+                  onclick={() => (basalNight = stepValue(basalNight, -0.05, 0, 20, 2))}
+                >
+                  <Minus class="size-3" />
+                </Button>
+                <span class="font-mono text-sm font-bold tabular-nums">
+                  {basalNight.toFixed(2)}
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon"
+                  class="h-7 w-7"
+                  onclick={() => (basalNight = stepValue(basalNight, 0.05, 0, 20, 2))}
+                >
+                  <Plus class="size-3" />
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 2. Reservoir (Serbatoio) -->
+        <div class="rounded-xl border bg-muted/20 p-3.5 space-y-2.5">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-semibold flex items-center gap-1.5">
+              <Droplet class="size-3.5 text-primary" />
+              Serbatoio Insulina
+            </span>
+            <span class="font-mono text-xs">
+              Livello attuale:
+              <strong>
+                {currentReservoir != null ? `${currentReservoir.toFixed(0)} U` : "N/D"}
+              </strong>
+            </span>
+          </div>
+
+          <div class="flex items-center justify-between gap-2">
+            <div class="grid grid-cols-3 gap-1.5 flex-1">
+              {#each [100, 200, 300] as const as cap (cap)}
+                <button
+                  type="button"
+                  onclick={() => (reservoirCapacity = cap)}
+                  class="py-1.5 rounded-lg border text-xs font-mono transition-colors {reservoirCapacity ===
+                  cap
+                    ? 'border-primary bg-primary/10 text-primary font-bold'
+                    : 'bg-background hover:bg-accent text-muted-foreground'}"
+                >
+                  {cap} U
+                </button>
+              {/each}
+            </div>
+
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              class="h-8 px-3 text-xs font-semibold shrink-0"
+              disabled={savingReservoir}
+              onclick={() => void handleRefillReservoir()}
+            >
+              {#if savingReservoir}
+                <Loader2 class="mr-1.5 size-3.5 animate-spin" />
+              {:else}
+                <RefreshCw class="mr-1.5 size-3.5" />
+              {/if}
+              Ricarica {reservoirCapacity} U
+            </Button>
+          </div>
+        </div>
+      {/if}
+    </div>
+
+    <!-- 3. FOOTER -->
+    <Dialog.Footer class="px-5 py-3.5 border-t bg-muted/30 flex items-center justify-between gap-2">
+      <Button
+        type="button"
+        variant="outline"
+        disabled={submitting}
+        onclick={() => (open = false)}
+      >
+        Chiudi
+      </Button>
+
+      <Button
+        type="button"
+        disabled={submitting}
+        onclick={() => void handlePrimarySave()}
+        class="min-w-44"
+      >
+        {#if submitting}
+          <Loader2 class="mr-2 h-4 w-4 animate-spin" />
+          Salvataggio...
+        {:else if pumpEnabled}
+          <Save class="mr-1.5 h-4 w-4" />
+          Salva Profilo Basale
+        {:else}
+          <Check class="mr-1.5 h-4 w-4" />
+          Eroga {selectedBasalDrug} {basalMdiUnits} U
+        {/if}
+      </Button>
+    </Dialog.Footer>
+  </Dialog.Content>
+</Dialog.Root>

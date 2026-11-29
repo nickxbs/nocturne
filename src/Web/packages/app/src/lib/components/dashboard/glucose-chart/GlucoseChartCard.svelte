@@ -9,7 +9,10 @@
     CardTitle,
   } from "#lib/components/ui/card/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
-  import Plus from "@lucide/svelte/icons/plus";
+  import Cpu from "@lucide/svelte/icons/cpu";
+  import Syringe from "@lucide/svelte/icons/syringe";
+  import Utensils from "@lucide/svelte/icons/utensils";
+  import { getProfileSummary } from "#lib/api/generated/profiles.generated.remote.js";
   import { Badge } from "#lib/components/ui/badge/index.js";
   import { IsMobile } from "#lib/hooks/is-mobile.svelte.js";
   import { getRealtimeStore } from "#lib/stores/realtime-store.svelte.js";
@@ -267,12 +270,35 @@
     ],
   );
 
-  const careportalDialog = lazyComponent(
-    () => import("#lib/components/careportal/CareportalPumpDialog.svelte"),
+  const carbsBolusDialog = lazyComponent(
+    () => import("#lib/components/careportal/CarbsBolusDialog.svelte"),
   );
 
-  function openCareportalDialog() {
-    careportalDialog.open = true;
+  function openCarbsBolusDialog() {
+    carbsBolusDialog.open = true;
+  }
+
+  const profileSummaryQuery = getProfileSummary(undefined);
+  const pumpEnabled = $derived.by(() => {
+    const summary = profileSummaryQuery.current;
+    if (!summary) return true;
+    const settings = summary.therapySettings ?? [];
+    const def = settings.find((s) => s.isDefault) ?? settings[0];
+    const activeProfileName = def?.profileName ?? "Default";
+    const schedule = (summary.basalSchedules ?? []).find(
+      (b) => b.profileName === activeProfileName,
+    );
+    return (schedule?.entries ?? []).some(
+      (e) => typeof e.value === "number" && e.value > 0,
+    );
+  });
+
+  const pumpBasalsDialog = lazyComponent(
+    () => import("#lib/components/careportal/PumpBasalsDialog.svelte"),
+  );
+
+  function openPumpBasalsDialog() {
+    pumpBasalsDialog.open = true;
   }
 
   const glucoseInspectionDialog = lazyComponent(
@@ -309,13 +335,38 @@
           variant="default"
           size="xs"
           class="h-7 gap-1 text-xs font-medium"
-          onclick={openCareportalDialog}
-          aria-label="Open Careportal"
-          title="Open Careportal"
-          data-testid="open-careportal-btn"
+          onclick={openCarbsBolusDialog}
+          aria-label="Open Carbs & Bolus"
+          title="Carbs & Bolus"
+          data-testid="open-carbs-bolus-btn"
         >
-          <Plus class="size-3" />
-          <span>Careportal</span>
+          <Utensils class="size-3" />
+          <span>Carbs & Bolus</span>
+        </Button>
+
+        <Button
+          variant="outline"
+          size="xs"
+          class="h-7 gap-1 text-xs font-medium"
+          onclick={openPumpBasalsDialog}
+          aria-label={pumpEnabled ? "Open Pump" : "Open Basal"}
+          title={pumpEnabled ? "Pump" : "Basal"}
+          data-testid="open-pump-basals-btn"
+        >
+          <Syringe class="size-3" />
+          <span>{pumpEnabled ? "Pump" : "Basal"}</span>
+        </Button>
+
+        <Button
+          variant="outline"
+          size="xs"
+          class="h-7 gap-1 text-xs font-medium"
+          aria-label="Open CGM Sensor"
+          title="CGM Sensor"
+          data-testid="open-cgm-sensor-btn"
+        >
+          <Cpu class="size-3" />
+          <span>CGM Sensor</span>
         </Button>
       </div>
 
@@ -437,10 +488,15 @@
   {/if}
 </div>
 
-<!-- Careportal Pump Dialog -->
-{#if careportalDialog.component}
-  <careportalDialog.component
-    bind:open={careportalDialog.open}
+<!-- Carbs & Bolus Dialog -->
+{#if carbsBolusDialog.component}
+  <carbsBolusDialog.component bind:open={carbsBolusDialog.open} />
+{/if}
+
+<!-- Pump / Basals Dialog -->
+{#if pumpBasalsDialog.component}
+  <pumpBasalsDialog.component
+    bind:open={pumpBasalsDialog.open}
     currentReservoir={realtimeStore.currentReservoir}
   />
 {/if}

@@ -36,6 +36,8 @@ public class CgmSimController : ControllerBase, IWriteScopedController
     private readonly ITempBasalRepository _tempBasalRepository;
     private readonly ICarbIntakeRepository _carbIntakeRepository;
     private readonly ITargetRangeResolver _targetRangeResolver;
+    private readonly ISensitivityResolver _sensitivityResolver;
+    private readonly ICarbRatioResolver _carbRatioResolver;
     private readonly IPatientRecordRepository _patientRecordRepository;
     private readonly IBodyWeightService _bodyWeightService;
 
@@ -48,6 +50,8 @@ public class CgmSimController : ControllerBase, IWriteScopedController
         ITempBasalRepository tempBasalRepository,
         ICarbIntakeRepository carbIntakeRepository,
         ITargetRangeResolver targetRangeResolver,
+        ISensitivityResolver sensitivityResolver,
+        ICarbRatioResolver carbRatioResolver,
         IPatientRecordRepository patientRecordRepository,
         IBodyWeightService bodyWeightService)
     {
@@ -59,6 +63,8 @@ public class CgmSimController : ControllerBase, IWriteScopedController
         _tempBasalRepository = tempBasalRepository;
         _carbIntakeRepository = carbIntakeRepository;
         _targetRangeResolver = targetRangeResolver;
+        _sensitivityResolver = sensitivityResolver;
+        _carbRatioResolver = carbRatioResolver;
         _patientRecordRepository = patientRecordRepository;
         _bodyWeightService = bodyWeightService;
     }
@@ -359,9 +365,12 @@ public class CgmSimController : ControllerBase, IWriteScopedController
         await using var db = await _contextFactory.CreateAsync(ct);
         var entity = await GetOrCreateSettingsAsync(db, ct);
 
-        var isf = entity.Isf > 0 ? entity.Isf : 50.0;
-        var cr = entity.Cr > 0 ? entity.Cr : 10.0;
         var nowMills = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var profileIsf = await _sensitivityResolver.GetSensitivityAsync(nowMills, null, ct);
+        var profileCr = await _carbRatioResolver.GetCarbRatioAsync(nowMills, null, ct);
+
+        var isf = profileIsf > 0 ? profileIsf : (entity.Isf > 0 ? entity.Isf : 50.0);
+        var cr = profileCr > 0 ? profileCr : (entity.Cr > 0 ? entity.Cr : 10.0);
         var entries = (await _entryService.GetEntriesAsync("sgv", 1, 0, ct)).ToList();
         var currentEntry = entries.FirstOrDefault();
         double? currentBg = currentEntry is not null && (nowMills - currentEntry.Mills) <= 30 * 60 * 1000L

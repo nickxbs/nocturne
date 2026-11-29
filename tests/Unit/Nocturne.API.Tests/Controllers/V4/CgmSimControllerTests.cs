@@ -411,6 +411,16 @@ public class CgmSimControllerTests
             .Setup(r => r.GetBGTargetRangeAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((Low: 70.0, High: 130.0));
 
+        var sensitivityMock = new Mock<ISensitivityResolver>();
+        sensitivityMock
+            .Setup(r => r.GetSensitivityAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(0.0);
+
+        var carbRatioMock = new Mock<ICarbRatioResolver>();
+        carbRatioMock
+            .Setup(r => r.GetCarbRatioAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(0.0);
+
         var patientRecordMock = new Mock<IPatientRecordRepository>();
         patientRecordMock
             .Setup(r => r.GetAsync(It.IsAny<CancellationToken>()))
@@ -430,6 +440,8 @@ public class CgmSimControllerTests
             tempBasalRepository ?? tempBasalRepoMock.Object,
             carbIntakeRepository ?? carbIntakeRepoMock.Object,
             targetRangeResolver ?? targetRangeMock.Object,
+            sensitivityMock.Object,
+            carbRatioMock.Object,
             patientRecordRepository ?? patientRecordMock.Object,
             bodyWeightService ?? bodyWeightMock.Object);
 
