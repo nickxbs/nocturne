@@ -516,9 +516,9 @@
               </div>
               <Button
                 type="button"
-                variant="outline"
+                variant="default"
                 size="xs"
-                class="h-7 gap-1 text-xs"
+                class="h-7 gap-1 text-xs font-semibold"
                 onclick={openRatiosEditor}
               >
                 <SlidersHorizontal class="size-3" />

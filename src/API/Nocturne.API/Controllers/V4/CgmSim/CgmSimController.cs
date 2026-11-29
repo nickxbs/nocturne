@@ -35,6 +35,7 @@ public class CgmSimController : ControllerBase, IWriteScopedController
     private readonly IBolusRepository _bolusRepository;
     private readonly ITempBasalRepository _tempBasalRepository;
     private readonly ICarbIntakeRepository _carbIntakeRepository;
+    private readonly IDeviceEventRepository _deviceEventRepository;
     private readonly ITargetRangeResolver _targetRangeResolver;
     private readonly ISensitivityResolver _sensitivityResolver;
     private readonly ICarbRatioResolver _carbRatioResolver;
@@ -49,6 +50,7 @@ public class CgmSimController : ControllerBase, IWriteScopedController
         IBolusRepository bolusRepository,
         ITempBasalRepository tempBasalRepository,
         ICarbIntakeRepository carbIntakeRepository,
+        IDeviceEventRepository deviceEventRepository,
         ITargetRangeResolver targetRangeResolver,
         ISensitivityResolver sensitivityResolver,
         ICarbRatioResolver carbRatioResolver,
@@ -62,6 +64,7 @@ public class CgmSimController : ControllerBase, IWriteScopedController
         _bolusRepository = bolusRepository;
         _tempBasalRepository = tempBasalRepository;
         _carbIntakeRepository = carbIntakeRepository;
+        _deviceEventRepository = deviceEventRepository;
         _targetRangeResolver = targetRangeResolver;
         _sensitivityResolver = sensitivityResolver;
         _carbRatioResolver = carbRatioResolver;
@@ -579,6 +582,25 @@ public class CgmSimController : ControllerBase, IWriteScopedController
         }).ToArray();
 
         await _entryService.CreateEntriesAsync(kickstartEntries, Nocturne.Core.Contracts.V4.WriteOrigin.Live, ct);
+
+        var latestSensor = await _deviceEventRepository.GetLatestByEventTypesAsync(
+            [Nocturne.Core.Models.V4.DeviceEventType.SensorStart, Nocturne.Core.Models.V4.DeviceEventType.SensorChange],
+            null,
+            ct);
+        if (latestSensor is null)
+        {
+            await _deviceEventRepository.CreateAsync(
+                new Nocturne.Core.Models.V4.DeviceEvent
+                {
+                    Timestamp = now.AddMinutes(-35).UtcDateTime,
+                    EventType = Nocturne.Core.Models.V4.DeviceEventType.SensorStart,
+                    Notes = "Initial CGM Sensor Start (10d)",
+                    App = "cgmsim",
+                    DataSource = "cgmsim",
+                },
+                Nocturne.Core.Contracts.V4.WriteOrigin.Live,
+                ct);
+        }
 
         return Ok(kickstartEntries);
     }

@@ -396,6 +396,8 @@ public class CgmSimControllerTests
             .Setup(r => r.GetAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(Array.Empty<CarbIntake>());
 
+        var deviceEventRepoMock = new Mock<IDeviceEventRepository>();
+
         var iobCalcMock = new Mock<IIobCalculator>();
         iobCalcMock
             .Setup(c => c.CalculateTotalAsync(It.IsAny<List<Bolus>>(), It.IsAny<List<TempBasal>?>(), It.IsAny<long>(), It.IsAny<long?>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
@@ -439,6 +441,7 @@ public class CgmSimControllerTests
             bolusRepository ?? bolusRepoMock.Object,
             tempBasalRepository ?? tempBasalRepoMock.Object,
             carbIntakeRepository ?? carbIntakeRepoMock.Object,
+            deviceEventRepoMock.Object,
             targetRangeResolver ?? targetRangeMock.Object,
             sensitivityMock.Object,
             carbRatioMock.Object,

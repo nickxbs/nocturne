@@ -589,7 +589,7 @@
 
             <Button
               type="button"
-              variant="outline"
+              variant="default"
               size="xs"
               class="h-8 px-3 text-xs font-semibold shrink-0"
               disabled={savingReservoir}

@@ -309,7 +309,7 @@ export class NocturneApiClient {
     try {
       const query = encodeURIComponent(sinceIso);
       const res = await fetch(
-        `${this.config.apiUrl}/api/v1/treatments?find[created_at][$gte]=${query}&count=50`,
+        `${this.config.apiUrl}/api/v1/treatments?find[created_at][$gte]=${query}&count=100`,
         {
           headers: await this.getHeaders(tenantSlug),
           signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -326,6 +326,74 @@ export class NocturneApiClient {
       console.error(`[${tenantSlug}] Failed to fetch treatments:`, formatError(err));
       return [];
     }
+  }
+
+  /**
+   * Fetches the most recent CGM sensor start or change timestamp (in Unix ms), if any.
+   */
+  async getLatestSensorTimestamp(tenantSlug: string): Promise<number | null> {
+    try {
+      const res = await fetch(
+        `${this.config.apiUrl}/api/v4/device-events?limit=50`,
+        {
+          headers: await this.getHeaders(tenantSlug),
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        }
+      );
+
+      if (res.ok) {
+        const payload = await parseJson<{
+          data?: Array<{ eventType?: string; timestamp?: string; mills?: number }>;
+        }>(res);
+        const events = payload?.data ?? [];
+        let latestMs: number | null = null;
+        for (const ev of events) {
+          const type = (ev.eventType || "").toLowerCase();
+          if (type === "sensorstart" || type === "sensorchange" || type === "sensor start" || type === "sensor change") {
+            const ts =
+              typeof ev.mills === "number" && ev.mills > 0
+                ? ev.mills
+                : ev.timestamp
+                  ? new Date(ev.timestamp).getTime()
+                  : 0;
+            if (ts > 0 && (latestMs === null || ts > latestMs)) {
+              latestMs = ts;
+            }
+          }
+        }
+        return latestMs;
+      }
+    } catch {
+      // Fallback to v1 treatments below
+    }
+
+    try {
+      const res = await fetch(
+        `${this.config.apiUrl}/api/v1/treatments?count=100`,
+        {
+          headers: await this.getHeaders(tenantSlug),
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        }
+      );
+      if (res.ok) {
+        const list = await parseJson<Treatment[]>(res);
+        let latestMs: number | null = null;
+        for (const t of list) {
+          const type = (t.eventType || "").toLowerCase();
+          if (type === "sensor start" || type === "sensor change" || type === "sensorstart" || type === "sensorchange") {
+            const ts = t.mills || t.date || (t.created_at ? new Date(t.created_at).getTime() : 0);
+            if (ts > 0 && (latestMs === null || ts > latestMs)) {
+              latestMs = ts;
+            }
+          }
+        }
+        return latestMs;
+      }
+    } catch (err) {
+      console.warn(`[${tenantSlug}] Failed to fetch latest sensor event:`, formatError(err));
+    }
+
+    return null;
   }
 
   /**

@@ -108,6 +108,28 @@ async function main() {
             }
           }
 
+          // Check CGM Sensor lifecycle: 30-minute warm-up after change, and 10-day maximum lifespan
+          const SENSOR_WARMUP_MS = 30 * 60 * 1000;
+          const SENSOR_LIFESPAN_MS = 10 * 24 * 60 * 60 * 1000;
+          const latestSensorTs = await apiClient.getLatestSensorTimestamp(tenant.slug);
+          if (latestSensorTs !== null && latestSensorTs > 0) {
+            const sensorAgeMs = now.getTime() - latestSensorTs;
+            if (sensorAgeMs >= 0 && sensorAgeMs < SENSOR_WARMUP_MS) {
+              const remMin = Math.ceil((SENSOR_WARMUP_MS - sensorAgeMs) / 60000);
+              console.log(
+                `  [${tenant.slug}] Skipping simulation: CGM sensor is in 30-minute warm-up (${remMin} min remaining).`
+              );
+              continue;
+            }
+            if (sensorAgeMs > SENSOR_LIFESPAN_MS) {
+              const ageDays = (sensorAgeMs / (24 * 60 * 60 * 1000)).toFixed(1);
+              console.log(
+                `  [${tenant.slug}] Skipping simulation: CGM sensor expired (${ageDays} days old > 10 days limit). Replace sensor to resume.`
+              );
+              continue;
+            }
+          }
+
           // === LOG INPUTS ===
           console.log(`\n  ┌── [${tenant.slug}] SIMULATOR INPUTS ──────────────────────────────────────────`);
           console.log(`  │ Target Time:       ${now.toISOString()} (mills: ${now.getTime()})`);

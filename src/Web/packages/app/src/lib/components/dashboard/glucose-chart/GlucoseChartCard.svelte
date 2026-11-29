@@ -301,6 +301,14 @@
     pumpBasalsDialog.open = true;
   }
 
+  const cgmSensorDialog = lazyComponent(
+    () => import("#lib/components/careportal/CgmSensorDialog.svelte"),
+  );
+
+  function openCgmSensorDialog() {
+    cgmSensorDialog.open = true;
+  }
+
   const glucoseInspectionDialog = lazyComponent(
     () => import("./dialogs/GlucoseInspectionDialog.svelte"),
   );
@@ -361,6 +369,7 @@
           variant="outline"
           size="xs"
           class="h-7 gap-1 text-xs font-medium"
+          onclick={openCgmSensorDialog}
           aria-label="Open CGM Sensor"
           title="CGM Sensor"
           data-testid="open-cgm-sensor-btn"
@@ -499,6 +508,11 @@
     bind:open={pumpBasalsDialog.open}
     currentReservoir={realtimeStore.currentReservoir}
   />
+{/if}
+
+<!-- CGM Sensor Dialog -->
+{#if cgmSensorDialog.component}
+  <cgmSensorDialog.component bind:open={cgmSensorDialog.open} />
 {/if}
 
 <!-- The picker step of point inspection, marker disambiguation, and the entry editor. -->
