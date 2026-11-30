@@ -327,10 +327,9 @@
 
 {#snippet chartBody()}
   {#if !nightscout}
-    <CardHeader class="pb-2 px-1 @2xl/chart-card:px-6">
+    <CardHeader class="pb-2 px-1 @2xl/chart-card:px-6 space-y-2">
       <div class="flex items-center justify-between flex-wrap gap-2">
-      <div class="flex items-center gap-2">
-        <CardTitle class="flex items-center gap-2">
+        <CardTitle class="flex items-center gap-2 whitespace-nowrap">
           Blood glucose
           {#if displayDemoMode}
             <Badge variant="demo">
@@ -339,64 +338,65 @@
           {/if}
         </CardTitle>
 
+        <!-- Until the prediction status says there is nothing to show, this slot holds the
+             controls' space whether or not they render, so the plot does not move when the status
+             arrives: min-h-8 is the segmented xs toggle's height (h-7 items in a p-0.5 track), and
+             below @lg the controls do not fit beside the title, so the slot takes its own line. -->
+        <div
+          data-testid="prediction-controls"
+          class="flex items-center gap-2 print:hidden {reservePredictionControls
+            ? 'min-h-8 basis-full @lg:basis-auto'
+            : ''}"
+        >
+          <PredictionSettings
+            showPredictions={effectiveShowPredictions}
+            predictionMode={predictionModeValue}
+            onPredictionModeChange={handlePredictionModeChange}
+          />
+        </div>
+      </div>
+
+      <div class="grid grid-cols-3 @lg:flex @lg:items-center gap-1.5 print:hidden">
         <Button
           variant="default"
           size="xs"
-          class="h-7 gap-1 text-xs font-medium"
+          class="h-8 @lg:h-7 w-full @lg:w-auto gap-1 text-xs font-semibold justify-center bg-amber-500 hover:bg-amber-600 text-white border-transparent shadow-xs"
           onclick={openCarbsBolusDialog}
           aria-label="Open Carbs & Bolus"
           title="Carbs & Bolus"
           data-testid="open-carbs-bolus-btn"
         >
-          <Utensils class="size-3" />
-          <span>Carbs & Bolus</span>
+          <Utensils class="size-3 shrink-0" />
+          <span class="truncate">Carbs & Bolus</span>
         </Button>
 
         <Button
-          variant="outline"
+          variant="default"
           size="xs"
-          class="h-7 gap-1 text-xs font-medium"
+          class="h-8 @lg:h-7 w-full @lg:w-auto gap-1 text-xs font-semibold justify-center bg-sky-600 hover:bg-sky-700 text-white border-transparent shadow-xs"
           onclick={openPumpBasalsDialog}
           aria-label={pumpEnabled ? "Open Pump" : "Open Basal"}
           title={pumpEnabled ? "Pump" : "Basal"}
           data-testid="open-pump-basals-btn"
         >
-          <Syringe class="size-3" />
-          <span>{pumpEnabled ? "Pump" : "Basal"}</span>
+          <Syringe class="size-3 shrink-0" />
+          <span class="truncate">{pumpEnabled ? "Pump" : "Basal"}</span>
         </Button>
 
         <Button
-          variant="outline"
+          variant="default"
           size="xs"
-          class="h-7 gap-1 text-xs font-medium"
+          class="h-8 @lg:h-7 w-full @lg:w-auto gap-1 text-xs font-semibold justify-center bg-emerald-600 hover:bg-emerald-700 text-white border-transparent shadow-xs"
           onclick={openCgmSensorDialog}
           aria-label="Open CGM Sensor"
           title="CGM Sensor"
           data-testid="open-cgm-sensor-btn"
         >
-          <Cpu class="size-3" />
-          <span>CGM Sensor</span>
+          <Cpu class="size-3 shrink-0" />
+          <span class="truncate">CGM Sensor</span>
         </Button>
       </div>
-
-      <!-- Until the prediction status says there is nothing to show, this slot holds the
-           controls' space whether or not they render, so the plot does not move when the status
-           arrives: min-h-8 is the segmented xs toggle's height (h-7 items in a p-0.5 track), and
-           below @lg the controls do not fit beside the title, so the slot takes its own line. -->
-      <div
-        data-testid="prediction-controls"
-        class="flex items-center gap-2 print:hidden {reservePredictionControls
-          ? 'min-h-8 basis-full @lg:basis-auto'
-          : ''}"
-      >
-        <PredictionSettings
-          showPredictions={effectiveShowPredictions}
-          predictionMode={predictionModeValue}
-          onPredictionModeChange={handlePredictionModeChange}
-        />
-      </div>
-    </div>
-  </CardHeader>
+    </CardHeader>
   {/if}
 
   <!-- The bare plot reaches into the page's gutter only while <main> is phone-width, where
