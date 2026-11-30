@@ -126,7 +126,7 @@
       await createEntry({
         kind: "deviceEvent",
         data: {
-          timestamp: now,
+          timestamp: now.toISOString(),
           utcOffset: -now.getTimezoneOffset(),
           app: "nocturne-careportal",
           dataSource: "manual",

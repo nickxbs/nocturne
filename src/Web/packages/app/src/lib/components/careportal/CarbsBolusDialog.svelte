@@ -146,7 +146,7 @@
   function commonMeta() {
     const now = new Date();
     return {
-      timestamp: now,
+      timestamp: now.toISOString(),
       utcOffset: -now.getTimezoneOffset(),
       app: "nocturne-careportal",
       dataSource: "manual",
