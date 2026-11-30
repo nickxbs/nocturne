@@ -584,7 +584,7 @@ public class CgmSimController : ControllerBase, IWriteScopedController
         await _entryService.CreateEntriesAsync(kickstartEntries, Nocturne.Core.Contracts.V4.WriteOrigin.Live, ct);
 
         var latestSensor = await _deviceEventRepository.GetLatestByEventTypesAsync(
-            [Nocturne.Core.Models.V4.DeviceEventType.SensorStart, Nocturne.Core.Models.V4.DeviceEventType.SensorChange],
+            [DeviceEventType.SensorStart, DeviceEventType.SensorChange],
             null,
             ct);
         if (latestSensor is null)
@@ -593,7 +593,7 @@ public class CgmSimController : ControllerBase, IWriteScopedController
                 new Nocturne.Core.Models.V4.DeviceEvent
                 {
                     Timestamp = now.AddMinutes(-35).UtcDateTime,
-                    EventType = Nocturne.Core.Models.V4.DeviceEventType.SensorStart,
+                    EventType = DeviceEventType.SensorStart,
                     Notes = "Initial CGM Sensor Start (10d)",
                     App = "cgmsim",
                     DataSource = "cgmsim",
