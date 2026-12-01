@@ -41,6 +41,7 @@ public class CgmSimController : ControllerBase, IWriteScopedController
     private readonly ICarbRatioResolver _carbRatioResolver;
     private readonly IPatientRecordRepository _patientRecordRepository;
     private readonly IBodyWeightService _bodyWeightService;
+    private readonly IPumpSnapshotRepository? _pumpSnapshotRepository;
 
     public CgmSimController(
         INocturneDbContextFactory contextFactory,
@@ -55,7 +56,8 @@ public class CgmSimController : ControllerBase, IWriteScopedController
         ISensitivityResolver sensitivityResolver,
         ICarbRatioResolver carbRatioResolver,
         IPatientRecordRepository patientRecordRepository,
-        IBodyWeightService bodyWeightService)
+        IBodyWeightService bodyWeightService,
+        IPumpSnapshotRepository? pumpSnapshotRepository = null)
     {
         _contextFactory = contextFactory;
         _entryService = entryService;
@@ -70,6 +72,7 @@ public class CgmSimController : ControllerBase, IWriteScopedController
         _carbRatioResolver = carbRatioResolver;
         _patientRecordRepository = patientRecordRepository;
         _bodyWeightService = bodyWeightService;
+        _pumpSnapshotRepository = pumpSnapshotRepository;
     }
 
     [HttpGet("subject")]
@@ -600,6 +603,25 @@ public class CgmSimController : ControllerBase, IWriteScopedController
                 },
                 Nocturne.Core.Contracts.V4.WriteOrigin.Live,
                 ct);
+        }
+
+        if (_pumpSnapshotRepository is not null)
+        {
+            var latestPump = await _pumpSnapshotRepository.GetLatestAsync(null, ct);
+            if (latestPump is null)
+            {
+                await _pumpSnapshotRepository.CreateAsync(
+                    new Nocturne.Core.Models.V4.PumpSnapshot
+                    {
+                        Timestamp = now.AddMinutes(-35).UtcDateTime,
+                        Reservoir = 200.0,
+                        Device = "cgmsim-pump",
+                        App = "cgmsim",
+                        DataSource = "cgmsim",
+                    },
+                    Nocturne.Core.Contracts.V4.WriteOrigin.Live,
+                    ct);
+            }
         }
 
         return Ok(kickstartEntries);

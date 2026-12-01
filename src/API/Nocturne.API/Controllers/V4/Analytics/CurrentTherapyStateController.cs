@@ -5,6 +5,7 @@ using Nocturne.API.Attributes;
 using Nocturne.API.Authorization;
 using Nocturne.API.Extensions;
 using Nocturne.API.Services.ChartData;
+using Nocturne.API.Services.Devices;
 using Nocturne.Core.Contracts.Glucose;
 using Nocturne.Core.Contracts.Profiles.Resolvers;
 using Nocturne.Core.Contracts.V4.Repositories;
@@ -29,19 +30,22 @@ public class CurrentTherapyStateController : ControllerBase
     private readonly IPumpSnapshotRepository _pumpSnapshotRepository;
     private readonly ITherapySettingsResolver _therapySettingsResolver;
     private readonly ITargetRangeResolver _targetRangeResolver;
+    private readonly IReservoirEstimationService? _reservoirEstimation;
 
     public CurrentTherapyStateController(
         IStateSpanService stateSpanService,
         ISensitivityResolver sensitivityResolver,
         IPumpSnapshotRepository pumpSnapshotRepository,
         ITherapySettingsResolver therapySettingsResolver,
-        ITargetRangeResolver targetRangeResolver)
+        ITargetRangeResolver targetRangeResolver,
+        IReservoirEstimationService? reservoirEstimation = null)
     {
         _stateSpanService = stateSpanService;
         _sensitivityResolver = sensitivityResolver;
         _pumpSnapshotRepository = pumpSnapshotRepository;
         _therapySettingsResolver = therapySettingsResolver;
         _targetRangeResolver = targetRangeResolver;
+        _reservoirEstimation = reservoirEstimation;
     }
 
     /// <summary>
@@ -58,6 +62,12 @@ public class CurrentTherapyStateController : ControllerBase
         var pumpMode = await _stateSpanService.GetCurrentPumpModeAsync(cancellationToken);
         var sensitivityPercent = await _sensitivityResolver.GetCurrentSensitivityPercentAsync(cancellationToken);
         var latestPump = await _pumpSnapshotRepository.GetLatestAsync(asOf: null, cancellationToken);
+        var reservoirEstimate = _reservoirEstimation is not null
+            ? await _reservoirEstimation.GetEstimateAsync(asOf: null, cancellationToken)
+            : null;
+        var reservoir = reservoirEstimate is not null
+            ? (double)reservoirEstimate.Units
+            : latestPump?.Reservoir;
         var thresholds = await ChartThresholdsBuilder.BuildAsync(
             _targetRangeResolver,
             await _therapySettingsResolver.HasDataAsync(cancellationToken),
@@ -68,7 +78,7 @@ public class CurrentTherapyStateController : ControllerBase
             {
                 CurrentPumpMode = pumpMode,
                 SensitivityPercent = sensitivityPercent,
-                Reservoir = latestPump?.Reservoir,
+                Reservoir = reservoir,
                 PumpBatteryPercent = latestPump?.BatteryPercent,
                 PumpBatteryVoltage = latestPump?.BatteryVoltage,
                 LinkBatteryVoltage = LinkBatteryVoltage(latestPump),

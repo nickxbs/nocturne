@@ -71,6 +71,9 @@
 
   // Pump Reservoir state
   let reservoirCapacity = $state<100 | 200 | 300>(200);
+  const displayReservoir = $derived(
+    realtimeStore.currentReservoir ?? currentReservoir,
+  );
 
   const activeProfileName = $derived.by(() => {
     const settings = profileSummary?.therapySettings ?? [];
@@ -95,6 +98,10 @@
       basalInitialized = false;
       submitting = false;
       return;
+    }
+
+    if (!pumpStateSynced) {
+      void realtimeStore.refreshCurrentTherapyState();
     }
 
     if (profileSummary && !pumpStateSynced) {
@@ -175,6 +182,18 @@
             ],
           },
         });
+        if (displayReservoir == null) {
+          const snapshot = await createReservoirReport({
+            units: reservoirCapacity,
+            kind: ReservoirReportKind.Fill,
+            timestamp: meta.timestamp,
+            utcOffset: meta.utcOffset,
+            app: meta.app,
+          }).catch(() => null);
+          if (snapshot?.reservoir != null) {
+            realtimeStore.currentReservoir = snapshot.reservoir;
+          }
+        }
         toast.success("Microinfusore attivato (Pump ON)");
       } else {
         await createEntry({
@@ -202,14 +221,16 @@
     savingReservoir = true;
     try {
       const meta = commonMeta();
-      await createReservoirReport({
+      const snapshot = await createReservoirReport({
         units: reservoirCapacity,
         kind: ReservoirReportKind.Fill,
         timestamp: meta.timestamp,
         utcOffset: meta.utcOffset,
         app: meta.app,
       });
+      realtimeStore.currentReservoir = snapshot?.reservoir ?? reservoirCapacity;
       realtimeStore.noteTreatmentWrite();
+      await realtimeStore.refreshCurrentTherapyState();
       toast.success(`Serbatoio ricaricato (${reservoirCapacity} U)`);
     } catch (err) {
       toast.error(remoteErrorMessage(err, "Impossibile registrare ricarica serbatoio"));
@@ -566,7 +587,7 @@
             <span class="font-mono text-xs">
               Livello attuale:
               <strong>
-                {currentReservoir != null ? `${currentReservoir.toFixed(0)} U` : "N/D"}
+                {displayReservoir != null ? `${displayReservoir.toFixed(1)} U` : "N/D"}
               </strong>
             </span>
           </div>

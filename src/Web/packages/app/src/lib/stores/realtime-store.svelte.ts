@@ -291,6 +291,7 @@ export class RealtimeStore {
    */
   noteTreatmentWrite(): void {
     this.treatmentRevision++;
+    void this.refreshCurrentTherapyState();
   }
 
   /** V4 record types — used by dashboard and entry components */
@@ -1337,7 +1338,7 @@ export class RealtimeStore {
   }
 
   /** Re-read the pump reservoir and chart thresholds from the current therapy state. */
-  private async refreshCurrentTherapyState(): Promise<void> {
+  async refreshCurrentTherapyState(): Promise<void> {
     try {
       const therapyState = await currentTherapyStateClient().getCurrentTherapyState();
       this.currentReservoir = therapyState?.reservoir ?? null;

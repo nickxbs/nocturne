@@ -247,6 +247,7 @@
       }
 
       realtimeStore.noteTreatmentWrite();
+      await realtimeStore.refreshCurrentTherapyState();
       confirmingBolus = false;
       open = false;
       onSaved?.();

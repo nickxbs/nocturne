@@ -102,7 +102,7 @@ internal sealed class ReservoirEstimationService(
                 : new ReservoirEstimate(newestBound.Reservoir!.Value.ToDecimal(), IsLowerBound: true, IsEstimated: false);
         }
 
-        var delivered = await GetInsulinDeliveredAsync(anchor.Timestamp, now, ct);
+        var delivered = await GetInsulinDeliveredAsync(anchor.Timestamp, now, asOf, ct);
         var estimate = Math.Max(anchor.Reservoir!.Value - delivered, 0);
 
         // A capped reading newer than the anchor proves the level is still at least
@@ -116,13 +116,15 @@ internal sealed class ReservoirEstimationService(
             IsEstimated: delivered >= EstimationEpsilon);
     }
 
-    private async Task<double> GetInsulinDeliveredAsync(DateTime from, DateTime to, CancellationToken ct)
+    private async Task<double> GetInsulinDeliveredAsync(DateTime from, DateTime to, DateTime? asOf, CancellationToken ct)
     {
         // The anchor reading already reflects a bolus stamped at the same instant
         // (uploaders write device status after treatments), so the window opens
-        // just past it.
+        // just past it. Allow a small forward tolerance when asOf is null so a live
+        // bolus stamped by a slightly ahead browser clock is included immediately.
+        var bolusTo = asOf ?? to.AddMinutes(5);
         var bolusRecords = (await boluses.GetAsync(
-            from: from.AddMilliseconds(1), to: to, device: null, source: null,
+            from: from.AddMilliseconds(1), to: bolusTo, device: null, source: null,
             limit: RecordFetchLimit, offset: 0, descending: false, ct: ct)).ToList();
         if (bolusRecords.Count == RecordFetchLimit)
         {
