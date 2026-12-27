@@ -319,12 +319,27 @@ public class CgmSimControllerTests
 
         var iobCalcMock = new Mock<IIobCalculator>();
         iobCalcMock
-            .Setup(c => c.CalculateTotalAsync(It.IsAny<List<Bolus>>(), It.IsAny<List<TempBasal>?>(), It.IsAny<long>(), It.IsAny<long?>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .Setup(c => c.CalculateTotalAsync(
+                It.IsAny<List<Bolus>>(),
+                It.IsAny<List<TempBasal>?>(),
+                It.IsAny<PumpSuspensions>(),
+                It.IsAny<long>(),
+                It.IsAny<long?>(),
+                It.IsAny<bool>(),
+                It.IsAny<CancellationToken>()))
             .ReturnsAsync(new IobResult { Iob = 1.0 });
 
         var cobCalcMock = new Mock<ICobCalculator>();
         cobCalcMock
-            .Setup(c => c.CalculateTotalAsync(It.IsAny<List<CarbIntake>>(), It.IsAny<List<Bolus>?>(), It.IsAny<List<TempBasal>?>(), It.IsAny<long>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .Setup(c => c.CalculateTotalAsync(
+                It.IsAny<List<CarbIntake>>(),
+                It.IsAny<List<Bolus>?>(),
+                It.IsAny<List<TempBasal>?>(),
+                It.IsAny<PumpSuspensions>(),
+                It.IsAny<long>(),
+                It.IsAny<bool>(),
+                It.IsAny<Action<IReadOnlyList<MissingTherapySetting>>?>(),
+                It.IsAny<CancellationToken>()))
             .ReturnsAsync(new CobResult { Cob = 20.0 });
 
         var (controller, options) = NewController(
@@ -383,7 +398,18 @@ public class CgmSimControllerTests
 
         var bolusRepoMock = new Mock<IBolusRepository>();
         bolusRepoMock
-            .Setup(r => r.GetAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .Setup(r => r.GetAsync(
+                It.IsAny<DateTime?>(),
+                It.IsAny<DateTime?>(),
+                It.IsAny<string?>(),
+                It.IsAny<string?>(),
+                It.IsAny<int>(),
+                It.IsAny<int>(),
+                It.IsAny<bool>(),
+                It.IsAny<BolusKind?>(),
+                It.IsAny<DateTime?>(),
+                It.IsAny<Guid?>(),
+                It.IsAny<CancellationToken>()))
             .ReturnsAsync(Array.Empty<Bolus>());
 
         var tempBasalRepoMock = new Mock<ITempBasalRepository>();
@@ -393,35 +419,60 @@ public class CgmSimControllerTests
 
         var carbIntakeRepoMock = new Mock<ICarbIntakeRepository>();
         carbIntakeRepoMock
-            .Setup(r => r.GetAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .Setup(r => r.GetAsync(
+                It.IsAny<DateTime?>(),
+                It.IsAny<DateTime?>(),
+                It.IsAny<string?>(),
+                It.IsAny<string?>(),
+                It.IsAny<int>(),
+                It.IsAny<int>(),
+                It.IsAny<bool>(),
+                It.IsAny<DateTime?>(),
+                It.IsAny<Guid?>(),
+                It.IsAny<CancellationToken>()))
             .ReturnsAsync(Array.Empty<CarbIntake>());
 
         var deviceEventRepoMock = new Mock<IDeviceEventRepository>();
 
         var iobCalcMock = new Mock<IIobCalculator>();
         iobCalcMock
-            .Setup(c => c.CalculateTotalAsync(It.IsAny<List<Bolus>>(), It.IsAny<List<TempBasal>?>(), It.IsAny<long>(), It.IsAny<long?>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .Setup(c => c.CalculateTotalAsync(
+                It.IsAny<List<Bolus>>(),
+                It.IsAny<List<TempBasal>?>(),
+                It.IsAny<PumpSuspensions>(),
+                It.IsAny<long>(),
+                It.IsAny<long?>(),
+                It.IsAny<bool>(),
+                It.IsAny<CancellationToken>()))
             .ReturnsAsync(new IobResult { Iob = 0 });
 
         var cobCalcMock = new Mock<ICobCalculator>();
         cobCalcMock
-            .Setup(c => c.CalculateTotalAsync(It.IsAny<List<CarbIntake>>(), It.IsAny<List<Bolus>?>(), It.IsAny<List<TempBasal>?>(), It.IsAny<long>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .Setup(c => c.CalculateTotalAsync(
+                It.IsAny<List<CarbIntake>>(),
+                It.IsAny<List<Bolus>?>(),
+                It.IsAny<List<TempBasal>?>(),
+                It.IsAny<PumpSuspensions>(),
+                It.IsAny<long>(),
+                It.IsAny<bool>(),
+                It.IsAny<Action<IReadOnlyList<MissingTherapySetting>>?>(),
+                It.IsAny<CancellationToken>()))
             .ReturnsAsync(new CobResult { Cob = 0 });
 
         var targetRangeMock = new Mock<ITargetRangeResolver>();
         targetRangeMock
-            .Setup(r => r.GetBGTargetRangeAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((Low: 70.0, High: 130.0));
+            .Setup(r => r.FindBGTargetRangeAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(((double Low, double High)?)(70.0, 130.0));
 
         var sensitivityMock = new Mock<ISensitivityResolver>();
         sensitivityMock
-            .Setup(r => r.GetSensitivityAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(0.0);
+            .Setup(r => r.FindSensitivityAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((double?)null);
 
         var carbRatioMock = new Mock<ICarbRatioResolver>();
         carbRatioMock
             .Setup(r => r.GetCarbRatioAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(0.0);
+            .ReturnsAsync((double?)null);
 
         var patientRecordMock = new Mock<IPatientRecordRepository>();
         patientRecordMock

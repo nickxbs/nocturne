@@ -130,7 +130,7 @@ public class CgmSimController : ControllerBase, IWriteScopedController
                     CreatedAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture),
                     EnteredBy = "cgmsim",
                 }
-            }, ct);
+            }, Nocturne.Core.Contracts.V4.WriteOrigin.Live, ct);
         }
 
         // Entity fallback storage
@@ -267,7 +267,7 @@ public class CgmSimController : ControllerBase, IWriteScopedController
                     CreatedAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture),
                     EnteredBy = "cgmsim-init",
                 }
-            }, ct);
+            }, Nocturne.Core.Contracts.V4.WriteOrigin.Live, ct);
         }
 
         entity.Sex = request.Subject.Sex;
@@ -372,19 +372,19 @@ public class CgmSimController : ControllerBase, IWriteScopedController
         var entity = await GetOrCreateSettingsAsync(db, ct);
 
         var nowMills = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        var profileIsf = await _sensitivityResolver.GetSensitivityAsync(nowMills, null, ct);
+        var profileIsf = await _sensitivityResolver.FindSensitivityAsync(nowMills, null, ct);
         var profileCr = await _carbRatioResolver.GetCarbRatioAsync(nowMills, null, ct);
 
-        var isf = profileIsf > 0 ? profileIsf : (entity.Isf > 0 ? entity.Isf : 50.0);
-        var cr = profileCr > 0 ? profileCr : (entity.Cr > 0 ? entity.Cr : 10.0);
+        var isf = profileIsf is > 0 ? profileIsf.Value : (entity.Isf > 0 ? entity.Isf : 50.0);
+        var cr = profileCr is > 0 ? profileCr.Value : (entity.Cr > 0 ? entity.Cr : 10.0);
         var entries = (await _entryService.GetEntriesAsync("sgv", 1, 0, ct)).ToList();
         var currentEntry = entries.FirstOrDefault();
         double? currentBg = currentEntry is not null && (nowMills - currentEntry.Mills) <= 30 * 60 * 1000L
             ? (currentEntry.Sgv ?? currentEntry.Mgdl)
             : null;
 
-        var targetRange = await _targetRangeResolver.GetBGTargetRangeAsync(nowMills, null, ct);
-        var targetBg = (targetRange.Low + targetRange.High) / 2.0;
+        var targetRange = await _targetRangeResolver.FindBGTargetRangeAsync(nowMills, null, ct);
+        var targetBg = targetRange is { } range ? (range.Low + range.High) / 2.0 : 100.0;
         if (targetBg <= 0)
         {
             targetBg = 100.0;
@@ -403,15 +403,15 @@ public class CgmSimController : ControllerBase, IWriteScopedController
             from: cobFrom, to: null, device: null, source: null,
             limit: 1000, offset: 0, descending: false, ct: ct)).ToList();
 
-        var iobResult = await _iobCalculator.CalculateTotalAsync(boluses, tempBasals, nowMills, ct: ct);
-        var cobResult = await _cobCalculator.CalculateTotalAsync(carbIntakes, boluses, tempBasals, nowMills, ct: ct);
+        var iobResult = await _iobCalculator.CalculateTotalAsync(boluses, tempBasals, PumpSuspensions.None, nowMills, ct: ct);
+        var cobResult = await _cobCalculator.CalculateTotalAsync(carbIntakes, boluses, tempBasals, PumpSuspensions.None, nowMills, ct: ct);
 
         var bgUnits = currentBg.HasValue
             ? Math.Round(((currentBg.Value - targetBg) / isf) * 10.0, MidpointRounding.AwayFromZero) / 10.0
             : 0.0;
         var choUnits = Math.Round((carbs / cr) * 10.0, MidpointRounding.AwayFromZero) / 10.0;
-        var cobUnits = Math.Round((cobResult.Cob / cr) * 10.0, MidpointRounding.AwayFromZero) / 10.0;
-        var iobUnits = Math.Round((-iobResult.Iob) * 10.0, MidpointRounding.AwayFromZero) / 10.0;
+        var cobUnits = Math.Round(((cobResult?.Cob ?? 0.0) / cr) * 10.0, MidpointRounding.AwayFromZero) / 10.0;
+        var iobUnits = Math.Round((-(iobResult.Iob ?? 0.0)) * 10.0, MidpointRounding.AwayFromZero) / 10.0;
         var adjUnits = Math.Round(adjustment * 10.0, MidpointRounding.AwayFromZero) / 10.0;
 
         var recommended = Math.Max(
@@ -588,7 +588,8 @@ public class CgmSimController : ControllerBase, IWriteScopedController
 
         var latestSensor = await _deviceEventRepository.GetLatestByEventTypesAsync(
             [DeviceEventType.SensorStart, DeviceEventType.SensorChange],
-            null,
+            patientDeviceId: null,
+            asOf: null,
             ct);
         if (latestSensor is null)
         {

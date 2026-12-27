@@ -13,6 +13,7 @@ using Nocturne.Core.Contracts.Auth;
 using Nocturne.Core.Contracts.Communication;
 using Nocturne.Core.Contracts.Identity;
 using Nocturne.Core.Contracts.Multitenancy;
+using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.Identity;
 using Xunit;
 
@@ -25,6 +26,9 @@ public class SignupInviteControllerTests
     private readonly Mock<ISubjectRepository> _subjects = new();
     private readonly Mock<ISubjectService> _subjectService = new();
     private readonly Mock<IEmailSender> _emailSender = new();
+
+    private static SubjectRecord CreatePublicSubject(Guid id) =>
+        new(id, "Public", null, null, null, null, true, true, false, SubjectKind.Local, false, "Active", null, null, null, null, DateTime.UtcNow, DateTime.UtcNow, null, []);
 
     private SignupInviteController CreateController() =>
         new(
@@ -71,7 +75,7 @@ public class SignupInviteControllerTests
 
         _subjects
             .Setup(s => s.FindSystemSubjectAsync("Public", It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new SubjectRecord(publicSubjectId, "Public", null, null, null, false, null, false, true, false, "Active", DateTime.UtcNow, null));
+            .ReturnsAsync(CreatePublicSubject(publicSubjectId));
 
         var inviteDto = new TenantCreationInviteDto(
             Guid.NewGuid(), $"Signup for {email}", "Public", expiresAt, 1, 0, null, DateTime.UtcNow, TenantCreationInviteStatus.Active, []);
@@ -132,7 +136,7 @@ public class SignupInviteControllerTests
 
         _subjects
             .Setup(s => s.FindSystemSubjectAsync("Public", It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new SubjectRecord(publicSubjectId, "Public", null, null, null, false, null, false, true, false, "Active", DateTime.UtcNow, null));
+            .ReturnsAsync(CreatePublicSubject(publicSubjectId));
 
         var inviteDto = new TenantCreationInviteDto(
             Guid.NewGuid(), $"Signup for {email}", "Public", expiresAt, 1, 0, null, DateTime.UtcNow, TenantCreationInviteStatus.Active, []);
@@ -176,7 +180,7 @@ public class SignupInviteControllerTests
 
         _subjects
             .Setup(s => s.FindSystemSubjectAsync("Public", It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new SubjectRecord(publicSubjectId, "Public", null, null, null, false, null, false, true, false, "Active", DateTime.UtcNow, null));
+            .ReturnsAsync(CreatePublicSubject(publicSubjectId));
 
         var inviteDto = new TenantCreationInviteDto(
             Guid.NewGuid(), $"Signup for {email}", "Public", expiresAt, 1, 0, null, DateTime.UtcNow, TenantCreationInviteStatus.Active, []);
@@ -218,7 +222,7 @@ public class SignupInviteControllerTests
 
         _subjects
             .Setup(s => s.FindSystemSubjectAsync("Public", It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new SubjectRecord(publicSubjectId, "Public", null, null, null, false, null, false, true, false, "Active", DateTime.UtcNow, null));
+            .ReturnsAsync(CreatePublicSubject(publicSubjectId));
 
         _tenantCreationInvites
             .Setup(i => i.CreateAsync(
