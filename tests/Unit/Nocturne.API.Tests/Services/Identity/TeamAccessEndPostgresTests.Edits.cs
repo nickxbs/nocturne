@@ -8,6 +8,7 @@ using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.Identity;
 using Nocturne.Infrastructure.Data.Repositories;
 using Nocturne.Infrastructure.Data.Services;
+using Nocturne.Tests.Shared.Infrastructure;
 using Xunit;
 
 namespace Nocturne.API.Tests.Services.Identity;
@@ -83,7 +84,7 @@ public partial class TeamAccessEndPostgresTests
         var site = await SiteAsync("edit-widen");
         var team = await TeamAsync("Clinic");
         var treatments = await TreatmentsRoleAsync(site);
-        var access = await FollowAsync(team, site, Gives(site, [treatments], teamManagesStaff: false));
+        var access = await FollowAsync(team, site, Gives(site, [treatments], staffRule: TeamStaffRule.OwnerApproves));
         var holding = await JoinStaffAsync(team);
         var first = await NewSubjectAsync("first");
         (await JoinAsync(team, first, new TeamStaffNarrowing(RoleSeeds.Viewer, false, null))).Refusal.Should().BeNull();
@@ -101,7 +102,7 @@ public partial class TeamAccessEndPostgresTests
         (await ReasonAsync(site, waiting, access)).Should().BeNull();
         (await StatusAsync(access, holding), await StatusAsync(access, first), await StatusAsync(access, waiting))
             .Should().Be((TeamSiteStaffStatus.Approved, TeamSiteStaffStatus.Approved, TeamSiteStaffStatus.Pending));
-        LiveFor(site.Owner, TeamStaffAnnouncer.JoinedType).Should().ContainSingle().Which.Source.Should().Be(team.Id.ToString());
+        LiveFor(site.Owner, InAppNotificationType.TeamStaffJoined.ToWireString()).Should().ContainSingle().Which.Source.Should().Be(team.Id.ToString());
         CountOf(Waiting(site.Owner)).Should().Be(1);
     }
 
@@ -185,7 +186,7 @@ public partial class TeamAccessEndPostgresTests
         (await Members(site.Tenant).FindMemberAsync(site.Tenant, declined, Ct)).Should().BeNull();
         (await StatusAsync(access, waiting)).Should().Be(TeamSiteStaffStatus.Pending);
         (await Members(site.Tenant).FindMemberAsync(site.Tenant, waiting, Ct)).Should().BeNull();
-        (await Teams().ListAccessOfTenantAsync(site.Tenant, Now, Ct)).Should().ContainSingle().Which.TeamManagesStaff.Should().BeFalse();
+        (await Teams().ListAccessOfTenantAsync(site.Tenant, Now, Ct)).Should().ContainSingle().Which.StaffRule.Should().Be(TeamStaffRule.OwnerApproves);
     }
 
     [Fact]
@@ -323,5 +324,39 @@ public partial class TeamAccessEndPostgresTests
         (await EditAsync(site, team, new TeamAccessTerms([site.CaretakerRole], false, null))).Should().Be(Edited);
 
         (await ReasonAsync(site, staff, access)).Should().BeEquivalentTo(new Held([site.CaretakerRole], null, false, null));
+    }
+
+    /// <remarks>
+    /// A staff member lands in the team ahead of each lock the edit takes, so each attempt finds one it did not
+    /// lock first.
+    /// </remarks>
+    [Fact]
+    public async Task An_edit_that_meets_a_new_staff_member_on_every_attempt_gives_up_and_leaves_everything_as_it_was()
+    {
+        var (site, team, access, staff) = await StaffWithReasonAsync("edit-contended");
+        var audited = await AuditCountAsync(site);
+        var filed = _notices.All.Count;
+        var joins = new BeforeStatement(
+            command => command.CommandText.Contains("pg_advisory_xact_lock", StringComparison.Ordinal),
+            int.MaxValue,
+            async () =>
+            {
+                var joined = await NewSubjectAsync("joined");
+                await NpgsqlTestCommands.ExecuteAsync(database.MigratorConnectionString, $"""
+                    INSERT INTO team_members (id, team_id, subject_id, kind, limit_to_24_hours)
+                    VALUES ('{Guid.CreateVersion7()}', '{team.Id}', '{joined}', 'staff', false)
+                    """);
+            });
+
+        var edit = () => Service(site.Tenant, site.Owner, null, joins).EditAccessAsync(
+            site.Tenant, team.Id, SessionOf(site.Owner), new TeamAccessTerms([site.CaretakerRole], true, null), Ct);
+
+        await edit.Should().ThrowAsync<TeamWriteContendedException>();
+        joins.Fired.Should().Be(3 * TeamReasonWrites.Attempts, "each attempt takes the owners, the manager and the team access lock");
+        (await ReasonAsync(site, staff, access)).Should().BeEquivalentTo(new Held([site.ViewerRole], null, false, null));
+        (await Teams().ListAccessOfTenantAsync(site.Tenant, Now, Ct)).Should().ContainSingle()
+            .Which.Roles.Select(r => r.Id).Should().Equal(site.ViewerRole);
+        (await AuditCountAsync(site)).Should().Be(audited);
+        _notices.All.Should().HaveCount(filed);
     }
 }

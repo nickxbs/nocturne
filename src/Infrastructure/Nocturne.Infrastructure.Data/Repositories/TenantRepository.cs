@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Nocturne.Core.Contracts.Multitenancy;
+using Nocturne.Core.Models.Demo;
 using Nocturne.Core.Models.Identity;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Infrastructure.Data.Extensions;
@@ -65,6 +66,9 @@ public class TenantRepository : ITenantRepository
             ShareTokenSetAt = tenant.ShareTokenSetAt,
         };
         lease.Context.Tenants.Add(entity);
+        // An id the caller gives may be one this transaction has just deleted (NoteInserted).
+        if (tenant.Id is null)
+            lease.Context.NoteInserted(entity.Id);
         if (tenant.DemoConfig is { } demo)
         {
             lease.Context.TenantDemoConfigs.Add(new TenantDemoConfigEntity
@@ -76,6 +80,9 @@ public class TenantRepository : ITenantRepository
                 BackfillDays = demo.BackfillDays,
                 IntervalMinutes = demo.IntervalMinutes,
                 ResetIntervalMinutes = demo.ResetIntervalMinutes,
+                Kind = demo.Kind,
+                ClinicTeamId = demo.ClinicTeamId,
+                NextVisitorResetAt = demo.NextVisitorResetAt,
             });
         }
 
@@ -162,7 +169,8 @@ public class TenantRepository : ITenantRepository
     public virtual async Task<TenantRecord?> FindDemoTenantAsync(CancellationToken ct)
     {
         await using var lease = await OpenAsync(ct);
-        return ToRecord(await Tenants(lease.Context).FirstOrDefaultAsync(t => t.IsDemo, ct));
+        return ToRecord(await Tenants(lease.Context)
+            .FirstOrDefaultAsync(t => t.IsDemo && (t.DemoConfig == null || t.DemoConfig.Kind == DemoTenantKind.Host), ct));
     }
 
     /// <inheritdoc/>
@@ -233,6 +241,14 @@ public class TenantRepository : ITenantRepository
                 config.NextResetAt = next;
             if (demoEdit.LastResetAt is { } last)
                 config.LastResetAt = last;
+            if (demoEdit.Kind is not null)
+                config.Kind = demoEdit.Kind;
+            if (demoEdit.ClinicTeamId is { } clinicTeam)
+                config.ClinicTeamId = clinicTeam;
+            if (demoEdit.NextVisitorResetAt is { } nextVisitorReset)
+                config.NextVisitorResetAt = nextVisitorReset;
+            if (demoEdit.BackfillDays is { } backfillDays)
+                config.BackfillDays = backfillDays;
         }
 
         await SaveAsync(lease.Context, ct);
@@ -255,24 +271,39 @@ public class TenantRepository : ITenantRepository
     }
 
     /// <inheritdoc/>
-    public virtual async Task<bool> RecordShareAccessAsync(Guid id, DateTime at, CancellationToken ct)
+    public virtual async Task<bool> RecordShareAccessAsync(Guid id, string tokenHash, DateTime at, CancellationToken ct)
     {
         await using var lease = await OpenAsync(ct);
         return await lease.Context.Tenants
-            .Where(t => t.Id == id)
+            .Where(t => t.Id == id && t.ShareToken == tokenHash)
             .ExecuteUpdateAsync(s => s.SetProperty(t => t.ShareLastAccessedAt, at), ct) > 0;
     }
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// The cascade takes the site's <c>team_tenant_access</c> rows, which an approval and a staff join read under the
+    /// site's team access lock and then name in the rows they insert, so the delete holds that lock
+    /// (<see cref="TeamAccessLock"/>) to its commit. A writer that read the access before waits for it, and reads it
+    /// gone. On a unit it holds the lock in the owner's transaction.
+    /// </remarks>
     public virtual async Task<bool> DeleteAsync(Guid id, CancellationToken ct)
     {
         await using var lease = await OpenAsync(ct);
-        var entity = await lease.Context.Tenants.FirstOrDefaultAsync(t => t.Id == id, ct);
+        var db = lease.Context;
+        return _unit is null
+            ? await db.ExecuteInTransactionAsync(token => RemoveAsync(db, id, token), ct: ct)
+            : await RemoveAsync(db, id, ct);
+    }
+
+    private async Task<bool> RemoveAsync(NocturneDbContext db, Guid id, CancellationToken ct)
+    {
+        await db.LockTeamAccessAsync(id, ct);
+        var entity = await db.Tenants.FirstOrDefaultAsync(t => t.Id == id, ct);
         if (entity is null)
             return false;
 
-        lease.Context.Tenants.Remove(entity);
-        await SaveAsync(lease.Context, ct);
+        db.Tenants.Remove(entity);
+        await SaveAsync(db, ct);
         return true;
     }
 
@@ -307,6 +338,9 @@ public class TenantRepository : ITenantRepository
                 tenant.DemoConfig.AccessMode,
                 tenant.DemoConfig.BackfillDays,
                 tenant.DemoConfig.IntervalMinutes,
-                tenant.DemoConfig.ResetIntervalMinutes),
+                tenant.DemoConfig.ResetIntervalMinutes,
+                tenant.DemoConfig.Kind,
+                tenant.DemoConfig.ClinicTeamId,
+                tenant.DemoConfig.NextVisitorResetAt),
             tenant.SlugChangedAt);
 }

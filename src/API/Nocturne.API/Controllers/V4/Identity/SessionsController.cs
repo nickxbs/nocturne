@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using Nocturne.API.Authorization;
+using Nocturne.API.Controllers.V4.Base;
 using Nocturne.API.Extensions;
 using Nocturne.Core.Contracts.Auth;
 using Nocturne.Core.Models.Configuration;
@@ -29,7 +30,6 @@ namespace Nocturne.API.Controllers.V4.Identity;
 public class SessionsController : ControllerBase
 {
     private readonly IRefreshTokenService _refreshTokenService;
-    private readonly ITrustedDeviceService _trustedDevices;
     private readonly IAuthAuditService _auditService;
     private readonly OidcOptions _options;
     private readonly ILogger<SessionsController> _logger;
@@ -39,13 +39,11 @@ public class SessionsController : ControllerBase
     /// </summary>
     public SessionsController(
         IRefreshTokenService refreshTokenService,
-        ITrustedDeviceService trustedDevices,
         IAuthAuditService auditService,
         IOptions<OidcOptions> options,
         ILogger<SessionsController> logger)
     {
         _refreshTokenService = refreshTokenService;
-        _trustedDevices = trustedDevices;
         _auditService = auditService;
         _options = options.Value;
         _logger = logger;
@@ -132,13 +130,13 @@ public class SessionsController : ControllerBase
     /// <remarks>
     /// On the shared demo subject, "everything else" is every other visitor currently using it.
     /// </remarks>
-    /// <inheritdoc cref="IRefreshTokenService.RevokeOtherSessionsForSubjectAsync"/>
+    /// <inheritdoc cref="IRefreshTokenService.EndOthersForSubjectAsync"/>
     [HttpPost("revoke-others")]
     [DenyDemoSubject]
     [RemoteCommand(Invalidates = ["List", "TrustedDevices_List"])]
     [ProducesResponseType(typeof(RevokeOthersResultDto), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    public async Task<ActionResult<RevokeOthersResultDto>> RevokeOthers(CancellationToken ct)
+    public async Task<ActionResult<RevokeOthersResultDto>> RevokeOthers()
     {
         var subjectId = HttpContext.GetSubjectId();
         if (subjectId is null)
@@ -151,29 +149,28 @@ public class SessionsController : ControllerBase
         var currentSessionId = await GetCurrentSessionIdAsync();
         if (currentSessionId is null)
         {
-            return Problem(detail: "Current session could not be determined.", statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem("Current session could not be determined.");
         }
-
-        var revoked = await _refreshTokenService.RevokeOtherSessionsForSubjectAsync(
-            subjectId.Value, currentSessionId, "Revoked by user (logout everywhere else)");
-
-        _logger.LogInformation(
-            "Other sessions revoked: subject_id={SubjectId} tokens={Count}",
-            subjectId, revoked);
 
         // Someone signing every other device out has usually lost one. A trust left on it would
         // let its next sign-in skip the authenticator code.
-        var untrusted = await _trustedDevices.RevokeOthersAsync(
-            subjectId.Value, Request.Cookies[SessionCookieExtensions.TrustedDeviceCookieName], ct);
-        if (untrusted > 0)
+        var ended = await _refreshTokenService.EndOthersForSubjectAsync(
+            subjectId.Value, currentSessionId, Request.Cookies[SessionCookieExtensions.TrustedDeviceCookieName],
+            "Revoked by user (logout everywhere else)");
+
+        _logger.LogInformation(
+            "Other sessions revoked: subject_id={SubjectId} tokens={Count}",
+            subjectId, ended.Tokens);
+
+        if (ended.TrustedDevices > 0)
         {
             await _auditService.LogAsync(AuthAuditEventType.DeviceTrustRevoked, subjectId, success: true,
                 ipAddress: HttpContext.GetClientAddress(),
                 userAgent: Request.Headers.UserAgent.ToString(),
-                detailsJson: JsonSerializer.Serialize(new { others = true, count = untrusted, reason = "sessions_revoked" }));
+                detailsJson: JsonSerializer.Serialize(new { others = true, count = ended.TrustedDevices, reason = "sessions_revoked" }));
         }
 
-        return Ok(new RevokeOthersResultDto { RevokedTokenCount = revoked });
+        return Ok(new RevokeOthersResultDto { RevokedTokenCount = ended.Tokens });
     }
 
     /// <summary>

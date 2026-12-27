@@ -20,12 +20,9 @@
 </script>
 
 <script lang="ts">
-  import {
-    Artwork,
-    hostSurface,
-    watchSurface,
-    type ArtworkPlayer,
-  } from "water-ui";
+  import RevealArtwork from "#lib/components/shared/RevealArtwork.svelte";
+  import { rendersServerHtml } from "#lib/utils/server-rendered.svelte.js";
+  import { hostSurface, watchSurface, type ArtworkPlayer, type Surface } from "water-ui";
 
   let {
     art,
@@ -41,7 +38,9 @@
   const source: StepArtSource = $derived(STEP_ART[art]);
 
   // Left unset, Artwork reads the host surface once; passed, a theme change rebuilds its player.
-  let surface = $state(hostSurface());
+  // It starts unset on a server-rendered load: the server cannot see the theme, so it paints the
+  // still for both surfaces and CSS shows the host's.
+  let surface = $state<Surface | undefined>(rendersServerHtml() ? undefined : hostSurface());
   $effect(() => watchSurface((next) => (surface = next)));
 
   let player = $state<ArtworkPlayer | null>(null);
@@ -61,7 +60,7 @@
   });
 </script>
 
-<Artwork
+<RevealArtwork
   artwork={source.artwork}
   icon={source.icon}
   palette={source.palette}

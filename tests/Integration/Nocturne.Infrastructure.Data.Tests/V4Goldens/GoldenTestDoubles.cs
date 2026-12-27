@@ -1,52 +1,22 @@
 using System.Collections.Concurrent;
-using Nocturne.Core.Contracts.Audit;
 using Nocturne.Core.Contracts.Events;
-using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.V4;
+using Nocturne.Tests.Shared.Infrastructure;
 
 namespace Nocturne.Infrastructure.Data.Tests.V4Goldens;
 
-/// <summary>
-/// Settable <see cref="ITenantAccessor"/> for golden tests. The fixture sets the current tenant
-/// before a scenario resolves a scope; every context of that scope, scoped or from
-/// <c>INocturneDbContextFactory</c>, reads it live as its tenant.
-/// </summary>
-internal sealed class TestTenantAccessor : ITenantAccessor
+public static class GoldenAuditActors
 {
-    public Guid TenantId => Context?.TenantId ?? Guid.Empty;
-    public bool IsResolved => Context is not null;
-    public TenantContext? Context { get; private set; }
-    public void SetTenant(TenantContext context) => Context = context;
-}
-
-/// <summary>
-/// Stand-in for the request-scoped <see cref="IAuditContext"/> the API populates per request (that
-/// implementation lives in the API layer, which this project does not reference). Defaults to system
-/// attribution (no human actor), matching how connectors ingest — so audited soft-deletes in the
-/// dedup paths are treated as system-initiated, as in production. A golden pinning the
-/// user-attributed audit path calls <see cref="AttributeToUser"/> on its own scope's instance.
-/// </summary>
-internal sealed class TestAuditContext : IAuditContext
-{
-    public Guid? SubjectId { get; private set; }
-    public string? SubjectName { get; private set; }
-    public string? AuthType { get; private set; }
-    public string? IpAddress => null;
-    public Guid? TokenId => null;
-    public string? TraceId => null;
-    public string? Endpoint { get; private set; }
-    public bool IsSystem { get; private set; } = true;
-
-    /// <summary>Attributes subsequent writes on this scope to a human actor.</summary>
-    public void AttributeToUser(Guid subjectId)
+    /// <summary>Attributes subsequent writes on this scope's actor to a human with an access token.</summary>
+    public static void AttributeToUser(this TestAuditActor actor, Guid subjectId)
     {
-        SubjectId = subjectId;
-        SubjectName = "golden-user";
-        AuthType = "AccessToken";
-        Endpoint = "DELETE /api/v4/goldens";
-        IsSystem = false;
+        actor.SubjectId = subjectId;
+        actor.SubjectName = "golden-user";
+        actor.AuthType = "AccessToken";
+        actor.Endpoint = "DELETE /api/v4/goldens";
+        actor.IsSystem = false;
     }
 }
 
@@ -95,7 +65,7 @@ internal sealed class CapturingRecordChangeSubscriber(BroadcastCapture capture) 
                 capture.Add(new BroadcastEntry("updated", change.RecordType, change.Updated.Count, []));
             if (change.Deleted.Count > 0)
                 capture.Add(new BroadcastEntry(
-                    "deleted", change.RecordType, change.Deleted.Count, [.. change.Deleted.Select(record => record.Id)]));
+                    "deleted", change.RecordType, change.Deleted.Count, [.. change.Deleted.Cast<IV4Record>().Select(record => record.Id)]));
         }
 
         return Task.CompletedTask;

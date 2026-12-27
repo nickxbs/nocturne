@@ -3,8 +3,8 @@ using Moq;
 using Nocturne.API.Services.DeviceStatuses;
 using Nocturne.API.Services.V4;
 using Nocturne.Core.Contracts.DeviceStatuses;
-using Nocturne.Core.Contracts.Effects;
 using Nocturne.Core.Contracts.Events;
+using Nocturne.Core.Contracts.Legacy;
 using Nocturne.Core.Models;
 
 namespace Nocturne.API.Tests.Services.DeviceStatuses;
@@ -19,7 +19,8 @@ internal static class WritingDeviceStatusService
         new DeviceStatusService(
             Mock.Of<IDeviceStatusStore>(),
             decomposer,
-            Mock.Of<IWriteSideEffects>(),
+            Mock.Of<IRecordChangePublisher>(),
             Mock.Of<IDataEventSink<DeviceStatus>>(),
+            Mock.Of<IDocumentProcessingService>(),
             NullLogger<DeviceStatusService>.Instance);
 }

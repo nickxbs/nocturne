@@ -17,7 +17,7 @@ namespace Nocturne.API.Tests.Integration.Auth;
 /// Wrong authenticator codes at the sign-in step are bounded per step-up token and per member,
 /// whatever client address each one comes from.
 /// </summary>
-[Collection(ApiIntegrationShards.Four)]
+[Collection(ApiIntegrationShards.Six)]
 [Trait("Category", "Integration")]
 public class StepUpWrongCodeBoundIntegrationTests : ApiIntegrationTestBase
 {
@@ -106,9 +106,13 @@ public class StepUpWrongCodeBoundIntegrationTests : ApiIntegrationTestBase
         return await client.PostAsJsonAsync("/api/auth/totp/login", new { stepUpToken, code });
     }
 
-    private Task<string> MintStepUpTokenAsync(Guid subjectId) =>
-        WithTenantScopeAsync(services => services.GetRequiredService<ITotpService>()
-            .CreateStepUpTokenAsync(subjectId, Fixture.TenantId, admittedByInvite: false));
+    private async Task<string> MintStepUpTokenAsync(Guid subjectId)
+    {
+        await using var conn = await OpenPostgresAsync();
+        var primary = await AuthTestHelpers.PrimaryFactorOfAsync(conn, subjectId);
+        return await WithTenantScopeAsync(services => services.GetRequiredService<ITotpService>()
+            .CreateStepUpTokenAsync(subjectId, Fixture.TenantId, admittedByInvite: false, primary));
+    }
 
     private async Task<(Guid SubjectId, byte[][] Secrets)> SeedMemberWithAuthenticatorsAsync(string name, int count)
     {

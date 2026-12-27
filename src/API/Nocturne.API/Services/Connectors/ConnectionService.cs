@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Nocturne.API.Models;
 using Nocturne.API.Services.Identity;
 using Nocturne.Connectors.Core.Interfaces;
@@ -44,7 +45,7 @@ public class ConnectionService(
     {
         var now = time.GetUtcNow();
         var windowStart = now.AddDays(-DataSourceService.DiscoveryWindowDays).UtcDateTime;
-        var buckets = await sourceData.WriterBucketsAsync(windowStart, now.AddHours(-24).UtcDateTime, ct);
+        var buckets = await sourceData.WriterBucketsAsync(windowStart, now.AddHours(-24).UtcDateTime, shownOnly: false, ct);
         var androidApsDevices = (await sourceData.ApsSnapshotDevicesAsync(windowStart, ct))
             .Where(d => DataSourceService.IsAndroidAps(d.AidAlgorithm))
             .Select(d => d.Device)
@@ -103,7 +104,12 @@ public class ConnectionService(
                 continue;
 
             var connection = FromConnector(status, owned, androidApsDevices);
-            connection.TimeZone = await ReadTimeZoneAsync(status, ct);
+            connection.TimeZone = ConnectorTimeZone.FromStored(
+                await ReadVendorStateAsync(status, ConnectorTimeZone.VendorStateKey, ct));
+            connection.TypesNotPermitted = ConnectorTypesNotPermitted.FromStored(
+                await ReadVendorStateAsync(status, ConnectorTypesNotPermitted.VendorStateKey, ct));
+            connection.LastPumpUploadAt = ConnectorLastUpload.FromStored(
+                await ReadVendorStateAsync(status, ConnectorLastUpload.VendorStateKey, ct))?.UploadedAt;
             connections.Add(connection);
         }
 
@@ -303,7 +309,7 @@ public class ConnectionService(
             ? now - connection.LastRecordAt < TimeSpan.FromMinutes(SenderActiveMinutes)
             : now - connection.LastUsedAt < ReaderActiveWindow;
 
-    private async Task<ConnectorTimeZone?> ReadTimeZoneAsync(ConnectorStatusDto status, CancellationToken ct)
+    private async Task<JsonNode?> ReadVendorStateAsync(ConnectorStatusDto status, string key, CancellationToken ct)
     {
         if (!status.HasDatabaseConfig)
             return null;
@@ -311,8 +317,7 @@ public class ConnectionService(
         if (ConnectorMetadataService.GetByConnectorId(status.Id)?.DataSourceId is not { Length: > 0 } source)
             return null;
 
-        var stored = await connectorState.VendorAsync(source, ConnectorTimeZone.VendorStateKey, ct);
-        return ConnectorTimeZone.FromStored(stored);
+        return await connectorState.VendorAsync(source, key, ct);
     }
 
     private static Connection FromConnector(
@@ -328,16 +333,11 @@ public class ConnectionService(
             Icon = metadata?.Icon,
             ConnectorId = status.Id,
             LastSyncAt = status.LastSuccessfulSync is { } sync ? new DateTimeOffset(sync, TimeSpan.Zero) : null,
-            Status = status.State switch
-            {
-                "Error" => ConnectionStatus.Error,
-                "Running" => ConnectionStatus.Active,
-                "Configured" => ConnectionStatus.Quiet,
-                _ => ConnectionStatus.Disabled,
-            },
+            Status = status.Status,
         };
         if (connection.Status == ConnectionStatus.Error)
-            connection.ErrorMessage = status.StateMessage;
+            (connection.ErrorReason, connection.ErrorRead, connection.SourceEnd) =
+                (status.StateReason, status.StateRead, status.SourceEnd);
 
         ApplyRecords(connection, buckets, androidApsDevices);
         foreach (var stream in connection.Streams)
@@ -406,16 +406,14 @@ public class ConnectionService(
             .Select(group =>
             {
                 var key = group.Key.DataSource ?? group.Key.Device ?? string.Empty;
-                var described = DataSourceService.CreateDataSourceInfo(
-                    group.Key.Device ?? key, group.Key.DataSource, SourceHandle.Unknown);
-                if (group.Key.Device is { } device && androidApsDevices.Contains(device))
-                    DataSourceService.DescribeAsAndroidAps(described);
+                var described = DataSourceService.DescribeStream(group.Key.DataSource, group.Key.Device, androidApsDevices);
                 var stream = new ConnectionStream
                 {
                     Key = key,
                     DataSource = group.Key.DataSource,
                     Device = group.Key.Device,
                     Name = described.Name,
+                    Kind = described.Kind,
                     SourceType = described.SourceType,
                     Icon = described.Icon,
                     TotalRecords = group.Sum(b => b.Count),

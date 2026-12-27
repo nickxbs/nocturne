@@ -1,11 +1,12 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using OpenApi.Remote.Attributes;
 using Nocturne.API.Attributes;
 using Nocturne.API.Authorization;
 using Nocturne.API.Extensions;
+using Nocturne.API.Services.Analytics;
 using Nocturne.API.Services.ChartData;
 using Nocturne.API.Services.Devices;
+using Nocturne.Core.Constants;
 using Nocturne.Core.Contracts.Glucose;
 using Nocturne.Core.Contracts.Profiles.Resolvers;
 using Nocturne.Core.Contracts.V4.Repositories;
@@ -17,7 +18,7 @@ namespace Nocturne.API.Controllers.V4.Analytics;
 /// <summary>
 /// The current therapy values for the dashboard: the active pump operational mode, the insulin
 /// sensitivity as a percentage of the profile baseline, the latest pump reservoir and battery reading,
-/// and the glucose thresholds in force now.
+/// the CGM transmitter's battery and the sensor life left, and the glucose thresholds in force now.
 /// </summary>
 [ApiController]
 [Tags("Analytics")]
@@ -28,39 +29,52 @@ public class CurrentTherapyStateController : ControllerBase
     private readonly IStateSpanService _stateSpanService;
     private readonly ISensitivityResolver _sensitivityResolver;
     private readonly IPumpSnapshotRepository _pumpSnapshotRepository;
-    private readonly ITherapySettingsResolver _therapySettingsResolver;
+    private readonly ISensorStateReportRepository _sensorStateReports;
     private readonly ITargetRangeResolver _targetRangeResolver;
+    private readonly InsulinDeliveryReader _insulinDelivery;
     private readonly IReservoirEstimationService? _reservoirEstimation;
 
     public CurrentTherapyStateController(
         IStateSpanService stateSpanService,
         ISensitivityResolver sensitivityResolver,
         IPumpSnapshotRepository pumpSnapshotRepository,
-        ITherapySettingsResolver therapySettingsResolver,
+        ISensorStateReportRepository sensorStateReports,
         ITargetRangeResolver targetRangeResolver,
+        InsulinDeliveryReader insulinDelivery,
         IReservoirEstimationService? reservoirEstimation = null)
     {
         _stateSpanService = stateSpanService;
         _sensitivityResolver = sensitivityResolver;
         _pumpSnapshotRepository = pumpSnapshotRepository;
-        _therapySettingsResolver = therapySettingsResolver;
+        _sensorStateReports = sensorStateReports;
         _targetRangeResolver = targetRangeResolver;
+        _insulinDelivery = insulinDelivery;
         _reservoirEstimation = reservoirEstimation;
     }
 
     /// <summary>
-    /// Get the current pump mode, sensitivity adjustment, and latest pump
-    /// reservoir/battery reading for the active tenant.
+    /// Get the current pump mode, sensitivity adjustment, latest pump reservoir/battery reading, and
+    /// latest CGM transmitter battery and sensor life left for the active tenant. The pump and sensor
+    /// values are the last ones known, at any age: a client must show how old they are, or stop showing them as current.
     /// </summary>
+    /// <remarks>
+    /// Nothing here ends when the pump or its uploader stops reporting. `pumpValuesMills` dates the
+    /// reservoir and the batteries of the pump, `pumpLastReportedMills` dates the mode, and
+    /// `transmitterBatteryMills` and `sensorLifeLeftMills` date the sensor values. None moves until there
+    /// is new data. The server applies no age limit of its own.
+    /// </remarks>
     [HttpGet]
-    [RemoteQuery]
     [RequireScope(Scope.GlucoseRead, Scope.DevicesRead, Scope.TherapyRead)]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     [ProducesResponseType(typeof(CurrentTherapyStateResponse), StatusCodes.Status200OK)]
     public async Task<ActionResult<CurrentTherapyStateResponse>> GetCurrentTherapyState(
         CancellationToken cancellationToken = default)
     {
-        var pumpMode = await _stateSpanService.GetCurrentPumpModeAsync(cancellationToken);
+        var grantedScopes = HttpContext.GetGrantedScopes();
+        var readsDevices = CurrentTherapyStateReadScopeGuard.ReadsDevices(grantedScopes);
+        var (pumpMode, pumpModeStart) = readsDevices
+            ? await CurrentPumpModeAsync(cancellationToken)
+            : (null, null);
         var sensitivityPercent = await _sensitivityResolver.GetCurrentSensitivityPercentAsync(cancellationToken);
         var latestPump = await _pumpSnapshotRepository.GetLatestAsync(asOf: null, cancellationToken);
         var reservoirEstimate = _reservoirEstimation is not null
@@ -69,23 +83,62 @@ public class CurrentTherapyStateController : ControllerBase
         var reservoir = reservoirEstimate is not null
             ? (double)reservoirEstimate.Units
             : latestPump?.Reservoir;
+        var sensor = readsDevices ? await _sensorStateReports.GetLastReadingsAsync(cancellationToken) : null;
         var thresholds = await ChartThresholdsBuilder.BuildAsync(
             _targetRangeResolver,
-            await _therapySettingsResolver.HasDataAsync(cancellationToken),
             DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             cancellationToken);
         return Ok(CurrentTherapyStateReadScopeGuard.Redact(
             new CurrentTherapyStateResponse
             {
                 CurrentPumpMode = pumpMode,
+                PumpModeStartMills = pumpModeStart,
                 SensitivityPercent = sensitivityPercent,
                 Reservoir = reservoir,
                 PumpBatteryPercent = latestPump?.BatteryPercent,
                 PumpBatteryVoltage = latestPump?.BatteryVoltage,
                 LinkBatteryVoltage = LinkBatteryVoltage(latestPump),
+                PumpValuesMills = latestPump is null ? null : ChartDataService.PumpContactMills(latestPump),
+                PumpLastReportedMills = await PumpLastReportedAsync(latestPump, pumpModeStart, cancellationToken),
+                TransmitterBatteryPercent = sensor?.TransmitterBatteryPercent?.Value,
+                TransmitterBatteryMills = sensor?.TransmitterBatteryPercent?.ArrivedAt.ToMills(),
+                SensorLifeLeftMinutes = sensor?.SensorLifeLeftMinutes?.Value,
+                SensorLifeLeftMills = sensor?.SensorLifeLeftMinutes?.ArrivedAt.ToMills(),
                 Thresholds = thresholds,
             },
-            HttpContext.GetGrantedScopes()));
+            grantedScopes));
+    }
+
+    /// <summary>
+    /// The newest open pump-mode spans read to find the mode: the fold keeps about one open span per line,
+    /// so this reaches the one under a suspension without reading every open span a store can hold.
+    /// </summary>
+    private const int OpenPumpModeSpansRead = 10;
+
+    private async Task<(PumpModeState? Mode, long? StartMills)> CurrentPumpModeAsync(CancellationToken cancellationToken)
+    {
+        var open = await _stateSpanService.GetStateSpansAsync(
+            StateSpanCategory.PumpMode, active: true, count: OpenPumpModeSpansRead, cancellationToken: cancellationToken);
+        var latest = (await _insulinDelivery.InEffectAsync(
+                open, DateTime.UtcNow, cancellationToken))
+            .OrderByDescending(s => s.StartTimestamp)
+            .ThenByDescending(s => s.Id, StringComparer.Ordinal)
+            .FirstOrDefault();
+        return PumpModeLines.ModeOf(latest?.State) is { } mode ? (mode, latest!.StartMills) : (null, null);
+    }
+
+    private async Task<long?> PumpLastReportedAsync(
+        Nocturne.Core.Models.V4.PumpSnapshot? latest, long? modeStart, CancellationToken cancellationToken)
+    {
+        var reported = latest?.DataSource == DataSources.ManualEntry
+            ? await _pumpSnapshotRepository.GetLatestFromPumpAsync(asOf: null, cancellationToken)
+            : latest;
+        long? contact = reported is null ? null : ChartDataService.PumpContactMills(reported);
+
+        // A mode dated ahead of the clock says nothing about when the pump reported.
+        return modeStart > DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() || contact > modeStart
+            ? contact
+            : modeStart ?? contact;
     }
 
     /// <summary>
@@ -106,10 +159,17 @@ public class CurrentTherapyStateResponse
 {
     /// <summary>
     /// The active pump operational mode, derived from the most recently started
-    /// open-ended <see cref="StateSpanCategory.PumpMode"/> span. Null when no
-    /// pump-mode span is currently open.
+    /// open-ended <see cref="StateSpanCategory.PumpMode"/> span, leaving out a suspension that has ended,
+    /// at the pump's first later delivery or at the 24 h cap. Null when no pump-mode span is currently open.
+    /// Any other mode has no such limit, so this can be the mode of a pump that stopped reporting long ago:
+    /// show it with the age of <see cref="PumpLastReportedMills"/>.
     /// </summary>
     public PumpModeState? CurrentPumpMode { get; set; }
+
+    /// <summary>
+    /// When <see cref="CurrentPumpMode"/> started, in Unix milliseconds. Null when there is no mode.
+    /// </summary>
+    public long? PumpModeStartMills { get; set; }
 
     /// <summary>
     /// Current effective ISF as a percentage of the schedule baseline.
@@ -145,9 +205,47 @@ public class CurrentTherapyStateResponse
     public double? LinkBatteryVoltage { get; set; }
 
     /// <summary>
+    /// When the reservoir and battery values were true, in Unix milliseconds: the pump clock of the
+    /// snapshot they came from, or the snapshot's own time when it has none. An uploader that cannot reach
+    /// the pump keeps sending its last values, and they do not become newer. For a reservoir level that a
+    /// person typed in, the time they gave. Null when there is no snapshot.
+    /// </summary>
+    public long? PumpValuesMills { get; set; }
+
+    /// <summary>
+    /// When the pump last reported, in Unix milliseconds: the newer of its last snapshot and the start of
+    /// <see cref="CurrentPumpMode"/>. A reservoir level that a person typed in does not count. Null when the
+    /// pump never reported.
+    /// </summary>
+    public long? PumpLastReportedMills { get; set; }
+
+    /// <summary>
+    /// The CGM transmitter's battery in percent (0 to 100), as last reported, for example by CareLink for a
+    /// Guardian 4 transmitter. Null when none was reported.
+    /// </summary>
+    public int? TransmitterBatteryPercent { get; set; }
+
+    /// <summary>
+    /// When <see cref="TransmitterBatteryPercent"/> was reported, in Unix milliseconds. Null when there is no
+    /// percentage.
+    /// </summary>
+    public long? TransmitterBatteryMills { get; set; }
+
+    /// <summary>
+    /// The minutes of life the CGM sensor itself last said it had left at <see cref="SensorLifeLeftMills"/>.
+    /// It does not follow from the recorded sensor starts, so it can disagree with a sensor's age. Null when
+    /// none was reported.
+    /// </summary>
+    public int? SensorLifeLeftMinutes { get; set; }
+
+    /// <summary>
+    /// When <see cref="SensorLifeLeftMinutes"/> was reported, in Unix milliseconds. Null when there is none.
+    /// </summary>
+    public long? SensorLifeLeftMills { get; set; }
+
+    /// <summary>
     /// The glucose colouring band and the personal target in force now, as the chart data
-    /// endpoint carries them for a window ending now. <see cref="ChartThresholdsDto.GlucoseYMax"/>
-    /// is the cap on the ceiling chart data derives from its series, there being no series here.
+    /// endpoint carries them for a window ending now.
     /// </summary>
     public ChartThresholdsDto Thresholds { get; set; } = new();
 }

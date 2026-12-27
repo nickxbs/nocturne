@@ -27,7 +27,7 @@ public class TherapySnapshotScheduleTests
     ];
 
     private static TherapySnapshot Snapshot(List<ScheduleEntry> entries) =>
-        new(3, 30, null, null, 0, entries, entries, entries);
+        new(3, 30, null, null, 0, entries, entries);
 
     private static string Fingerprint(TherapySnapshot snapshot)
     {
@@ -49,18 +49,17 @@ public class TherapySnapshotScheduleTests
         var withSeconds = Snapshot(WithSeconds(1.0, 0.8, 1.2));
         var at = At(hour);
 
-        Assert.Equal(withSeconds.BasalRateAt(at), timeOnly.BasalRateAt(at));
-        Assert.Equal(withSeconds.SensitivityAt(at), timeOnly.SensitivityAt(at));
+        Assert.Equal(withSeconds.FindSensitivityAt(at), timeOnly.FindSensitivityAt(at));
         Assert.Equal(withSeconds.CarbRatioAt(at), timeOnly.CarbRatioAt(at));
     }
 
     [Fact]
     public void EntryWithOnlyTime_IsInForceFromItsTime()
     {
-        var snapshot = Snapshot(TimeOnly(1.0, 0.8, 1.2));
+        var snapshot = Snapshot(TimeOnly(10, 8, 12));
 
-        Assert.Equal(0.8, snapshot.BasalRateAt(At(12)));
-        Assert.Equal(1.0, snapshot.BasalRateAt(At(3)));
+        Assert.Equal(8, snapshot.FindSensitivityAt(At(12)));
+        Assert.Equal(10, snapshot.FindSensitivityAt(At(3)));
     }
 
     [Fact]
@@ -78,5 +77,109 @@ public class TherapySnapshotScheduleTests
         later[1].Time = "07:00";
 
         Assert.NotEqual(Fingerprint(Snapshot(TimeOnly(1.0, 0.8, 1.2))), Fingerprint(Snapshot(later)));
+    }
+
+    [Fact]
+    public void SnapshotsDifferingOnlyInDia_FingerprintDifferently()
+    {
+        var entries = TimeOnly(1.0, 0.8, 1.2);
+
+        Assert.Distinct(new[] { 3.0, 4.0, (double?)null }.Select(dia =>
+            Fingerprint(new TherapySnapshot(dia, 30, null, null, 0, entries, entries))));
+    }
+
+    [Fact]
+    public void SnapshotsDifferingOnlyInWhetherAnAbsorptionRateIsSet_FingerprintDifferently()
+    {
+        var entries = TimeOnly(1.0, 0.8, 1.2);
+
+        Assert.NotEqual(
+            Fingerprint(new TherapySnapshot(3, 30, null, null, 0, entries, entries)),
+            Fingerprint(new TherapySnapshot(3, null, null, null, 0, entries, entries)));
+    }
+
+    [Fact]
+    public void SnapshotsDifferingInOneOtherSetting_FingerprintDifferently()
+    {
+        List<ScheduleEntry> fifty = [new() { TimeAsSeconds = 0, Value = 50 }];
+        List<ScheduleEntry> ten = [new() { TimeAsSeconds = 0, Value = 10 }];
+
+        Assert.Distinct(new[]
+        {
+            new TherapySnapshot(3, 30, null, 100, 0, fifty, ten),
+            new TherapySnapshot(3, 20, null, 100, 0, fifty, ten),
+            new TherapySnapshot(3, 30, TimeZoneInfo.FindSystemTimeZoneById("Europe/Berlin"), 100, 0, fifty, ten),
+            new TherapySnapshot(3, 30, null, 110, 0, fifty, ten),
+            new TherapySnapshot(3, 30, null, 100, 3_600_000, fifty, ten),
+            new TherapySnapshot(3, 30, null, 100, 0, ten, ten),
+            new TherapySnapshot(3, 30, null, 100, 0, fifty, fifty),
+            new TherapySnapshot(3, 30, null, 100, 0, ten, fifty),
+            new TherapySnapshot(3, 30, null, 100, 0, null, ten),
+            new TherapySnapshot(3, 30, null, 100, 0, fifty, null),
+        }.Select(Fingerprint));
+    }
+
+    [Fact]
+    public void NoCarbRatioSchedule_TheCarbRatioIsUnknown()
+    {
+        var snapshot = new TherapySnapshot(3, 30, null, null, 0, TimeOnly(50, 50, 50), null);
+
+        Assert.Null(snapshot.CarbRatioAt(At(12)));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-5)]
+    public void ACarbRatioOfZeroOrLess_IsNotSet(double stored)
+    {
+        var snapshot = new TherapySnapshot(3, 30, null, 100, 0, null, TimeOnly(stored, 10, 10));
+
+        Assert.Null(snapshot.CarbRatioAt(At(3)));
+        Assert.Equal(10, snapshot.CarbRatioAt(At(12)));
+    }
+
+    [Fact]
+    public void TheCarbRatio_IsScaledInverselyByTheCcpPercentage()
+    {
+        var snapshot = new TherapySnapshot(3, 30, null, 50, 0, null, TimeOnly(10, 10, 10));
+
+        Assert.Equal(20, snapshot.CarbRatioAt(At(12)));
+    }
+
+    [Fact]
+    public void NoSensitivitySchedule_FindsNoSensitivity()
+    {
+        var snapshot = new TherapySnapshot(3, 30, null, null, 0, null, TimeOnly(10, 10, 10));
+
+        Assert.Null(snapshot.FindSensitivityAt(At(12)));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-5)]
+    public void ASensitivityOfZeroOrLess_IsNotFound(double stored)
+    {
+        var snapshot = new TherapySnapshot(3, 30, null, 100, 0, TimeOnly(stored, 40, 40), null);
+
+        Assert.Null(snapshot.FindSensitivityAt(At(3)));
+        Assert.Equal(40, snapshot.FindSensitivityAt(At(12)));
+    }
+
+    [Fact]
+    public void TheFoundSensitivity_IsScaledInverselyByTheCcpPercentage()
+    {
+        var snapshot = new TherapySnapshot(3, 30, null, 50, 0, TimeOnly(40, 40, 40), null);
+
+        Assert.Equal(80, snapshot.FindSensitivityAt(At(12)));
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData(0.0, null)]
+    [InlineData(-10.0, null)]
+    [InlineData(25.0, 25.0)]
+    public void AnAbsorptionRateOfZeroOrLess_IsNotSet(double? given, double? expected)
+    {
+        Assert.Equal(expected, new TherapySnapshot(3, given, null, null, 0, null, null).CarbsPerHour);
     }
 }

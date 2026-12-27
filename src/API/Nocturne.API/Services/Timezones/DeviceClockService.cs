@@ -33,8 +33,6 @@ public class DeviceClockService : IDeviceClockService
     /// <summary>Evidence older than this no longer influences segmentation and is pruned.</summary>
     public const int RetentionDays = IDeviceClockService.RetentionDays;
 
-    internal const string SegmentNotificationType = "connector.deviceClockDeviation";
-    internal const string ZoneChangeNotificationType = "connector.declaredZoneChanged";
     private const string NotificationSource = "device-clock";
 
     private readonly INocturneDbContextFactory _contexts;
@@ -266,7 +264,7 @@ public class DeviceClockService : IDeviceClockService
 
             await TryNotifyOwnerAsync(
                 tenantId,
-                ZoneChangeNotificationType,
+                InAppNotificationType.ConnectorDeclaredZoneChanged,
                 sourceId: $"{connector}:{zone}:{effectiveFrom.ToString("yyyyMMddHHmm", CultureInfo.InvariantCulture)}",
                 cancellationToken);
         }
@@ -310,7 +308,7 @@ public class DeviceClockService : IDeviceClockService
 
             var announced = await TryNotifyOwnerAsync(
                 tenantId,
-                SegmentNotificationType,
+                InAppNotificationType.ConnectorDeviceClockDeviation,
                 sourceId: $"{connector}:{segment.FirstObservedAtUtc.ToString("yyyyMMddHHmm", CultureInfo.InvariantCulture)}:{segment.OffsetMinutes}",
                 cancellationToken);
 
@@ -330,7 +328,7 @@ public class DeviceClockService : IDeviceClockService
     /// tenant has no owner to tell); false only on a transient failure worth retrying.
     /// </summary>
     private async Task<bool> TryNotifyOwnerAsync(
-        Guid tenantId, string type, string sourceId, CancellationToken cancellationToken)
+        Guid tenantId, InAppNotificationType type, string sourceId, CancellationToken cancellationToken)
     {
         try
         {
@@ -343,15 +341,17 @@ public class DeviceClockService : IDeviceClockService
             }
 
             // Title and subtitle are i18n keys resolved by the frontend copy layer
-            // (notification-labels.ts); the backend has no copy layer.
-            var titleKey = type == SegmentNotificationType ? "device_clock_deviation" : "declared_zone_changed";
+            // (notification-labels.svelte.ts); the backend has no copy layer.
+            var (title, subtitle) = type == InAppNotificationType.ConnectorDeviceClockDeviation
+                ? (NotificationLabel.DeviceClockDeviation, NotificationLabel.DeviceClockDeviationSubtitle)
+                : (NotificationLabel.DeclaredZoneChanged, NotificationLabel.DeclaredZoneChangedSubtitle);
             await _notifications.CreateNotificationAsync(
                 userId: ownerId,
                 type: type,
-                title: titleKey,
+                title: title.ToWireString(),
                 category: NotificationCategory.Informational,
                 source: NotificationSource,
-                subtitle: titleKey + "_subtitle",
+                subtitle: subtitle.ToWireString(),
                 sourceId: sourceId,
                 cancellationToken: cancellationToken);
             return true;

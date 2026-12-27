@@ -25,39 +25,27 @@ namespace Nocturne.API.Tests.Services.Alerts;
 /// after an evaluation loaded the rule and read its tracker state, and before the evaluation takes
 /// the rule's transition lock. The evaluation's decision was made on the old rule, so it writes
 /// nothing, and in particular sets no re-arm hold the edit cleared (docs/alerts/engine-semantics.md §6.3)
-/// and no sustained timer the old tree set.
+/// and no sustained timer the old tree set. So does a decision made from timers another replica has
+/// moved, which is then made again.
 /// </summary>
 [Trait("Category", "Integration")]
 public class StaleRuleDecisionPostgresTests(StaleRuleDecisionPostgresTests.Database database)
     : IClassFixture<StaleRuleDecisionPostgresTests.Database>
 {
-    private const string Body = """{"direction":"below","value":70}""";
-    private const string EditedBody = """{"direction":"below","value":60}""";
-    private const string Resolve = """{"type":"threshold","threshold":{"direction":"below","value":90}}""";
-    private const string SustainedBody = """{"minutes":10,"child":{"type":"threshold","threshold":{"direction":"below","value":70}}}""";
-    private const string EditedSustainedBody = """{"minutes":15,"child":{"type":"threshold","threshold":{"direction":"below","value":70}}}""";
-    private const string SustainedResolve = """{"type":"sustained","sustained":{"minutes":5,"child":{"type":"threshold","threshold":{"direction":"above","value":90}}}}""";
-    private const string EditedSustainedResolve = """{"type":"sustained","sustained":{"minutes":6,"child":{"type":"threshold","threshold":{"direction":"above","value":90}}}}""";
-    private const string SustainedSnooze = """{"snooze":{"smartSnooze":true,"conditions":[{"type":"sustained","sustained":{"minutes":5,"child":{"type":"threshold","threshold":{"direction":"above","value":90}}}}]}}""";
-    private const string SustainedSnoozeConditions = """[{"type":"sustained","sustained":{"minutes":5,"child":{"type":"threshold","threshold":{"direction":"above","value":90}}}}]""";
-    private const string LongerSustainedSnooze = """{"snooze":{"smartSnooze":true,"conditions":[{"type":"sustained","sustained":{"minutes":6,"child":{"type":"threshold","threshold":{"direction":"above","value":90}}}}]}}""";
-    private const string ReorderedSnooze = """{"snooze":{"smartSnooze":true,"conditions":[{"type":"threshold","threshold":{"direction":"above","value":90}},{"type":"sustained","sustained":{"minutes":5,"child":{"type":"threshold","threshold":{"direction":"above","value":90}}}}]}}""";
+    private const string Body = """{"schema_version":2,"operator":"<","value":70}""";
+    private const string EditedBody = """{"schema_version":2,"operator":"<","value":60}""";
+    private const string Resolve = """{"schema_version":2,"type":"threshold","threshold":{"operator":"<","value":90}}""";
+    private const string SustainedBody = """{"schema_version":2,"minutes":10,"child":{"type":"threshold","threshold":{"operator":"<","value":70}}}""";
+    private const string EditedSustainedBody = """{"schema_version":2,"minutes":15,"child":{"type":"threshold","threshold":{"operator":"<","value":70}}}""";
+    private const string SustainedResolve = """{"schema_version":2,"type":"sustained","sustained":{"minutes":5,"child":{"type":"threshold","threshold":{"operator":">","value":90}}}}""";
+    private const string EditedSustainedResolve = """{"schema_version":2,"type":"sustained","sustained":{"minutes":6,"child":{"type":"threshold","threshold":{"operator":">","value":90}}}}""";
+    private const string SustainedSnooze = """{"snooze":{"smartSnooze":true,"conditions":[{"schema_version":2,"type":"sustained","sustained":{"minutes":5,"child":{"type":"threshold","threshold":{"operator":">","value":90}}}}]}}""";
+    private const string SustainedSnoozeConditions = """[{"schema_version":2,"type":"sustained","sustained":{"minutes":5,"child":{"type":"threshold","threshold":{"operator":">","value":90}}}}]""";
+    private const string LongerSustainedSnooze = """{"snooze":{"smartSnooze":true,"conditions":[{"schema_version":2,"type":"sustained","sustained":{"minutes":6,"child":{"type":"threshold","threshold":{"operator":">","value":90}}}}]}}""";
+    private const string ReorderedSnooze = """{"snooze":{"smartSnooze":true,"conditions":[{"schema_version":2,"type":"threshold","threshold":{"operator":">","value":90}},{"schema_version":2,"type":"sustained","sustained":{"minutes":5,"child":{"type":"threshold","threshold":{"operator":">","value":90}}}}]}}""";
     private static readonly DateTimeOffset Now = new(2026, 1, 5, 12, 0, 0, TimeSpan.Zero);
 
-    public sealed class Database : IAsyncLifetime
-    {
-        public string AppConnectionString { get; private set; } = string.Empty;
-        public string MigratorConnectionString { get; private set; } = string.Empty;
-
-        public async Task InitializeAsync()
-        {
-            var database = await SharedPostgres.CreateMigratedDatabaseAsync("stale_rule_decision");
-            AppConnectionString = database.AppConnectionString;
-            MigratorConnectionString = database.MigratorConnectionString;
-        }
-
-        public Task DisposeAsync() => Task.CompletedTask;
-    }
+    public sealed class Database() : MigratedDatabase("stale_rule_decision");
 
     /// <summary>Runs <paramref name="edit"/> once, before the first transition lock is taken.</summary>
     private sealed class EditBeforeLockRepository(NocturneDbContext context, Func<Task> edit)
@@ -87,14 +75,7 @@ public class StaleRuleDecisionPostgresTests(StaleRuleDecisionPostgresTests.Datab
         await using (var conn = new NpgsqlConnection(database.MigratorConnectionString))
         {
             await conn.OpenAsync();
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-                VALUES (@id, @slug, 'stale-rule-test', true, now(), now())
-                """;
-            cmd.Parameters.Add(new NpgsqlParameter("@id", tenant));
-            cmd.Parameters.Add(new NpgsqlParameter("@slug", $"stale-{tenant:N}"));
-            await cmd.ExecuteNonQueryAsync();
+            await conn.SeedTenantAsync(tenant, $"stale-{tenant:N}", "stale-rule-test");
         }
 
         var rule = Guid.CreateVersion7();
@@ -238,7 +219,7 @@ public class StaleRuleDecisionPostgresTests(StaleRuleDecisionPostgresTests.Datab
             .ForceCloseAsync(rule, ExcursionCloseReason.AutoResolve, CancellationToken.None);
 
         transition.Should().Be(new ExcursionTransition(
-            ExcursionTransitionType.ExcursionClosed, excursionId, ExcursionCloseReason.AutoResolve));
+            ExcursionTransitionType.ExcursionClosed, excursionId, ExcursionCloseReason.AutoResolve, Now.UtcDateTime));
         (await StoredAsync(tenant)).Should().Be(("idle", (Guid?)null, true, 0));
     }
 
@@ -252,7 +233,7 @@ public class StaleRuleDecisionPostgresTests(StaleRuleDecisionPostgresTests.Datab
             .ForceCloseAsync(rule.Id, ExcursionCloseReason.Manual, CancellationToken.None);
 
         transition.Should().Be(new ExcursionTransition(
-            ExcursionTransitionType.ExcursionClosed, excursionId, ExcursionCloseReason.Manual));
+            ExcursionTransitionType.ExcursionClosed, excursionId, ExcursionCloseReason.Manual, Now.UtcDateTime));
         (await StoredAsync(tenant)).Should().Be(("idle", (Guid?)null, false, 0));
     }
 
@@ -301,7 +282,7 @@ public class StaleRuleDecisionPostgresTests(StaleRuleDecisionPostgresTests.Datab
     }
 
     [NativeFact]
-    public async Task An_evaluation_whose_tracker_state_another_process_changed_writes_no_sustained_timer()
+    public async Task An_evaluation_whose_rule_another_process_transitioned_writes_no_sustained_timer()
     {
         var (tenant, rule, _) = await SeedAsync(active: false, AlertConditionType.Sustained, SustainedBody);
         await using var db = Context(tenant);
@@ -313,6 +294,7 @@ public class StaleRuleDecisionPostgresTests(StaleRuleDecisionPostgresTests.Datab
                 AlertRuleId = rule.Id,
                 TenantId = tenant,
                 State = "idle",
+                AwaitingRearm = true,
                 UpdatedAt = Now.UtcDateTime.AddMinutes(-1),
             });
             await other.SaveChangesAsync();
@@ -323,6 +305,99 @@ public class StaleRuleDecisionPostgresTests(StaleRuleDecisionPostgresTests.Datab
 
         evaluation.Transition.Type.Should().Be(ExcursionTransitionType.None);
         (await TimersAsync(tenant)).Should().BeEmpty();
+        (await StoredAsync(tenant)).Should().Be(("idle", (Guid?)null, true, 0));
+    }
+
+    /// <summary>
+    /// Two processes evaluate one rule: before this one writes its opening, the other, on an older
+    /// reading, stores only what it reads next, or that it is held.
+    /// </summary>
+    [NativeTheory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task An_opening_is_still_made_when_another_process_stored_only_a_next_change_or_a_hold(
+        bool nextChange, bool held)
+    {
+        var (tenant, rule, _) = await SeedAsync(
+            active: false, AlertConditionType.Sustained, SustainedBody,
+            resolve: """{"schema_version":2,"type":"threshold","threshold":{"operator":"<","value":50}}""");
+        await using (var seed = Context(tenant))
+        {
+            seed.AlertConditionTimers.Add(new AlertConditionTimerEntity
+            {
+                TenantId = tenant,
+                AlertRuleId = rule.Id,
+                ConditionPath = "sustained",
+                FirstTrueAt = Now.UtcDateTime.AddMinutes(-10),
+            });
+            seed.AlertTrackerState.Add(new AlertTrackerStateEntity
+            {
+                AlertRuleId = rule.Id,
+                TenantId = tenant,
+                State = "idle",
+                UpdatedAt = Now.UtcDateTime.AddMinutes(-1),
+            });
+            await seed.SaveChangesAsync();
+        }
+        await using var db = Context(tenant);
+        var overlapping = async () =>
+        {
+            await using var other = Context(tenant);
+            var state = await other.AlertTrackerState.SingleAsync(s => s.AlertRuleId == rule.Id);
+            state.NextChangeKnown = nextChange;
+            state.NextChangeAt = nextChange ? Now.UtcDateTime.AddMinutes(10) : null;
+            state.HeldSince = held ? Now.UtcDateTime.AddMinutes(-1) : null;
+            state.HeldFacts = held ? "glucose:absent" : null;
+            await other.SaveChangesAsync();
+        };
+
+        var evaluation = await Engine(new EditBeforeLockRepository(db, overlapping))
+            .EvaluateRuleAsync(rule, Glucose(60), AlertEngineOptions.Default, CancellationToken.None);
+
+        evaluation.Transition.Type.Should().Be(ExcursionTransitionType.ExcursionOpened);
+        (await StoredAsync(tenant)).Should().Be(("active", evaluation.Transition.ExcursionId, false, 1));
+    }
+
+    /// <summary>
+    /// Two processes evaluate one rule: this one read a run old enough to open on, and before its write
+    /// the other found the child false and ended that run, without moving the tracker state.
+    /// </summary>
+    [NativeFact]
+    public async Task An_evaluation_whose_run_another_process_ended_opens_nothing()
+    {
+        var (tenant, rule, _) = await SeedAsync(active: false, AlertConditionType.Sustained, SustainedBody);
+        await using (var seed = Context(tenant))
+        {
+            seed.AlertConditionTimers.Add(new AlertConditionTimerEntity
+            {
+                TenantId = tenant,
+                AlertRuleId = rule.Id,
+                ConditionPath = "sustained",
+                FirstTrueAt = Now.UtcDateTime.AddMinutes(-10),
+            });
+            seed.AlertTrackerState.Add(new AlertTrackerStateEntity
+            {
+                AlertRuleId = rule.Id,
+                TenantId = tenant,
+                State = "idle",
+                UpdatedAt = Now.UtcDateTime.AddMinutes(-10),
+            });
+            await seed.SaveChangesAsync();
+        }
+        await using var db = Context(tenant);
+        var otherProcess = async () =>
+        {
+            await using var other = Context(tenant);
+            await Engine(new EditBeforeLockRepository(other, () => Task.CompletedTask))
+                .EvaluateRuleAsync(rule, Glucose(120), AlertEngineOptions.Default, CancellationToken.None);
+        };
+
+        var evaluation = await Engine(new EditBeforeLockRepository(db, otherProcess))
+            .EvaluateRuleAsync(rule, Glucose(60), AlertEngineOptions.Default, CancellationToken.None);
+
+        evaluation.Transition.Type.Should().Be(ExcursionTransitionType.None);
+        (await TimersAsync(tenant)).Should().Equal(
+            new Dictionary<string, DateTime> { ["sustained"] = Now.UtcDateTime }, "the low starts a new run");
         (await StoredAsync(tenant)).Should().Be(("idle", (Guid?)null, false, 0));
     }
 

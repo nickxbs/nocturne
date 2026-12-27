@@ -1,35 +1,33 @@
+using Nocturne.API.Tests.Infrastructure;
 using Nocturne.Core.Contracts.Notifications;
 using Nocturne.Core.Contracts.Multitenancy;
-using Nocturne.Core.Contracts.Auth;
 using Nocturne.Connectors.Core.Utilities;
-using Nocturne.API.Configuration;
-using Nocturne.API.Multitenancy;
-using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Logging.Abstractions;
-using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Time.Testing;
-using Moq;
 using Nocturne.API.Models.Requests.V4;
 using Nocturne.API.Services.Alerts;
 using Nocturne.API.Services.Auth;
 using Nocturne.API.Services.Chat;
 using Nocturne.API.Services.Identity;
-using Nocturne.Core.Models;
+using Nocturne.API.Services.Wrapped;
+using Nocturne.API.Tests.Services.Wrapped;
 using Nocturne.Core.Models.Alerts;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.Identity;
+using Nocturne.Core.Models.Wrapped;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
-using Nocturne.Infrastructure.Data.Interceptors;
+using Nocturne.Infrastructure.Data.Extensions;
+using Nocturne.Infrastructure.Data.Mappers;
 using Nocturne.Infrastructure.Data.Repositories;
+using Nocturne.Infrastructure.Data.Security;
 using Nocturne.Infrastructure.Data.Services;
 using Nocturne.Tests.Shared.Infrastructure;
 using Npgsql;
-using Xunit;
 
 namespace Nocturne.API.Tests.Services.Identity;
 
@@ -47,26 +45,13 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
 {
     private static readonly DateTimeOffset Now = new(2026, 11, 22, 9, 0, 0, TimeSpan.Zero);
 
-    public sealed class Database : IAsyncLifetime
-    {
-        public string AppConnectionString { get; private set; } = string.Empty;
-        public string MigratorConnectionString { get; private set; } = string.Empty;
-
-        public async Task InitializeAsync()
-        {
-            var database = await SharedPostgres.CreateMigratedDatabaseAsync("membership_access_end");
-            AppConnectionString = database.AppConnectionString;
-            MigratorConnectionString = database.MigratorConnectionString;
-        }
-
-        public Task DisposeAsync() => Task.CompletedTask;
-    }
+    public sealed class Database() : MigratedDatabase("membership_access_end");
 
     private NocturneDbContext Context(Guid tenant) =>
         TestContexts.Context(database.AppConnectionString, tenant);
 
     private static GrantRevocationService Revocation() =>
-        new(new GuestSessionCacheService(new MemoryCache(new MemoryCacheOptions())));
+        new(new GuestSessionCacheService(new MemoryCache(new MemoryCacheOptions())), new MemoryCache(new MemoryCacheOptions()));
 
     private sealed record Seeded(Guid Tenant, Guid Guest, Guid CaretakerRole, SuppliedContextFactory Contexts);
 
@@ -77,21 +62,14 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
         await using (var conn = new NpgsqlConnection(database.MigratorConnectionString))
         {
             await conn.OpenAsync();
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-                VALUES (@id, @slug, 'access-end-test', true, now(), now())
-                """;
-            cmd.Parameters.Add(new NpgsqlParameter("@id", tenant));
-            cmd.Parameters.Add(new NpgsqlParameter("@slug", $"{slug}-{tenant:N}"));
-            await cmd.ExecuteNonQueryAsync();
+            await conn.SeedTenantAsync(tenant, $"{slug}-{tenant:N}", "access-end-test");
         }
 
         var contexts = new SuppliedContextFactory(() => Context(tenant));
         var members = new TenantMembershipRepository(contexts, AccountLinkRoutes.Off);
         await members.SeedRolesAsync(tenant, CancellationToken.None);
         var caretaker = (await members.FindRoleIdBySlugAsync(tenant, RoleSeeds.Caretaker, CancellationToken.None))!.Value;
-        var guest = await new SubjectRepository(contexts, AccountLinkRoutes.Off)
+        var guest = await new SubjectRepository(contexts, AccountLinkRoutes.Off, time: TimeProvider.System)
             .CreateAsync(new NewSubject($"{slug}-guest"), CancellationToken.None);
         (await members.AddMemberAsync(new NewTenantMember(tenant, guest, [caretaker], AccessEndsAt: accessEndsAt) { How = MembershipJoinHow.Direct, By = null }, CancellationToken.None))
             .Should().BeTrue();
@@ -119,17 +97,7 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
             new NewOAuthGrant(null, seeded.Guest, OAuthGrantTypes.Direct, [Scope.GlucoseRead], "old uploader", grantHash, null, null, false),
             CancellationToken.None);
 
-        await using (var unit = await DbUnitOfWork.OpenForTenantAsync(seeded.Contexts, seeded.Tenant))
-        {
-            var members = new TenantMembershipRepository(unit, AccountLinkRoutes.Off);
-            await unit.CommitAsync(async ct =>
-            {
-                (await MembershipRemoval.ReplaceEndedAsync(
-                    unit, members, Revocation(), seeded.Tenant, seeded.Guest, Now.UtcDateTime, ct)).Should().ContainSingle(g => g.Id == grant);
-                (await members.AddMemberAsync(new NewTenantMember(seeded.Tenant, seeded.Guest, [seeded.CaretakerRole]) { How = MembershipJoinHow.Direct, By = null }, ct)).Should().BeTrue();
-                await unit.Context.SaveChangesAsync(ct);
-            });
-        }
+        (await Service(seeded.Contexts, Sessions()).AddMemberAsync(seeded.Tenant, seeded.Guest, [seeded.CaretakerRole], caller: null)).Should().BeTrue();
 
         var rows = await MembershipRowsAsync(seeded);
         rows.Should().ContainSingle().Which.Should().Match<(DateTime? AccessEndsAt, Guid Id)>(
@@ -143,13 +111,7 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
     {
         var seeded = await SeedAsync("live", Now.UtcDateTime.AddDays(1));
 
-        await using (var unit = await DbUnitOfWork.OpenForTenantAsync(seeded.Contexts, seeded.Tenant))
-        {
-            var members = new TenantMembershipRepository(unit, AccountLinkRoutes.Off);
-            var replaced = await unit.CommitAsync(ct =>
-                MembershipRemoval.ReplaceEndedAsync(unit, members, Revocation(), seeded.Tenant, seeded.Guest, Now.UtcDateTime, ct));
-            replaced.Should().BeNull();
-        }
+        (await Service(seeded.Contexts, Sessions()).AddMemberAsync(seeded.Tenant, seeded.Guest, [seeded.CaretakerRole], caller: null)).Should().BeFalse();
 
         (await MembershipRowsAsync(seeded)).Should().ContainSingle().Which.AccessEndsAt.Should().Be(Now.UtcDateTime.AddDays(1));
     }
@@ -183,6 +145,25 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
             Now.UtcDateTime.AddDays(7), clock.GetUtcNow().UtcDateTime, CancellationToken.None)).Should().Be(OwnerGuardedChange.Changed);
         (await directory.GetCandidatesAsync("discord", platformUser, CancellationToken.None))
             .Select(l => l.Label).Should().BeEquivalentTo(["ending", "staying"]);
+    }
+
+    [Theory]
+    [InlineData(10, 2, true)]
+    [InlineData(null, 2, true)]
+    [InlineData(2, 10, false)]
+    [InlineData(2, null, false)]
+    public async Task SettingTheAccessEndReportsTheEndOnlyWhenItIsLoweredOrNewlySet(int? endDays, int? newDays, bool reported)
+    {
+        var seeded = await SeedAsync("lowered", endDays is { } d ? Now.UtcDateTime.AddDays(d) : null);
+        var memberId = (await MembershipRowsAsync(seeded)).Single().Id;
+        var newEnd = newDays is { } n ? Now.UtcDateTime.AddDays(n) : (DateTime?)null;
+
+        var change = await OwnerGuardedWrites.SetAccessEndReportingAsync(
+            seeded.Contexts, AccountLinkRoutes.Off, seeded.Tenant, memberId, newEnd, Now.UtcDateTime, CancellationToken.None);
+
+        change.Outcome.Should().Be(OwnerGuardedChange.Changed);
+        change.AccessEndLoweredTo.Should().Be(reported ? newEnd : null);
+        (await MembershipRowsAsync(seeded)).Single().AccessEndsAt.Should().Be(newEnd);
     }
 
     /// <summary>An ended membership with a live grant and a chat link of its member, as a refused rejoin must leave it.</summary>
@@ -238,7 +219,7 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
         var tenant = state.Seeded.Tenant;
         var token = $"token-{Guid.NewGuid():N}";
         var invites = new MemberInviteRepository(state.Seeded.Contexts);
-        var inviteId = await invites.CreateAsync(
+        var inviteId = await state.Seeded.Contexts.StoreMemberInviteAsync(
             new NewMemberInvite(
                 tenant, await NewOwnerAsync(state.Seeded, "exhausted-owner"), HashUtils.Sha256Hex(token),
                 [state.Seeded.CaretakerRole], null, null, false, Now.UtcDateTime.AddDays(7), 1, Now.UtcDateTime, null),
@@ -247,15 +228,11 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
         var service = new MemberInviteService(
             new TenantMembershipRepository(state.Seeded.Contexts, AccountLinkRoutes.Off),
             new StaleInviteReads(state.Seeded.Contexts),
-            new SubjectRepository(state.Seeded.Contexts, AccountLinkRoutes.Off),
-            state.Seeded.Contexts,
+            new SubjectRepository(state.Seeded.Contexts, AccountLinkRoutes.Off, time: TimeProvider.System),
             Mock.Of<IJwtService>(),
             Mock.Of<ITenantRoleService>(),
-            Options.Create(new BaseDomainOptions { BaseDomain = "nocturne.example" }),
             new FakeTimeProvider(Now),
-            NullLogger<MemberInviteService>.Instance,
-            AccountLinkRoutes.Off,
-            Revocation(), InertTeamStaff.Announcer());
+            TestDirectMembership.Build(state.Seeded.Contexts, new FakeTimeProvider(Now)));
 
         var result = await service.AcceptInviteAsync(token, state.Seeded.Guest, tenant);
 
@@ -286,7 +263,7 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
         var service = new MembershipRequestService(
             new TenantRepository(state.Seeded.Contexts),
             new StaleRequestReads(state.Seeded.Contexts),
-            new SubjectRepository(state.Seeded.Contexts, AccountLinkRoutes.Off),
+            new SubjectRepository(state.Seeded.Contexts, AccountLinkRoutes.Off, time: TimeProvider.System),
             state.Seeded.Contexts,
             Mock.Of<ITenantRoleService>(r => r.ValidateRoleGrantAsync(
                     It.IsAny<Guid>(), It.IsAny<IReadOnlyCollection<Guid>>(), It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<CancellationToken>())
@@ -296,37 +273,29 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
             new FakeTimeProvider(Now),
             NullLogger<MembershipRequestService>.Instance,
             AccountLinkRoutes.Off,
-            Revocation(), InertTeamStaff.Announcer());
+            TestDirectMembership.Build(state.Seeded.Contexts, new FakeTimeProvider(Now)));
 
         var result = await service.ApproveRequestAsync(
-            requestId, tenant, [state.Seeded.CaretakerRole], Guid.NewGuid(), [Scope.FullAccess], accessEndsAt: null);
+            requestId, tenant, [state.Seeded.CaretakerRole], Guid.NewGuid(), [Scope.FullAccess], accessEndsAt: null, caller: null);
 
         result.Error.Should().Be("Request is no longer pending.");
         await ShouldBeUntouchedAsync(state);
-        (await new SubjectRepository(state.Seeded.Contexts, AccountLinkRoutes.Off).GetAsync(state.Seeded.Guest, CancellationToken.None))!
+        (await new SubjectRepository(state.Seeded.Contexts, AccountLinkRoutes.Off, time: TimeProvider.System).GetAsync(state.Seeded.Guest, CancellationToken.None))!
             .Should().Match<SubjectRecord>(s => !s.IsActive && s.ApprovalStatus == "Pending", "the activation rolled back with the rest");
     }
 
     private static readonly string[] GuestScopes = [Scope.GlucoseRead];
 
-    private TenantService Service(INocturneDbContextFactory contexts, GuestSessionCacheService sessions) => new(
+    private TenantService Service(
+        INocturneDbContextFactory contexts, GuestSessionCacheService sessions, IMemoryCache? routes = null) => TestTenantService.Build(
         contexts,
-        new TenantRepository(contexts),
-        new TenantMembershipRepository(contexts, AccountLinkRoutes.Off),
-        new SubjectRepository(contexts, AccountLinkRoutes.Off),
-        new MemoryCache(new MemoryCacheOptions()),
-        Options.Create(new OperatorConfiguration()),
-        Mock.Of<IHttpClientFactory>(),
-        Mock.Of<ITenantRoleService>(),
-        new GrantRevocationService(sessions),
-        new FakeTimeProvider(Now),
-        Mock.Of<ILogger<TenantService>>(),
-        AccountLinkRoutes.Off, InertTeamStaff.Announcer());
+        revocation: new GrantRevocationService(sessions, routes ?? new MemoryCache(new MemoryCacheOptions())),
+        time: new FakeTimeProvider(Now));
 
     private static GuestSessionCacheService Sessions() => new(new MemoryCache(new MemoryCacheOptions()));
 
     private Task<Guid> NewSubjectAsync(Seeded seeded, string name) =>
-        new SubjectRepository(seeded.Contexts, AccountLinkRoutes.Off).CreateAsync(new NewSubject(name), CancellationToken.None);
+        new SubjectRepository(seeded.Contexts, AccountLinkRoutes.Off, time: TimeProvider.System).CreateAsync(new NewSubject(name), CancellationToken.None);
 
     /// <summary>An owner of the tenant, whose membership never ends: a maker whose invites stay acceptable.</summary>
     private async Task<Guid> NewOwnerAsync(Seeded seeded, string name)
@@ -368,7 +337,7 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
 
     private async Task<OwnerGuardedChange> SetEndAsync(Seeded seeded, GuestSessionCacheService sessions, DateTime? end) =>
         await Service(seeded.Contexts, sessions).SetMemberAccessEndAsync(
-            seeded.Tenant, (await MembershipRowsAsync(seeded)).Single().Id, end, Now.UtcDateTime);
+            seeded.Tenant, (await MembershipRowsAsync(seeded)).Single().Id, end, Now.UtcDateTime, allows: null);
 
     [Fact]
     public async Task SettingAnEndDateCapsTheLinkThatWouldOutliveItAndLeavesOneThatEndsSooner()
@@ -396,6 +365,25 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
     }
 
     [Fact]
+    public async Task LoweringAnEndDateCapsAtTheLoweredEndAndWideningOrClearingItCapsNothing()
+    {
+        var current = Now.UtcDateTime.AddDays(5);
+        var seeded = await SeedAsync("cap-direction", accessEndsAt: current);
+        var owner = await NewSubjectAsync(seeded, "cap-direction-owner");
+        var link = await GuestLinkAsync(seeded, seeded.Guest, owner, Now.UtcDateTime.AddDays(40));
+
+        (await SetEndAsync(seeded, Sessions(), Now.UtcDateTime.AddDays(10))).Should().Be(OwnerGuardedChange.Changed);
+        (await LinkAsync(seeded, link)).ExpiresAt.Should().Be(Now.UtcDateTime.AddDays(40), "widening the end lowers nothing");
+
+        (await SetEndAsync(seeded, Sessions(), null)).Should().Be(OwnerGuardedChange.Changed);
+        (await LinkAsync(seeded, link)).ExpiresAt.Should().Be(Now.UtcDateTime.AddDays(40), "clearing the end lowers nothing");
+
+        var lowered = Now.UtcDateTime.AddDays(3);
+        (await SetEndAsync(seeded, Sessions(), lowered)).Should().Be(OwnerGuardedChange.Changed);
+        (await LinkAsync(seeded, link)).ExpiresAt.Should().Be(lowered);
+    }
+
+    [Fact]
     public async Task SettingAnEndDateCapsAGuestLinkAndAnAlertChannelTheMemberMade()
     {
         var seeded = await SeedAsync("cap-both", accessEndsAt: null);
@@ -411,6 +399,58 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
         (await MembershipRowsAsync(seeded)).Single().AccessEndsAt.Should().Be(end);
     }
 
+    [Fact]
+    public async Task SettingAnEndDateCapsThePublicLinksTheMemberMadeAndEvictsTheirRoutes()
+    {
+        var seeded = await SeedAsync("cap-wrapped", accessEndsAt: null);
+        var otherMember = await NewSubjectAsync(seeded, "cap-wrapped-member");
+        var (made, token) = await WrappedLinkAsync(seeded, seeded.Guest, WrappedSlideKind.Cover);
+        var (anothers, anothersToken) = await WrappedLinkAsync(seeded, otherMember, WrappedSlideKind.Cover);
+        var routes = new MemoryCache(new MemoryCacheOptions());
+        var platform = new SuppliedContextFactory(() => Context(Guid.Empty));
+        var reader = new WrappedPublicReader(platform, new TenantRepository(platform), routes, new FakeTimeProvider(Now));
+        (await reader.ReadAsync(token, CancellationToken.None)).Should().NotBeNull();
+        (await reader.ReadAsync(anothersToken, CancellationToken.None)).Should().NotBeNull();
+        var end = Now.UtcDateTime.AddDays(10);
+        var membership = (await MembershipRowsAsync(seeded)).Single().Id;
+
+        (await Service(seeded.Contexts, Sessions(), routes).SetMemberAccessEndAsync(seeded.Tenant, membership, end, Now.UtcDateTime, allows: null))
+            .Should().Be(OwnerGuardedChange.Changed);
+
+        routes.Count.Should().Be(1, "the member's route is evicted after the commit");
+        (await WrappedExpiryAsync(seeded, made)).Should().Be((end, end));
+        (await WrappedExpiryAsync(seeded, anothers)).Should().Be((Now.UtcDateTime.AddDays(30), Now.UtcDateTime.AddDays(30)));
+        (await reader.ReadAsync(token, CancellationToken.None)).Should().NotBeNull("the link works until the member's end");
+        var afterEnd = new WrappedPublicReader(
+            platform, new TenantRepository(platform), new MemoryCache(new MemoryCacheOptions()), new FakeTimeProvider(Now.AddDays(10)));
+        (await afterEnd.ReadAsync(token, CancellationToken.None)).Should().BeNull();
+        (await afterEnd.ReadAsync(anothersToken, CancellationToken.None)).Should().NotBeNull();
+
+        await using (var db = Context(seeded.Tenant))
+        {
+            var audit = await db.AuthAuditLog.AsNoTracking()
+                .Where(r => r.TenantId == seeded.Tenant && r.EventType == AuthAuditEventType.WrappedLinkCapped)
+                .Select(r => new { r.TargetSubjectId, r.DetailsJson })
+                .ToListAsync();
+            audit.Should().ContainSingle().Which.TargetSubjectId.Should().Be(seeded.Guest);
+            var details = System.Text.Json.JsonDocument.Parse(audit[0].DetailsJson!).RootElement;
+            details.GetProperty("link").GetString().Should().Be(made.ToString());
+            details.GetProperty("expires_at").GetDateTime().Should().Be(end);
+        }
+
+        (await Service(seeded.Contexts, Sessions(), routes).SetMemberAccessEndAsync(seeded.Tenant, membership, end.AddDays(5), Now.UtcDateTime, allows: null))
+            .Should().Be(OwnerGuardedChange.Changed);
+        (await WrappedExpiryAsync(seeded, made)).Should().Be((end, end), "a later end never lengthens a link");
+    }
+
+    private async Task<(DateTime Link, DateTime Route)> WrappedExpiryAsync(Seeded seeded, Guid linkId)
+    {
+        await using var db = Context(seeded.Tenant);
+        var link = await db.WrappedLinks.AsNoTracking().Where(l => l.Id == linkId).Select(l => l.ExpiresAt).SingleAsync();
+        var route = await db.WrappedLinkRoutes.AsNoTracking().Where(r => r.LinkId == linkId).Select(r => r.ExpiresAt).SingleAsync();
+        return (link, route);
+    }
+
     private async Task<Guid> SaveRuleWithChannelAsync(Seeded seeded, Guid addedBy)
     {
         List<AlertRuleChannelWrite> channels;
@@ -424,7 +464,7 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
         return await new AlertRuleRepository(seeded.Contexts, new FakeTimeProvider(Now)).CreateAsync(
             new NewAlertRule(
                 new AlertRuleWrite(
-                    "Urgent low", null, AlertConditionType.Threshold, """{"direction":"below","value":55}""",
+                    "Urgent low", null, AlertConditionType.Threshold, """{"schema_version":2,"operator":"<","value":55}""",
                     RuleScopeClass.Low, AlertRuleSeverity.Critical, IsEnabled: true, SortOrder: 0,
                     AllowThroughDnd: true, AutoResolveEnabled: false, AutoResolveParams: null, ClientConfiguration: "{}"),
                 channels),
@@ -507,7 +547,7 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
         var link = await GuestLinkAsync(seeded, owner, owner, expiresAt);
 
         (await Service(seeded.Contexts, Sessions()).SetMemberAccessEndAsync(
-                seeded.Tenant, ownerMember.Id, Now.UtcDateTime.AddHours(1), Now.UtcDateTime))
+                seeded.Tenant, ownerMember.Id, Now.UtcDateTime.AddHours(1), Now.UtcDateTime, allows: null))
             .Should().Be(OwnerGuardedChange.OwnerAccessEnds);
 
         (await LinkAsync(seeded, link)).ExpiresAt.Should().Be(expiresAt);
@@ -567,7 +607,7 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
         var failing = new SuppliedContextFactory(() => ContextRefusingGrantSaves(seeded.Tenant));
 
         await FluentActions.Awaiting(() => Service(failing, sessions).SetMemberAccessEndAsync(
-                seeded.Tenant, memberId, Now.UtcDateTime.AddHours(1), Now.UtcDateTime))
+                seeded.Tenant, memberId, Now.UtcDateTime.AddHours(1), Now.UtcDateTime, allows: null))
             .Should().ThrowAsync<InvalidOperationException>().WithMessage("grant save refused");
 
         (await MembershipRowsAsync(seeded)).Single().AccessEndsAt.Should().BeNull("the date and the cap commit together or not at all");
@@ -587,15 +627,13 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
         new(
             new TenantMembershipRepository(seeded.Contexts, AccountLinkRoutes.Off),
             staleInvites ? new StaleInviteReads(seeded.Contexts) : new MemberInviteRepository(seeded.Contexts),
-            new SubjectRepository(seeded.Contexts, AccountLinkRoutes.Off),
-            seeded.Contexts,
+            new SubjectRepository(seeded.Contexts, AccountLinkRoutes.Off, time: TimeProvider.System),
             Mock.Of<IJwtService>(),
             Mock.Of<ITenantRoleService>(),
-            Options.Create(new BaseDomainOptions { BaseDomain = "nocturne.example" }),
             new FakeTimeProvider(Now),
-            NullLogger<MemberInviteService>.Instance,
-            AccountLinkRoutes.Off,
-            new GrantRevocationService(sessions), InertTeamStaff.Announcer());
+            TestDirectMembership.Build(
+                seeded.Contexts, new FakeTimeProvider(Now),
+                new GrantRevocationService(sessions, new MemoryCache(new MemoryCacheOptions()))));
 
     private async Task<(string Token, Guid Link)> InviteAndLinkOfEndedMemberAsync(
         Seeded seeded, Guid dataOwner, GuestSessionCacheService sessions, bool claimLastUse)
@@ -603,7 +641,7 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
         var link = await GuestLinkAsync(seeded, seeded.Guest, dataOwner, Now.UtcDateTime.AddHours(48), sessions);
         var token = $"token-{Guid.NewGuid():N}";
         var invites = new MemberInviteRepository(seeded.Contexts);
-        var inviteId = await invites.CreateAsync(
+        var inviteId = await seeded.Contexts.StoreMemberInviteAsync(
             new NewMemberInvite(
                 seeded.Tenant, await NewOwnerAsync(seeded, $"owner-{Guid.NewGuid():N}"), HashUtils.Sha256Hex(token),
                 [seeded.CaretakerRole], null, null, false, Now.UtcDateTime.AddDays(7), 1, Now.UtcDateTime, null),
@@ -662,7 +700,7 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
         var anothers = await GuestLinkAsync(seeded, otherMember, owner, expiresAt, sessions);
         var otherTenant = await GuestLinkAsync(elsewhere, seeded.Guest, elsewhere.Guest, expiresAt);
 
-        (await Service(seeded.Contexts, sessions).RemoveMemberAsync(seeded.Tenant, seeded.Guest)).Ok.Should().BeTrue();
+        (await Service(seeded.Contexts, sessions).RemoveMemberAsync(seeded.Tenant, seeded.Guest, allows: null, caller: null)).Ok.Should().BeTrue();
 
         (await LinkAsync(seeded, made)).RevokedAt.Should().NotBeNull();
         (await LinkAsync(seeded, madeOnTheirOwnData)).RevokedAt.Should().NotBeNull();
@@ -680,26 +718,142 @@ public class MembershipAccessEndPostgresTests(MembershipAccessEndPostgresTests.D
         (await LinkAuditAsync(seeded, otherMember)).Should().BeEmpty();
     }
 
+    /// <summary>
+    /// A live public year-in-review card of <paramref name="slide"/> made by <paramref name="createdBy"/>, with its
+    /// image and route; returns its id and token.
+    /// </summary>
+    private async Task<(Guid Id, string Token)> WrappedLinkAsync(Seeded seeded, Guid createdBy, WrappedSlideKind slide)
+    {
+        var id = Guid.CreateVersion7();
+        var token = new ShareTokenGenerator().Generate();
+        var expiresAt = Now.UtcDateTime.AddDays(30);
+        await using var db = Context(seeded.Tenant);
+        db.WrappedLinks.Add(new WrappedLinkEntity
+        {
+            Id = id,
+            TenantId = seeded.Tenant,
+            CreatedBySubjectId = createdBy,
+            Kind = WrappedLinkEntity.CardKind,
+            Year = 2026,
+            SlideKind = WrappedLinkMapper.ToColumn(slide),
+            Payload = WrappedLinkPayload.Write(
+                WrappedPublicSnapshot.CardOf(WrappedPublicSnapshot.Strip(WrappedTestStories.Full()), slide)!),
+            CreatedAt = Now.UtcDateTime,
+            ExpiresAt = expiresAt,
+            Images =
+            [
+                new WrappedLinkImageEntity
+                {
+                    LinkId = id, TenantId = seeded.Tenant, Format = WrappedLinkImageEntity.CardFormat,
+                    Data = [1, 2, 3], ByteSize = 3, Sha256 = new string('a', 64),
+                },
+            ],
+        });
+        db.WrappedLinkRoutes.Add(new WrappedLinkRouteEntity
+        {
+            TokenHash = CredentialHash.ShareToken(token), TenantId = seeded.Tenant, LinkId = id, ExpiresAt = expiresAt,
+        });
+        await db.SaveChangesAsync();
+        return (id, token);
+    }
+
+    [Fact]
+    public async Task RemovingAMemberRevokesThePublicLinksTheyMadeEvictsTheirRoutesAndLeavesAnothersLive()
+    {
+        var seeded = await SeedAsync("remove-wrapped", accessEndsAt: null);
+        var otherMember = await NewSubjectAsync(seeded, "remove-wrapped-member");
+        var (made, token) = await WrappedLinkAsync(seeded, seeded.Guest, WrappedSlideKind.Cover);
+        var (anothers, anothersToken) = await WrappedLinkAsync(seeded, otherMember, WrappedSlideKind.Cover);
+        var routes = new MemoryCache(new MemoryCacheOptions());
+        var platform = new SuppliedContextFactory(() => Context(Guid.Empty));
+        var reader = new WrappedPublicReader(platform, new TenantRepository(platform), routes, new FakeTimeProvider(Now));
+        (await reader.ReadAsync(token, CancellationToken.None)).Should().NotBeNull();
+        (await reader.ReadAsync(anothersToken, CancellationToken.None)).Should().NotBeNull();
+        routes.Count.Should().Be(2, "both routes are held in memory before the removal");
+
+        (await Service(seeded.Contexts, Sessions(), routes).RemoveMemberAsync(seeded.Tenant, seeded.Guest, allows: null, caller: null)).Ok.Should().BeTrue();
+
+        routes.Count.Should().Be(1, "the removed member's route is evicted after the commit");
+        (await reader.ReadAsync(token, CancellationToken.None)).Should().BeNull();
+        (await reader.ReadImageAsync(token, WrappedCardFormat.Card, [], CancellationToken.None)).Should().BeNull();
+        (await reader.ReadAsync(anothersToken, CancellationToken.None)).Should().NotBeNull();
+
+        await using (var db = Context(seeded.Tenant))
+        {
+            var revoked = await db.WrappedLinks.AsNoTracking().SingleAsync(l => l.Id == made);
+            revoked.RevokedAt.Should().Be(Now.UtcDateTime);
+            revoked.RevokedBySubjectId.Should().BeNull();
+            revoked.Payload.Should().BeNull();
+            (await db.WrappedLinkImages.AnyAsync(i => i.LinkId == made)).Should().BeFalse();
+            (await db.WrappedLinkRoutes.AnyAsync(r => r.LinkId == made)).Should().BeFalse();
+            (await db.WrappedLinks.AsNoTracking().SingleAsync(l => l.Id == anothers)).RevokedAt.Should().BeNull();
+
+            var audit = await db.AuthAuditLog.AsNoTracking()
+                .Where(r => r.EventType == AuthAuditEventType.WrappedLinkRevoked)
+                .Select(r => new { r.TargetSubjectId, r.DetailsJson })
+                .ToListAsync();
+            audit.Should().ContainSingle().Which.TargetSubjectId.Should().Be(seeded.Guest);
+            System.Text.Json.JsonDocument.Parse(audit[0].DetailsJson!).RootElement.GetProperty("link").GetString()
+                .Should().Be(made.ToString());
+        }
+    }
+
     [Fact]
     public async Task ARemovalThatRollsBackRevokesNoLink()
     {
         var seeded = await SeedAsync("remove-rollback", accessEndsAt: null);
         var owner = await NewSubjectAsync(seeded, "remove-rollback-owner");
         var link = await GuestLinkAsync(seeded, seeded.Guest, owner, Now.UtcDateTime.AddHours(48));
+        var (wrapped, token) = await WrappedLinkAsync(seeded, seeded.Guest, WrappedSlideKind.Cover);
 
         await using (var unit = await DbUnitOfWork.OpenForTenantAsync(seeded.Contexts, seeded.Tenant))
         {
-            var members = new TenantMembershipRepository(unit, AccountLinkRoutes.Off);
-            var member = (await members.FindMemberAsync(seeded.Tenant, seeded.Guest, CancellationToken.None))!;
             await FluentActions.Awaiting(() => unit.CommitAsync(async ct =>
             {
-                await MembershipRemoval.StageAsync(unit, members, Revocation(), seeded.Tenant, member, MembershipEndHow.Removed, Now.UtcDateTime, ct);
+                (await MembershipRemovals.StageAsync(unit, Revocation(), seeded.Tenant, seeded.Guest, Now.UtcDateTime, ct))
+                    .Outcome.Should().Be(OwnerGuardedChange.Changed);
                 throw new InvalidOperationException("rolled back");
-            })).Should().ThrowAsync<InvalidOperationException>();
+            })).Should().ThrowAsync<InvalidOperationException>().WithMessage("rolled back");
         }
 
         (await LinkAsync(seeded, link)).RevokedAt.Should().BeNull();
         (await MembershipRowsAsync(seeded)).Should().ContainSingle();
         (await LinkAuditAsync(seeded, seeded.Guest)).Should().BeEmpty();
+        await WrappedLinkSurvivesAsync(seeded, wrapped, token);
+    }
+
+    [Fact]
+    public async Task ARemovalRefusedForTheLastOwnerRevokesNoPublicLink()
+    {
+        var seeded = await SeedAsync("remove-last-owner", accessEndsAt: null);
+        var owner = await NewOwnerAsync(seeded, "remove-last-owner-owner");
+        var (wrapped, token) = await WrappedLinkAsync(seeded, owner, WrappedSlideKind.Cover);
+
+        var result = await Service(seeded.Contexts, Sessions()).RemoveMemberAsync(seeded.Tenant, owner, allows: null, caller: null);
+
+        result.Ok.Should().BeFalse();
+        result.ErrorDescription.Should().Be(TenantOwnerFilter.LastOwnerRefusal);
+        await WrappedLinkSurvivesAsync(seeded, wrapped, token);
+    }
+
+    /// <summary>The link is live with its payload, image and route, its token serves it, and no revoke row names it.</summary>
+    private async Task WrappedLinkSurvivesAsync(Seeded seeded, Guid linkId, string token)
+    {
+        await using (var db = Context(seeded.Tenant))
+        {
+            var link = await db.WrappedLinks.AsNoTracking().SingleAsync(l => l.Id == linkId);
+            link.RevokedAt.Should().BeNull();
+            link.Payload.Should().NotBeNull();
+            (await db.WrappedLinkImages.AnyAsync(i => i.LinkId == linkId)).Should().BeTrue();
+            (await db.WrappedLinkRoutes.AnyAsync(r => r.LinkId == linkId)).Should().BeTrue();
+            (await db.AuthAuditLog.AnyAsync(r => r.TenantId == seeded.Tenant && r.EventType == AuthAuditEventType.WrappedLinkRevoked))
+                .Should().BeFalse();
+        }
+
+        var platform = new SuppliedContextFactory(() => Context(Guid.Empty));
+        var reader = new WrappedPublicReader(
+            platform, new TenantRepository(platform), new MemoryCache(new MemoryCacheOptions()), new FakeTimeProvider(Now));
+        (await reader.ReadAsync(token, CancellationToken.None)).Should().NotBeNull();
+        (await reader.ReadImageAsync(token, WrappedCardFormat.Card, [], CancellationToken.None)).Should().NotBeNull();
     }
 }

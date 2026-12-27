@@ -1,14 +1,17 @@
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Nocturne.Connectors.Core.Interfaces;
 using Nocturne.Connectors.Core.Models;
+using Nocturne.Connectors.Core.Utilities;
 using Nocturne.Core.Contracts.Connectors;
+using Nocturne.Core.Models.Connectors;
 
 namespace Nocturne.Connectors.Core.Services;
 
 public class ConnectorConfigurationLoader<TConfig>(
     IConnectorRegistration<TConfig> registration,
-    IConnectorConfigurationService configService,
+    [FromKeyedServices(ConnectorServiceKeys.Configuration)] IConnectorConfigurationService configService,
     ILogger<ConnectorConfigurationLoader<TConfig>> logger,
     TimeProvider timeProvider)
     : IConnectorConfigurationLoader<TConfig>
@@ -33,18 +36,29 @@ public class ConnectorConfigurationLoader<TConfig>(
                 // "configuration not found" health-state noise across all tenants. The secrets live
                 // on the same row, so there is nothing to read for them either.
                 config = ConnectorConfigurationReader<TConfig>.Seed(registration.Defaults, null);
-                config.Enabled = false;
+                config.StopSyncing(ConnectorSyncReason.NotSetUp, "Not syncing: the connector has no stored configuration.");
                 return config;
             }
 
             await _reader.ApplySecretsAsync(config, null, ct);
         }
-        catch (Exception ex) when (ex is InvalidOperationException or JsonException)
+        catch (JsonException ex)
         {
             logger.LogWarning(ex,
                 "Failed to load database configuration for {ConnectorName}",
                 registration.ConnectorName);
             config ??= ConnectorConfigurationReader<TConfig>.Seed(registration.Defaults, null);
+            const string unreadable = "Not syncing: the stored settings failed to load.";
+            config.StopSyncing(ConnectorSyncReason.UnreadableSettings, unreadable);
+            await ReportNotSyncingAsync(ConnectorSyncReason.UnreadableSettings, unreadable, ct);
+            return config;
+        }
+
+        if (config.Enabled && config.UnreadableAddresses.Count > 0)
+        {
+            const string unreadable = "Not syncing: a stored address does not decrypt under the instance key.";
+            config.StopSyncing(ConnectorSyncReason.UnreadableAddress, unreadable);
+            await ReportNotSyncingAsync(ConnectorSyncReason.UnreadableAddress, unreadable, ct);
         }
 
         // A connector can have a config row that is enabled yet missing its required credentials —
@@ -61,11 +75,14 @@ public class ConnectorConfigurationLoader<TConfig>(
                 logger.LogDebug(
                     "{ConnectorName} is enabled but missing required configuration ({Missing}); skipping sync",
                     registration.ConnectorName, string.Join(", ", missing));
-                config.Enabled = false;
 
                 // The tenant turned this connector on, so silence is the wrong answer: skipping with
                 // only a debug log leaves it reporting healthy while it never syncs at all.
-                await ReportIncompleteConfigurationAsync(missing, ct);
+                var detail =
+                    $"Not syncing: {string.Join(", ", missing)} {(missing.Count == 1 ? "is" : "are")} required "
+                    + "but not configured.";
+                config.StopSyncing(ConnectorSyncReason.NotSetUp, detail);
+                await ReportNotSyncingAsync(ConnectorSyncReason.NotSetUp, detail, ct);
             }
         }
 
@@ -73,29 +90,27 @@ public class ConnectorConfigurationLoader<TConfig>(
     }
 
     /// <summary>
-    ///     Records the missing configuration as the connector's health state, so the tenant sees why
-    ///     it is not syncing. Written only when it differs from what is already stored — this runs on
-    ///     every poll cycle, and rewriting an unchanged message would be a needless write each time.
+    ///     Records why the connector is not syncing as its health state, so the tenant sees it. Written
+    ///     only when it differs from what is already stored. This runs on every poll cycle, and
+    ///     rewriting an unchanged message would be a needless write each time.
     /// </summary>
-    private async Task ReportIncompleteConfigurationAsync(IReadOnlyList<string> missing, CancellationToken ct)
+    private async Task ReportNotSyncingAsync(ConnectorSyncReason reason, string message, CancellationToken ct)
     {
-        var message = $"Not syncing: {string.Join(", ", missing)} {(missing.Count == 1 ? "is" : "are")} required "
-                      + "but not configured.";
-
         try
         {
             var health = await configService.GetHealthStateAsync(registration.ConnectorName, ct);
-            if (health is { IsHealthy: false } && health.LastErrorMessage == message)
+            if (health is { IsHealthy: false } && health.LastErrorReason == reason && health.LastErrorMessage == message)
                 return;
 
             await configService.UpdateHealthStateAsync(
                 registration.ConnectorName,
                 lastErrorMessage: message,
+                lastErrorReason: reason,
                 lastErrorAt: _timeProvider.GetUtcNow().UtcDateTime,
                 isHealthy: false,
                 ct: ct);
         }
-        catch (InvalidOperationException ex)
+        catch (Exception ex) when (ConnectorFaults.IsStoreFailure(ex, ct))
         {
             logger.LogWarning(ex,
                 "Failed to record incomplete configuration for {ConnectorName}",

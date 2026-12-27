@@ -1,20 +1,13 @@
-using FluentAssertions;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging.Abstractions;
-using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Time.Testing;
-using Moq;
-using Nocturne.API.Configuration;
 using Nocturne.API.Services.Auth;
 using Nocturne.API.Services.Identity;
-using Nocturne.Core.Contracts.Auth;
-using Nocturne.Core.Contracts.Multitenancy;
-using Nocturne.Core.Models;
+using Nocturne.API.Tests.Infrastructure;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.Identity;
 using Nocturne.Infrastructure.Data.Repositories;
 using Nocturne.Tests.Shared.Infrastructure;
-using Xunit;
 
 namespace Nocturne.API.Tests.Services.Identity;
 
@@ -29,9 +22,10 @@ public partial class TeamAccessEndPostgresTests
     private IEnumerable<RecordingNotices.Notice> LiveFor(Guid user, string type) =>
         _notices.Live.Where(n => n.User == user.ToString() && n.Type == type);
 
-    private RecordingNotices.Notice? Waiting(Guid owner) => LiveFor(owner, TeamStaffAnnouncer.WaitingType).SingleOrDefault();
+    private RecordingNotices.Notice? Waiting(Guid owner) => LiveFor(owner, InAppNotificationType.TeamStaffWaiting.ToWireString()).SingleOrDefault();
 
-    private static int CountOf(RecordingNotices.Notice? notice) => int.Parse(notice!.Metadata![TeamStaffAnnouncer.CountKey].ToString()!);
+    private static int CountOf(RecordingNotices.Notice? notice) =>
+        int.Parse((notice ?? throw new InvalidOperationException("There is no notice to count.")).Metadata.TextAt(TeamStaffAnnouncer.CountKey));
 
     private async Task<List<Guid>> JoinStaffAsync(Team team, int count)
     {
@@ -47,7 +41,7 @@ public partial class TeamAccessEndPostgresTests
         var (site, team, _, first) = await WaitingStaffAsync("notice-count", new TeamStaffNarrowing(null, false, null));
         var more = await JoinStaffAsync(team, 10);
         var notice = Waiting(site.Owner)!;
-        (notice.Tenant, notice.Source, notice.Title).Should().Be((site.Tenant, team.Id.ToString(), TeamStaffAnnouncer.WaitingTitleKey));
+        (notice.Tenant, notice.Source, notice.Title).Should().Be((site.Tenant, team.Id.ToString(), NotificationLabel.TeamStaffWaiting.ToWireString()));
         CountOf(notice).Should().Be(11);
         notice.Metadata!.Keys.Should().BeEquivalentTo(TeamStaffAnnouncer.TeamKey, TeamStaffAnnouncer.TeamIdKey, TeamStaffAnnouncer.CountKey);
 
@@ -57,7 +51,7 @@ public partial class TeamAccessEndPostgresTests
 
         (await DeclineStaffAsync(site, team, site.Owner, first)).Should().Be(OwnerDecision.Decided);
         Waiting(site.Owner).Should().BeNull();
-        _notices.All.Where(n => n.Type == TeamStaffAnnouncer.WaitingType).Should().OnlyContain(n => n.Archived != null);
+        _notices.All.Where(n => n.Type == InAppNotificationType.TeamStaffWaiting.ToWireString()).Should().OnlyContain(n => n.Archived != null);
     }
 
     [Fact]
@@ -106,10 +100,10 @@ public partial class TeamAccessEndPostgresTests
         var team = await TeamAsync("Clinic");
         await JoinStaffAsync(team, 3);
 
-        await FollowAsync(team, site, Gives(site, [site.ViewerRole], teamManagesStaff: false));
+        await FollowAsync(team, site, Gives(site, [site.ViewerRole], staffRule: TeamStaffRule.OwnerApproves));
 
         CountOf(Waiting(site.Owner)).Should().Be(3);
-        LiveFor(site.Owner, TeamStaffAnnouncer.JoinedType).Should().BeEmpty();
+        LiveFor(site.Owner, InAppNotificationType.TeamStaffJoined.ToWireString()).Should().BeEmpty();
     }
 
     [Fact]
@@ -121,8 +115,8 @@ public partial class TeamAccessEndPostgresTests
 
         await FollowAsync(team, site);
 
-        var joined = LiveFor(site.Owner, TeamStaffAnnouncer.JoinedType).Should().ContainSingle().Subject;
-        (joined.Source, joined.Title).Should().Be((team.Id.ToString(), TeamStaffAnnouncer.JoinedTitleKey));
+        var joined = LiveFor(site.Owner, InAppNotificationType.TeamStaffJoined.ToWireString()).Should().ContainSingle().Subject;
+        (joined.Source, joined.Title).Should().Be((team.Id.ToString(), NotificationLabel.TeamStaffJoined.ToWireString()));
         Waiting(site.Owner).Should().BeNull();
     }
 
@@ -138,7 +132,7 @@ public partial class TeamAccessEndPostgresTests
         await JoinStaffAsync(team);
 
         _notices.Live.Should().ContainSingle().Which.Should().Match<RecordingNotices.Notice>(n =>
-            n.User == site.Owner.ToString() && n.Type == TeamStaffAnnouncer.JoinedType && n.Source == team.Id.ToString());
+            n.User == site.Owner.ToString() && n.Type == InAppNotificationType.TeamStaffJoined.ToWireString() && n.Source == team.Id.ToString());
     }
 
     [Fact]
@@ -148,10 +142,10 @@ public partial class TeamAccessEndPostgresTests
         await JoinStaffAsync(team, 2);
         CountOf(Waiting(site.Owner)).Should().Be(3);
 
-        await SetStaffRuleAsync(site, team, true);
+        await SetStaffRuleAsync(site, team, TeamStaffRule.TeamDecides);
 
         Waiting(site.Owner).Should().BeNull();
-        LiveFor(site.Owner, TeamStaffAnnouncer.JoinedType).Should().ContainSingle();
+        LiveFor(site.Owner, InAppNotificationType.TeamStaffJoined.ToWireString()).Should().ContainSingle();
     }
 
     [Fact]
@@ -199,13 +193,13 @@ public partial class TeamAccessEndPostgresTests
                 await DeclineStaffAsync(site, team, site.Owner, staff);
                 break;
             case Ending.SwitchOn:
-                await SetStaffRuleAsync(site, team, true);
+                await SetStaffRuleAsync(site, team, TeamStaffRule.TeamDecides);
                 break;
             case Ending.Leave:
                 await Service(Guid.Empty, staff).RemoveStaffAsync(team.Id, staff, staff, Ct);
                 break;
             case Ending.Stop:
-                await Service(site.Tenant, site.Owner).StopAsync(site.Tenant, team.Id, Ct);
+                await Service(site.Tenant, site.Owner).StopAsync(site.Tenant, team.Id, site.Owner, Ct);
                 break;
             case Ending.DeleteTeam:
                 (await Service(Guid.Empty, team.Manager).DeleteTeamAsync(team.Id, team.Manager, Ct)).Should().Be(TeamDeletion.Deleted);
@@ -213,7 +207,7 @@ public partial class TeamAccessEndPostgresTests
         }
 
         Waiting(site.Owner).Should().BeNull();
-        _notices.All.Where(n => n.Type == TeamStaffAnnouncer.WaitingType).Should().OnlyContain(n => n.Archived == NotificationArchiveReason.ConditionMet);
+        _notices.All.Where(n => n.Type == InAppNotificationType.TeamStaffWaiting.ToWireString()).Should().OnlyContain(n => n.Archived == NotificationArchiveReason.ConditionMet);
     }
 
     [Fact]
@@ -226,7 +220,7 @@ public partial class TeamAccessEndPostgresTests
         (await Members(site.Tenant).AddMemberAsync(new NewTenantMember(site.Tenant, second, [ownerRole]) { How = MembershipJoinHow.Direct, By = null }, Ct))
             .Should().BeTrue();
         await DirectMemberAsync(site, await NewSubjectAsync("viewer"), null);
-        await FollowAsync(team, site, Gives(site, [site.ViewerRole], teamManagesStaff: false));
+        await FollowAsync(team, site, Gives(site, [site.ViewerRole], staffRule: TeamStaffRule.OwnerApproves));
 
         await JoinStaffAsync(team, 2);
 
@@ -240,7 +234,7 @@ public partial class TeamAccessEndPostgresTests
             .Should().BeTrue();
 
     private async Task ReplaceRoleAsync(Site site, Guid subject, Guid removed, Guid added) =>
-        (await Tenants(site.Tenant).ReplaceMemberRolesAsync(site.Tenant, await MemberIdAsync(site, subject), [removed], [added], Ct))
+        (await Tenants(site.Tenant).ReplaceMemberRolesAsync(site.Tenant, await MemberIdAsync(site, subject), [removed], [added], allows: null, Ct))
             .Should().Be(OwnerGuardedChange.Changed);
 
     /// <summary>A site whose team's staff wait for its approval, and a second owner of it who is one of those staff.</summary>
@@ -250,7 +244,7 @@ public partial class TeamAccessEndPostgresTests
         var team = await TeamAsync("Clinic");
         var staffOwner = await NewSubjectAsync("staff-owner");
         await AddOwnerAsync(site, staffOwner);
-        var access = await FollowAsync(team, site, Gives(site, [site.ViewerRole], teamManagesStaff: false));
+        var access = await FollowAsync(team, site, Gives(site, [site.ViewerRole], staffRule: TeamStaffRule.OwnerApproves));
         await JoinStaffAsync(team, staffOwner);
         (await StatusAsync(access, staffOwner)).Should().Be(TeamSiteStaffStatus.Pending);
         Waiting(site.Owner).Should().BeNull("an owner is not counted");
@@ -265,7 +259,7 @@ public partial class TeamAccessEndPostgresTests
         await ReplaceRoleAsync(site, stepping, await OwnerRoleAsync(site), site.ViewerRole);
 
         CountOf(Waiting(site.Owner)).Should().Be(1);
-        LiveFor(stepping, TeamStaffAnnouncer.WaitingType).Should().BeEmpty("they are no longer an owner");
+        LiveFor(stepping, InAppNotificationType.TeamStaffWaiting.ToWireString()).Should().BeEmpty("they are no longer an owner");
     }
 
     [Fact]
@@ -273,7 +267,7 @@ public partial class TeamAccessEndPostgresTests
     {
         var (site, removed) = await PendingStaffOwnerAsync("notice-remove-owner");
 
-        (await Tenants(site.Tenant).RemoveMemberAsync(site.Tenant, removed, Ct)).Ok.Should().BeTrue();
+        (await Tenants(site.Tenant).RemoveMemberAsync(site.Tenant, removed, allows: null, caller: null, Ct)).Ok.Should().BeTrue();
 
         CountOf(Waiting(site.Owner)).Should().Be(1);
     }
@@ -285,7 +279,7 @@ public partial class TeamAccessEndPostgresTests
         var (site, ending) = await PendingStaffOwnerAsync("notice-owner-end");
         var member = (await Members(site.Tenant).FindMemberAsync(site.Tenant, ending, Ct))!;
 
-        (await Tenants(site.Tenant).SetMemberAccessEndAsync(site.Tenant, member.Id, Now.AddDays(-1), Now, Ct))
+        (await Tenants(site.Tenant).SetMemberAccessEndAsync(site.Tenant, member.Id, Now.AddDays(-1), Now, allows: null, Ct))
             .Should().Be(OwnerGuardedChange.OwnerAccessEnds);
 
         Waiting(site.Owner).Should().BeNull();
@@ -298,7 +292,7 @@ public partial class TeamAccessEndPostgresTests
         var team = await TeamAsync("Clinic");
         var promoted = await NewSubjectAsync("promoted");
         await DirectMemberAsync(site, promoted, null);
-        await FollowAsync(team, site, Gives(site, [site.ViewerRole], teamManagesStaff: false));
+        await FollowAsync(team, site, Gives(site, [site.ViewerRole], staffRule: TeamStaffRule.OwnerApproves));
         await JoinStaffAsync(team, 2);
         Waiting(promoted).Should().BeNull();
 
@@ -314,7 +308,7 @@ public partial class TeamAccessEndPostgresTests
         var team = await TeamAsync("Clinic");
         var former = await NewSubjectAsync("former-owner");
         await AddOwnerAsync(site, former);
-        await FollowAsync(team, site, Gives(site, [site.ViewerRole], teamManagesStaff: false));
+        await FollowAsync(team, site, Gives(site, [site.ViewerRole], staffRule: TeamStaffRule.OwnerApproves));
         await JoinStaffAsync(team, 2);
         CountOf(Waiting(former)).Should().Be(2);
 
@@ -351,8 +345,7 @@ public partial class TeamAccessEndPostgresTests
         await Announcer(Contexts(Guid.Empty)).AnnounceAsync(recount);
         CountOf(Waiting(site.Owner)).Should().Be(1);
 
-        await NpgsqlTestCommands.ExecuteAsync(database.MigratorConnectionString, $"""
-            SELECT set_config('app.current_tenant_id', '{site.Tenant}', false);
+        await NpgsqlTestCommands.ExecuteAsTenantAsync(database.MigratorConnectionString, site.Tenant, $"""
             UPDATE team_tenant_access SET access_ends_at = '{past}' WHERE id = '{access}';
             """);
         await Announcer(Contexts(Guid.Empty)).AnnounceAsync(recount);
@@ -366,7 +359,7 @@ public partial class TeamAccessEndPostgresTests
         var team = await TeamAsync("Clinic");
         var access = await FollowAsync(team, site, Gives(site, [site.ViewerRole, site.CaretakerRole]));
         var staff = await JoinStaffAsync(team);
-        LiveFor(site.Owner, TeamStaffAnnouncer.JoinedType).Should().ContainSingle();
+        LiveFor(site.Owner, InAppNotificationType.TeamStaffJoined.ToWireString()).Should().ContainSingle();
         foreach (var notice in _notices.Live)
             notice.Archived = NotificationArchiveReason.Dismissed;
 
@@ -381,8 +374,7 @@ public partial class TeamAccessEndPostgresTests
     }
 
     private Task ApproveRowAsync(Site site, Guid access, Guid staff) =>
-        NpgsqlTestCommands.ExecuteAsync(database.MigratorConnectionString, $"""
-            SELECT set_config('app.current_tenant_id', '{site.Tenant}', false);
+        NpgsqlTestCommands.ExecuteAsTenantAsync(database.MigratorConnectionString, site.Tenant, $"""
             UPDATE team_site_staff SET status = '{TeamSiteStaffStatus.Approved}'
              WHERE team_tenant_access_id = '{access}'
                AND team_member_id IN (SELECT id FROM team_members WHERE subject_id = '{staff}');
@@ -430,7 +422,7 @@ public partial class TeamAccessEndPostgresTests
         await ahead.WaitAsync(Eventually.DefaultPatience);
         await behind.WaitAsync(Eventually.DefaultPatience);
 
-        CountOf(LiveFor(site.Owner, TeamStaffAnnouncer.WaitingType).Should().ContainSingle().Subject).Should().Be(1);
+        CountOf(LiveFor(site.Owner, InAppNotificationType.TeamStaffWaiting.ToWireString()).Should().ContainSingle().Subject).Should().Be(1);
     }
 
     [Fact]
@@ -449,7 +441,7 @@ public partial class TeamAccessEndPostgresTests
         await rename.AnnounceAsync(team.Id, team.Name);
 
         _notices.Live.Where(n => n.User == site.Owner.ToString()).Select(n => n.Type).Should().BeEquivalentTo(
-            TeamStaffAnnouncer.WaitingType, TeamRenameAnnouncer.NotificationType);
+            InAppNotificationType.TeamStaffWaiting.ToWireString(), InAppNotificationType.TeamRenamed.ToWireString());
     }
 
     [Fact]
@@ -457,7 +449,7 @@ public partial class TeamAccessEndPostgresTests
     {
         var site = await SiteAsync("notice-refused");
         var team = await TeamAsync("Clinic");
-        await FollowAsync(team, site, Gives(site, [site.ViewerRole], teamManagesStaff: false));
+        await FollowAsync(team, site, Gives(site, [site.ViewerRole], staffRule: TeamStaffRule.OwnerApproves));
         var staff = await NewSubjectAsync("staff");
         var token = await StaffInviteAsync(team, new TeamStaffNarrowing(null, false, null));
         (await Service(Guid.Empty, staff).JoinStaffAsync(token, staff, Ct)).Refusal.Should().BeNull();
@@ -471,19 +463,10 @@ public partial class TeamAccessEndPostgresTests
     private TenantService Tenants(Guid tenant)
     {
         var contexts = Contexts(tenant, null);
-        return new TenantService(
+        return TestTenantService.Build(
             contexts,
-            new TenantRepository(contexts),
-            new TenantMembershipRepository(contexts, AccountLinkRoutes.Off),
-            new SubjectRepository(contexts, AccountLinkRoutes.Off),
-            new MemoryCache(new MemoryCacheOptions()),
-            Options.Create(new OperatorConfiguration()),
-            Mock.Of<IHttpClientFactory>(),
-            Mock.Of<ITenantRoleService>(),
-            new GrantRevocationService(NewSessions()),
-            new FakeTimeProvider(new DateTimeOffset(Now)),
-            NullLogger<TenantService>.Instance,
-            AccountLinkRoutes.Off,
-            Announcer(contexts));
+            revocation: new GrantRevocationService(NewSessions(), new MemoryCache(new MemoryCacheOptions())),
+            time: new FakeTimeProvider(new DateTimeOffset(Now)),
+            announcer: Announcer(contexts));
     }
 }

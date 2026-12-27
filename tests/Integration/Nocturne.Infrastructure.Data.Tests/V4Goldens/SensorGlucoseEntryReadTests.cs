@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Contracts.V4.Repositories;
@@ -36,7 +37,7 @@ public class SensorGlucoseEntryReadTests(V4GoldenFixture fixture)
             TrendRate = i % 2 == 0 ? 1.5 : null, Noise = i % 2 == 0 ? 2 : null,
             Filtered = i % 2 == 0 ? 12345 : null, Unfiltered = i % 2 == 0 ? 23456 : null,
             Delta = i % 2 == 0 ? -1.5 : null, Rssi = i % 2 == 0 ? 100 : null,
-            AdditionalProperties = new() { ["ignored"] = "legacy projection does not read this" },
+            AdditionalProperties = new() { ["units"] = "mg/dl" },
             SmoothedMgdl = 101, UnsmoothedMgdl = 99,
         }), WriteOrigin.Backfill);
 
@@ -46,7 +47,8 @@ public class SensorGlucoseEntryReadTests(V4GoldenFixture fixture)
         LegacyJson(slim).Should().Be(LegacyJson(full));
         LegacyJson(CanonicalGlucoseStream.Select(slim, [primary])).Should()
             .Be(LegacyJson(CanonicalGlucoseStream.Select(full, [primary])));
-        slim.Should().OnlyContain(r => r.AdditionalProperties == null && r.SmoothedMgdl == null);
+        slim.Should().OnlyContain(r => r.SmoothedMgdl == null);
+        slim.Select(r => r.AdditionalProperties?["units"]?.ToString()).Should().AllBe("mg/dl");
 
         // The stored stream decision reads back as the rule over the whole window.
         var canonical = await repo.GetForEntriesAsync(start, start.AddMinutes(25), null, null, 100,
@@ -142,6 +144,37 @@ public class SensorGlucoseEntryReadTests(V4GoldenFixture fixture)
         await HistorySettle.UntilHorizonPassesAsync(scope.ServiceProvider);
         (await repo.GetCanonicalModifiedSinceAsync(0, 100))
             .Select(h => (h.Record.Id, h.Deleted)).Should().BeEquivalentTo(new[] { (winner.Id, false), (loser.Id, true) });
+    }
+
+    /// <summary>
+    /// The web app sorts readings of one time by the text of their record ids. The same ids are in
+    /// its window-list.test.ts.
+    /// </summary>
+    [Fact]
+    public async Task TheTextOfAnIdSortsAsPostgresSortsTheId()
+    {
+        string[] newestFirst =
+        [
+            "ffffffff-0000-7000-8000-000000000000",
+            "80000000-0000-7000-8000-000000000000",
+            "7fffffff-ffff-7fff-bfff-ffffffffffff",
+            "0198c2a4-ff00-7000-8000-000000000000",
+            "0198c2a4-00ff-7fff-8000-000000000000",
+            "0198c2a4-00ff-7001-8000-000000000000",
+            "0198c2a4-00ff-7000-bf00-000000000000",
+            "0198c2a4-00ff-7000-80ff-000000000000",
+            "0198c2a4-00ff-7000-8000-a00000000000",
+            "0198c2a4-00ff-7000-8000-900000000000",
+            "0198c2a4-00ff-7000-8000-000000000001",
+        ];
+        var ids = newestFirst.Select(Guid.Parse).Reverse().ToArray();
+
+        var stored = await fixture.QueryAsync(Guid.NewGuid(), db =>
+            db.Database.SqlQuery<Guid>($"SELECT id AS \"Value\" FROM unnest({ids}) AS id ORDER BY id DESC").ToListAsync());
+
+        stored.Select(id => id.ToString()).Should().Equal(newestFirst);
+        ids.OrderDescending().Should().Equal(stored);
+        newestFirst.OrderDescending(StringComparer.Ordinal).Should().Equal(newestFirst);
     }
 
     private static string LegacyJson(IEnumerable<SensorGlucose> readings) =>

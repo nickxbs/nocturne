@@ -3,6 +3,7 @@ using Moq;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Contracts.Notifications;
 using Nocturne.Core.Models;
+using Nocturne.Tests.Shared.Infrastructure;
 
 namespace Nocturne.API.Tests.Services.Identity;
 
@@ -42,7 +43,7 @@ internal sealed class RecordingNotices
     public IServiceProvider Services()
     {
         var services = new ServiceCollection();
-        services.AddScoped<ITenantAccessor, Accessor>();
+        services.AddScoped<ITenantAccessor, SettableTenantAccessor>();
         services.AddScoped(provider =>
         {
             Guid? Tenant() => provider.GetRequiredService<ITenantAccessor>().Context?.TenantId;
@@ -52,7 +53,7 @@ internal sealed class RecordingNotices
             {
                 read.ThrowsAsync(Failure);
                 notifications.Setup(n => n.ArchiveBySourceAsync(
-                        It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<NotificationArchiveReason>(),
+                        It.IsAny<string>(), It.IsAny<InAppNotificationType>(), It.IsAny<string>(), It.IsAny<NotificationArchiveReason>(),
                         It.IsAny<CancellationToken>()))
                     .ThrowsAsync(Failure);
                 return notifications.Object;
@@ -63,15 +64,15 @@ internal sealed class RecordingNotices
                 .Select(n => new InAppNotificationDto { Type = n.Type, SourceId = n.Source, Title = n.Title, Metadata = n.Metadata })
                 .ToList());
             notifications.Setup(n => n.ArchiveBySourceAsync(
-                    It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<NotificationArchiveReason>(),
+                    It.IsAny<string>(), It.IsAny<InAppNotificationType>(), It.IsAny<string>(), It.IsAny<NotificationArchiveReason>(),
                     It.IsAny<CancellationToken>()))
-                .Returns(async (string user, string type, string source, NotificationArchiveReason reason, CancellationToken _) =>
+                .Returns(async (string user, InAppNotificationType type, string source, NotificationArchiveReason reason, CancellationToken _) =>
                 {
                     await WriteAsync();
                     lock (_sync)
                     {
                         var live = _notices.FirstOrDefault(n =>
-                            n.Archived is null && n.Tenant == Tenant() && n.User == user && n.Type == type && n.Source == source);
+                            n.Archived is null && n.Tenant == Tenant() && n.User == user && n.Type == type.ToWireString() && n.Source == source);
                         if (live is null)
                             return false;
                         live.Archived = reason;
@@ -79,35 +80,24 @@ internal sealed class RecordingNotices
                     }
                 });
             notifications.Setup(n => n.CreateNotificationUnlessActiveAsync(
-                    It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+                    It.IsAny<string>(), It.IsAny<InAppNotificationType>(), It.IsAny<string>(), It.IsAny<string>(),
                     It.IsAny<NotificationCategory?>(), It.IsAny<string?>(), It.IsAny<string?>(),
                     It.IsAny<Dictionary<string, object>?>(), It.IsAny<CancellationToken>()))
-                .Returns(async (string user, string type, string title, string source, NotificationCategory? _, string? _,
+                .Returns(async (string user, InAppNotificationType type, string title, string source, NotificationCategory? _, string? _,
                     string? _, Dictionary<string, object>? metadata, CancellationToken _) =>
                 {
                     await WriteAsync();
                     lock (_sync)
                     {
                         if (_notices.Any(n =>
-                                n.Archived is null && n.Tenant == Tenant() && n.User == user && n.Type == type && n.Source == source))
+                                n.Archived is null && n.Tenant == Tenant() && n.User == user && n.Type == type.ToWireString() && n.Source == source))
                             return false;
-                        _notices.Add(new Notice(Tenant(), user, type, source, title, metadata));
+                        _notices.Add(new Notice(Tenant(), user, type.ToWireString(), source, title, metadata));
                         return true;
                     }
                 });
             return notifications.Object;
         });
         return services.BuildServiceProvider();
-    }
-
-    private sealed class Accessor : ITenantAccessor
-    {
-        public Guid TenantId => Context?.TenantId ?? Guid.Empty;
-
-        public bool IsResolved => Context is not null;
-
-        public TenantContext? Context { get; private set; }
-
-        public void SetTenant(TenantContext context) => Context = context;
     }
 }

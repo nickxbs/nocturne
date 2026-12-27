@@ -9,6 +9,7 @@ using Microsoft.Extensions.Time.Testing;
 using Nocturne.API.Middleware.Handlers;
 using Nocturne.API.Multitenancy;
 using Nocturne.API.Services.Auth;
+using Nocturne.API.Tests.Infrastructure;
 using Nocturne.Core.Contracts.Auth;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models.Authorization;
@@ -60,6 +61,7 @@ public class GuestSessionHandlerTests
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton(_sessionCache);
+        services.AddMemoryCache();
         services.AddScoped<ITenantAccessor, HttpContextTenantAccessor>();
         services.AddDbContextFactory<NocturneDbContext>(o => o.UseInMemoryDatabase(_dbName));
         services.AddDataServices();
@@ -193,7 +195,7 @@ public class GuestSessionHandlerTests
         var capped = await new OAuthGrantRepository(unit).CapGrantsCreatedByAsync(
             _dataOwnerId, notAfter, DateTime.UtcNow, CancellationToken.None);
         await unit.Context.SaveChangesAsync();
-        new GrantRevocationService(_sessionCache).EvictSessions(capped);
+        new GrantRevocationService(_sessionCache, new MemoryCache(new MemoryCacheOptions())).EvictSessions(capped);
     }
 
     [Fact]
@@ -273,7 +275,7 @@ public class GuestSessionHandlerTests
         await using (var ctx = new NocturneDbContext(_dbOptions) { TenantId = _tenantId })
         {
             var service = new GuestLinkService(
-                ctx.AsFactory(), new OAuthGrantRepository(ctx.AsFactory()), _sessionCache, new GrantRevocationService(_sessionCache), _time, NullLogger<GuestLinkService>.Instance);
+                ctx.AsFactory(), new OAuthGrantRepository(ctx.AsFactory()), _sessionCache, new GrantRevocationService(_sessionCache, new MemoryCache(new MemoryCacheOptions())), _time, NullLogger<GuestLinkService>.Instance);
             (await service.RevokeAsync(grantId, _dataOwnerId)).Should().BeTrue();
         }
 
@@ -305,11 +307,11 @@ public class GuestSessionHandlerTests
     {
         await using var ctx = new NocturneDbContext(_dbOptions) { TenantId = tenantId };
         var service = new GuestLinkService(
-            ctx.AsFactory(), new OAuthGrantRepository(ctx.AsFactory()), _sessionCache, new GrantRevocationService(_sessionCache), _time, NullLogger<GuestLinkService>.Instance);
+            ctx.AsFactory(), new OAuthGrantRepository(ctx.AsFactory()), _sessionCache, new GrantRevocationService(_sessionCache, new MemoryCache(new MemoryCacheOptions())), _time, NullLogger<GuestLinkService>.Instance);
 
         var created = await service.CreateGuestLinkAsync(
-            _dataOwnerId, _dataOwnerId, "Caregiver", "https://acme.example.test",
-            Unbounded(), null, limitTo24Hours: limitTo24Hours);
+            _dataOwnerId, new CredentialMaker(_dataOwnerId, null, ReadAsMember: false), "Caregiver", "https://acme.example.test",
+            Unbounded(), limitTo24Hours: limitTo24Hours);
         var activation = await service.ActivateAsync(created.Code, "1.2.3.4", "TestAgent");
 
         activation.Success.Should().BeTrue();

@@ -2,7 +2,7 @@ using System.Linq.Expressions;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Nocturne.Connectors.Core.Utilities;
-using Nocturne.Core.Contracts.Auth;
+using Nocturne.Core.Models.Authorization;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Infrastructure.Data.Extensions;
@@ -24,9 +24,9 @@ public interface ILoginCodeService
 {
     /// <summary>
     /// Mints a code for <paramref name="subjectId"/>. The plaintext is returned once and cannot
-    /// be retrieved again. Consumed and expired codes on the same tenant are dropped here and by
-    /// <see cref="IssueEmailedAsync"/>, which are the only things that prune the table, except the
-    /// emailed codes the throttle of <see cref="IssueEmailedAsync"/> still counts. A code of any purpose but
+    /// be retrieved again. Consumed and expired codes on the same tenant are dropped here, by
+    /// <see cref="IssueJudgedAsync"/> and by <see cref="IssueEmailedAsync"/>, which are the only things that
+    /// prune the table, except the emailed codes the throttle of <see cref="IssueEmailedAsync"/> still counts. A code of any purpose but
     /// <see cref="LoginCodePurpose.Login"/> replaces the member's unspent ones of its kind
     /// (<see cref="LoginCodeService.SupersededBy"/>). An emailed code is minted only by
     /// <see cref="IssueEmailedAsync"/>.
@@ -42,6 +42,27 @@ public interface ILoginCodeService
         NocturneDbContext dbContext,
         Guid subjectId,
         LoginCodePurpose purpose,
+        string? ipAddress,
+        string? userAgent,
+        AuthAuditActor actor,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Mints a code as <see cref="IssueAsync"/> does, in the transaction <paramref name="allows"/> decides in, so
+    /// what it locked and read on <paramref name="dbContext"/> holds until the code is stored. Null, minting
+    /// nothing, when it refuses.
+    /// </summary>
+    /// <remarks>
+    /// <paramref name="allows"/> says whether the code may be made. It runs first in the transaction, and what it throws
+    /// ends the issue. A transient failure runs it and the mint again with a new code. A commit that landed
+    /// but reported failure returns the code it stored.
+    /// </remarks>
+    /// <inheritdoc cref="IssueAsync"/>
+    Task<LoginCode?> IssueJudgedAsync(
+        NocturneDbContext dbContext,
+        Guid subjectId,
+        LoginCodePurpose purpose,
+        Func<CancellationToken, Task<bool>> allows,
         string? ipAddress,
         string? userAgent,
         AuthAuditActor actor,
@@ -253,8 +274,7 @@ public class LoginCodeService : ILoginCodeService
         AuthAuditActor actor,
         CancellationToken ct = default)
     {
-        if (EmailPurposes.Contains(purpose))
-            throw new ArgumentException("An emailed code is issued by IssueEmailedAsync.", nameof(purpose));
+        RefuseEmailed(purpose);
 
         await PruneAsync(dbContext, ct);
         var issued = await MintAsync(dbContext, subjectId, purpose, email: null, ct);
@@ -263,7 +283,29 @@ public class LoginCodeService : ILoginCodeService
     }
 
     /// <inheritdoc />
-    public async Task<LoginCode?> IssueEmailedAsync(
+    public Task<LoginCode?> IssueJudgedAsync(
+        NocturneDbContext dbContext,
+        Guid subjectId,
+        LoginCodePurpose purpose,
+        Func<CancellationToken, Task<bool>> allows,
+        string? ipAddress,
+        string? userAgent,
+        AuthAuditActor actor,
+        CancellationToken ct = default)
+    {
+        RefuseEmailed(purpose);
+        return IssueInTransactionAsync(
+            dbContext, subjectId, purpose, email: null, allows, ipAddress, userAgent, actor, ct);
+    }
+
+    private static void RefuseEmailed(LoginCodePurpose purpose)
+    {
+        if (EmailPurposes.Contains(purpose))
+            throw new ArgumentException("An emailed code is issued by IssueEmailedAsync.", nameof(purpose));
+    }
+
+    /// <inheritdoc />
+    public Task<LoginCode?> IssueEmailedAsync(
         NocturneDbContext dbContext,
         Guid subjectId,
         LoginCodePurpose purpose,
@@ -278,14 +320,33 @@ public class LoginCodeService : ILoginCodeService
         if (string.IsNullOrWhiteSpace(email))
             throw new ArgumentException("An emailed code is bound to the address it is sent to.", nameof(email));
 
-        await PruneAsync(dbContext, ct);
-        var issued = await dbContext.ExecuteInTransactionAsync<MintedCode?>(async token =>
+        return IssueInTransactionAsync(
+            dbContext, subjectId, purpose, email,
+            async token =>
             {
                 await dbContext.LockForTransactionAsync(EmailLockClass, subjectId, token);
-                return await MayEmailAsync(dbContext, subjectId, purpose, token)
-                    ? await MintAsync(dbContext, subjectId, purpose, email, token)
-                    : null;
+                return await MayEmailAsync(dbContext, subjectId, purpose, token);
             },
+            ipAddress, userAgent, actor, ct);
+    }
+
+    /// <summary>Decides by <paramref name="mayMint"/> and mints in one transaction, then records the issue.</summary>
+    private async Task<LoginCode?> IssueInTransactionAsync(
+        NocturneDbContext dbContext,
+        Guid subjectId,
+        LoginCodePurpose purpose,
+        string? email,
+        Func<CancellationToken, Task<bool>> mayMint,
+        string? ipAddress,
+        string? userAgent,
+        AuthAuditActor actor,
+        CancellationToken ct)
+    {
+        await PruneAsync(dbContext, ct);
+        var issued = await dbContext.ExecuteInTransactionAsync<MintedCode?>(
+            async token => await mayMint(token)
+                ? await MintAsync(dbContext, subjectId, purpose, email, token)
+                : null,
             verifySucceeded: async (minted, token) =>
                 minted is not null && await dbContext.LoginCodes.AnyAsync(c => c.Id == minted.Id, token),
             ct: ct);
@@ -300,7 +361,7 @@ public class LoginCodeService : ILoginCodeService
 
     /// <summary>
     /// Drops the tenant's consumed and expired codes, except the emailed ones <see cref="MayEmailAsync"/>
-    /// still counts. <see cref="IssueEmailedAsync"/> runs it before its transaction: inside, it would hold
+    /// still counts. <see cref="IssueInTransactionAsync"/> runs it before its transaction: inside, it would hold
     /// the rows it deleted while the void waits on a redemption's open claim, and
     /// that redemption's recovery session, minted on a second connection, prunes the same rows and waits
     /// on them. The count cannot miss a code the prune drops, because it reads later than the prune and
@@ -333,7 +394,6 @@ public class LoginCodeService : ILoginCodeService
             CodeHash = HashUtils.Sha256Hex(code),
             Purpose = purpose,
             Email = email,
-            CreatedAt = now,
             ExpiresAt = now.Add(LifetimeOf(purpose)),
         };
 
@@ -380,11 +440,14 @@ public class LoginCodeService : ILoginCodeService
     /// A login code and a recovery session act as their member, signing them in or enrolling a
     /// way to, so neither works once the member is deactivated. The recovery purposes are admitted
     /// by their own rules, each of which already requires an active member. An email confirmation
-    /// only confirms an address, which gives an inactive account nothing.
+    /// only confirms an address, which gives an inactive account nothing. A code of any purpose is
+    /// a local way in or towards one, so none works for a remote account
+    /// (<see cref="SubjectKind.Remote"/>).
     /// </summary>
     internal static readonly Expression<Func<LoginCodeEntity, bool>> UsableByItsSubject = c =>
-        (c.Purpose != LoginCodePurpose.Login && c.Purpose != LoginCodePurpose.RecoverySession)
-        || c.Subject!.IsActive;
+        AccountOfThisServer.Is(c.Subject!.Kind)
+        && ((c.Purpose != LoginCodePurpose.Login && c.Purpose != LoginCodePurpose.RecoverySession)
+            || c.Subject!.IsActive);
 
     /// <inheritdoc />
     public async Task<RedeemedLoginCode?> RedeemAsync(
@@ -398,9 +461,7 @@ public class LoginCodeService : ILoginCodeService
         CancellationToken ct = default)
     {
         var now = NocturneDbContext.AtStoredPrecision(Now);
-        Guid? claimedId = null;
-
-        var redeemed = await dbContext.ExecuteInTransactionAsync<RedeemedLoginCode?>(async token =>
+        var redeemed = await dbContext.ExecuteInTransactionJudgedByCommitAsync<RedeemedLoginCode?>(async token =>
         {
             var live = await LiveCodes(dbContext, code, purposes, now)
                 .Select(c => new { c.Id, c.SubjectId, c.Purpose, c.Email })
@@ -421,18 +482,14 @@ public class LoginCodeService : ILoginCodeService
                 .ExecuteUpdateAsync(s => s.SetProperty(c => c.ConsumedAt, now), token);
             if (claimed == 0)
                 return null;
-            claimedId = live.Id;
-
             if (withSpend is not null)
                 await withSpend(found, token);
 
             return found;
         },
         // withSpend's writes through other contexts have committed by the time this commit fails,
-        // so a commit that landed must not run them again; the claim's own stamp says it landed.
-        verifySucceeded: async (found, token) =>
-            found is not null && claimedId is { } id
-            && await dbContext.LoginCodes.AnyAsync(c => c.Id == id && c.ConsumedAt == now, token),
+        // so a commit that landed must not run them again.
+        standsWithoutCheck: found => found is null,
         ct: ct);
         var subjectId = redeemed?.SubjectId;
 

@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
+using Nocturne.Core.Models.Demo;
 using Nocturne.Core.Models.Identity;
 using Nocturne.Infrastructure.Data.Entities;
 
@@ -42,6 +43,31 @@ internal sealed class TenantEntityConfiguration : IEntityTypeConfiguration<Tenan
     }
 }
 
+internal sealed class TenantDemoConfigEntityConfiguration : IEntityTypeConfiguration<TenantDemoConfigEntity>
+{
+    public void Configure(EntityTypeBuilder<TenantDemoConfigEntity> entity)
+    {
+        // A row written before demo tenants had kinds belongs to the one demo there was: the host.
+        entity.Property(c => c.Kind)
+            .HasDefaultValue(DemoTenantKind.Host)
+            .ValueGeneratedNever();
+
+        entity.ToTable(t => t.HasCheckConstraint(
+            "ck_tenant_demo_config_kind",
+            $"kind IN ('{DemoTenantKind.Host}', '{DemoTenantKind.Person}')"));
+
+        entity
+            .HasOne(c => c.ClinicTeam)
+            .WithMany()
+            .HasForeignKey(c => c.ClinicTeamId)
+            .OnDelete(DeleteBehavior.SetNull);
+
+        entity
+            .HasIndex(c => c.ClinicTeamId)
+            .HasDatabaseName("ix_tenant_demo_config_clinic_team_id");
+    }
+}
+
 internal sealed class TenantMemberEntityConfiguration : IEntityTypeConfiguration<TenantMemberEntity>
 {
     public void Configure(EntityTypeBuilder<TenantMemberEntity> entity)
@@ -80,7 +106,7 @@ internal sealed class TenantMemberEntityConfiguration : IEntityTypeConfiguration
 
         entity
             .HasIndex(e => new { e.TenantId, e.Username })
-            .HasDatabaseName("ix_tenant_members_tenant_username")
+            .HasDatabaseName(TenantMemberEntity.UsernameIndexName)
             .IsUnique()
             .HasFilter("username IS NOT NULL");
     }

@@ -6,11 +6,10 @@ use std::collections::BTreeSet;
 use chrono::{DateTime, TimeDelta, Utc};
 use rust_decimal::Decimal;
 
-use super::elapsed::{ClockLeaf, Elapsed, Measure, decimal};
+use super::elapsed::{ClockLeaf, Elapsed, Measure, minutes};
 use super::signal::{DataStopped, data_stopped};
 use super::{Env, Held, MetPoint};
 use crate::clock_anomaly::ClockAnchor;
-use crate::compare::Unit;
 use crate::context::{PredictedPoint, SensorContext};
 use crate::enums::{CmpOp, ForecastCurve, LimitFact, SensorState};
 use crate::facts::ContextFact;
@@ -24,7 +23,7 @@ use crate::unknown::UnknownReason;
 
 /// How old a reading may be before its glucose facts are unknown, for a rule
 /// without its own bound (engine-semantics.md §3).
-pub const DEFAULT_GLUCOSE_FRESHNESS: TimeDelta = TimeDelta::minutes(11);
+pub const DEFAULT_GLUCOSE_FRESHNESS: TimeDelta = TimeDelta::minutes(12);
 
 /// The most minutes a rule's own bound may be: a day. A longer one would judge a reading
 /// however old, which the bound exists to stop.
@@ -40,6 +39,9 @@ pub(crate) fn judges_freshness(kind: ConditionKind) -> bool {
             | ConditionKind::RateOfChange
             | ConditionKind::Trend
             | ConditionKind::GlucoseBucket
+            | ConditionKind::GlucoseChange
+            | ConditionKind::GlucoseCount
+            | ConditionKind::GlucoseExtreme
     )
 }
 
@@ -56,8 +58,13 @@ fn expiry(ctx: &SensorContext, bound: TimeDelta) -> Option<Elapsed> {
     Some(Elapsed {
         anchor,
         source,
-        measure: Measure::Over(bound),
+        measure: Measure::over(bound),
     })
+}
+
+/// Whether the newest reading has a value and is known to be fresh at `now`.
+pub(crate) fn reading_is_fresh(ctx: &SensorContext, bound: TimeDelta, now: DateTime<Utc>) -> bool {
+    ctx.latest_value.is_some() && expiry(ctx, bound).is_none_or(|e| e.truth(now).is_false())
 }
 
 /// `fact` while the reading is known to be fresh at `env.now`, else why it is
@@ -87,11 +94,26 @@ fn sensor_gate(ctx: &SensorContext, now: DateTime<Utc>) -> Option<UnknownReason>
 
 /// A judged glucose fact: the fresh value, or the unknown it leaves. A
 /// sensor that is not ok leaves it unknown before the reading is read.
-fn judged_value<T>(fact: Option<T>, env: &mut Env) -> Result<T, Held> {
+pub(super) fn judged_value<T>(fact: Option<T>, env: &mut Env) -> Result<T, Held> {
     if let Some(reason) = sensor_gate(env.ctx, env.now) {
         return Err(Held::unknown(ContextFact::SensorState, reason));
     }
     fresh(fact, env).map_err(|reason| Held::unknown(ContextFact::Glucose, reason))
+}
+
+/// The time of the newest reading, at most `now`, when it is usable: it has a
+/// value, is known to be fresh by `bound`, and its sensor's state leaves a
+/// judged leaf known.
+pub(crate) fn usable_reading_at(
+    ctx: &SensorContext,
+    bound: TimeDelta,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let at = ctx.latest_timestamp?;
+    let usable = ctx.latest_value.is_some()
+        && sensor_gate(ctx, now).is_none()
+        && expiry(ctx, bound).is_none_or(|e| e.truth(now).is_false());
+    usable.then(|| at.min(now))
 }
 
 /// A judged glucose leaf: `test` of the fresh fact, holding since the newest
@@ -190,6 +212,9 @@ pub(crate) fn freshness_expiry(
         Payload::RateOfChange(_) => ctx.trend_rate.is_some(),
         Payload::Trend(_) => ctx.trend_bucket.is_some(),
         Payload::GlucoseBucket(_) => ctx.glucose_bucket.is_some(),
+        Payload::GlucoseChange(_) | Payload::GlucoseCount(_) | Payload::GlucoseExtreme(_) => {
+            ctx.latest_value.is_some()
+        }
         _ => false,
     } || (payload.limit_fact() == Some(LimitFact::LatestGlucose)
         && ctx.latest_value.is_some());
@@ -275,13 +300,13 @@ pub(super) fn predicted_met(p: &PredictedPayload, env: &mut Env) -> (Held, Optio
     )
 }
 
-/// Whether the host sent every series `p` selects, with at least one point.
+/// Whether the host sent the series `p` selects, or at least one of those it
+/// combines, with at least one point.
 fn series_present(p: &PredictedPayload, ctx: &SensorContext) -> bool {
+    let present = |curve: ForecastCurve| !ctx.prediction_series(curve).is_empty();
     match p.selection() {
-        CurveSelection::One(curve) => !ctx.prediction_series(curve).is_empty(),
-        CurveSelection::Combined(_, curves) => curves
-            .iter()
-            .all(|&curve| !ctx.prediction_series(curve).is_empty()),
+        CurveSelection::One(curve) => present(curve),
+        CurveSelection::Combined(_, curves) => curves.iter().any(|&curve| present(curve)),
     }
 }
 
@@ -307,6 +332,7 @@ fn first_met(p: &PredictedPayload, ctx: &SensorContext, limit: Decimal) -> Optio
             let series: Vec<(ForecastCurve, &[PredictedPoint])> = curves
                 .iter()
                 .map(|&curve| (curve, ctx.prediction_series(curve)))
+                .filter(|(_, points)| !points.is_empty())
                 .collect();
             shared_offsets(&series, within)
                 .into_iter()
@@ -324,7 +350,7 @@ fn absent_series() -> Held {
 }
 
 /// The offsets within the horizon at which every series has a point, in
-/// order: a combined value exists only where each listed curve does.
+/// order: a combined value exists only where each curve that was sent does.
 fn shared_offsets(series: &[(ForecastCurve, &[PredictedPoint])], within: i32) -> BTreeSet<i32> {
     let offsets = |points: &[PredictedPoint]| -> BTreeSet<i32> {
         points
@@ -381,13 +407,9 @@ pub(super) fn staleness(
     enabled_at: Option<DateTime<Utc>>,
 ) -> ClockLeaf {
     match data_stopped(ctx, enabled_at) {
-        DataStopped::At(anchor, source) => decimal(
-            anchor,
-            Some(source),
-            Unit::Minutes,
-            p.operator,
-            p.value.get(),
-        ),
+        DataStopped::At(anchor, source) => {
+            minutes(anchor, Some(source), p.operator, p.minutes.get())
+        }
         DataStopped::Forever => {
             ClockLeaf::Fixed(matches!(p.operator, CmpOp::Gt | CmpOp::Ge).into())
         }

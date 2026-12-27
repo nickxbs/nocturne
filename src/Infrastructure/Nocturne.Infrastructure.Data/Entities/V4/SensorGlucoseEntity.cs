@@ -2,6 +2,7 @@ using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 
 using Nocturne.Core.Constants;
+using Nocturne.Core.Models.V4;
 using Nocturne.Infrastructure.Data.Entities;
 
 namespace Nocturne.Infrastructure.Data.Entities.V4;
@@ -10,9 +11,28 @@ namespace Nocturne.Infrastructure.Data.Entities.V4;
 /// PostgreSQL entity for continuous glucose monitor (CGM) readings
 /// Maps to Nocturne.Core.Models.V4.SensorGlucose
 /// </summary>
-[Table("sensor_glucose")]
-public class SensorGlucoseEntity : V4TimeSeriesEntityBase, ISyncDedupable, IDeviceAttributedEntity, IDuplicateFlagged, IWriteBackTracked
+[Table(TableName)]
+public class SensorGlucoseEntity : V4TimeSeriesEntityBase, ISyncDedupable, IDeviceAttributedEntity, IDuplicateFlagged, IWriteBackSent, IUpstreamFingerprinted, IMovedRow, IPersonEditedEntity, IPartlyMarkedEdits
 {
+    /// <summary>The table's name, as a <see cref="Nocturne.Core.Models.StoredTombstone"/> names it.</summary>
+    public const string TableName = "sensor_glucose";
+
+    /// <inheritdoc />
+    [AuditIgnored]
+    [ConcurrencyCheck]
+    [Column("edited_fields")]
+    public string[]? EditedFields { get; set; }
+
+    /// <inheritdoc />
+    [AuditIgnored]
+    [Column("moved")]
+    public bool Moved { get; set; }
+
+    /// <inheritdoc />
+    [AuditIgnored]
+    [Column("upstream_fingerprint")]
+    public string? UpstreamFingerprint { get; set; }
+
     /// <inheritdoc />
     [AuditIgnored]
     [Column("is_duplicate")]
@@ -31,6 +51,11 @@ public class SensorGlucoseEntity : V4TimeSeriesEntityBase, ISyncDedupable, IDevi
     [AuditIgnored]
     [Column("written_live")]
     public bool WrittenLive { get; set; }
+
+    /// <inheritdoc />
+    [AuditIgnored]
+    [Column("write_back_sent_fingerprint")]
+    public string? WriteBackSentFingerprint { get; set; }
 
     /// <summary>
     /// FK to the patient's registered device record (resolved at ingest time)
@@ -95,6 +120,28 @@ public class SensorGlucoseEntity : V4TimeSeriesEntityBase, ISyncDedupable, IDevi
     /// </summary>
     [Column("rssi")]
     public int? Rssi { get; set; }
+
+    /// <summary>
+    /// The sensor's verdict on the reading (enum stored as string). Null when not reported.
+    /// </summary>
+    [Column("quality")]
+    [MaxLength(16)]
+    public string? Quality { get; set; }
+
+    /// <summary>
+    /// The vendor's raw state behind <see cref="Quality"/>. Null when not reported.
+    /// </summary>
+    [Column("sensor_status")]
+    [MaxLength(ColumnLengths.SensorGlucose.SensorStatus)]
+    [FitToColumn]
+    public string? SensorStatus { get; set; }
+
+    /// <summary>
+    /// Which end of the sensor's range glucose was past (enum stored as string). Null when not reported.
+    /// </summary>
+    [Column("outside_sensor_range")]
+    [MaxLength(16)]
+    public string? OutsideSensorRange { get; set; }
 
     /// <summary>
     /// Whether this reading is smoothed or unsmoothed (enum stored as string). Null when unknown.

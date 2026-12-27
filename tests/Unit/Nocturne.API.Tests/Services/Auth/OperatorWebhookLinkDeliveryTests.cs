@@ -10,7 +10,7 @@ using Nocturne.API.Configuration;
 using Nocturne.API.Extensions;
 using Nocturne.API.Multitenancy;
 using Nocturne.API.Services.Auth;
-using Nocturne.API.Tests.TestDoubles;
+using Nocturne.Tests.Shared.Logging;
 using Xunit;
 
 namespace Nocturne.API.Tests.Services.Auth;
@@ -72,6 +72,24 @@ public class OperatorWebhookLinkDeliveryTests
         json.RootElement.GetProperty("siteSlug").GetString().Should().Be("alpha");
         json.RootElement.GetProperty("siteDisplayName").GetString().Should().Be("Alpha household");
         json.RootElement.GetProperty("accountDisplayName").GetString().Should().Be("Rhys");
+    }
+
+    [Fact]
+    public async Task ASignInMethodNotice_NamesTheProviderAndHasNoExpiry()
+    {
+        var handler = Answering(HttpStatusCode.Accepted);
+        var notice = new AccountLinkMessage(
+            AccountLinkKind.SignInMethodAdded, Address, "https://alpha.nocturne.example/settings/account", null,
+            "alpha", "Alpha household", "Rhys", "Google");
+
+        (await Delivery(handler).DeliverAsync(notice, default)).Should().BeTrue();
+
+        using var json = JsonDocument.Parse(handler.Requests.Single().Body);
+        json.RootElement.EnumerateObject().Select(p => p.Name).Should().Equal(
+            "kind", "email", "link", "expiresAt", "siteSlug", "siteDisplayName", "accountDisplayName", "providerName");
+        json.RootElement.GetProperty("kind").GetString().Should().Be("sign_in_method_added");
+        json.RootElement.GetProperty("expiresAt").ValueKind.Should().Be(JsonValueKind.Null);
+        json.RootElement.GetProperty("providerName").GetString().Should().Be("Google");
     }
 
     [Fact]

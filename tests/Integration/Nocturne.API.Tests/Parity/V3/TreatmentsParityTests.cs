@@ -290,6 +290,28 @@ public class TreatmentsParityTests : ParityTestBase
     #region READ - GET /api/v3/treatments/{id}
 
     [Fact]
+    public async Task Read_Exists_ReturnsSameShape()
+    {
+        var treatment = new
+        {
+            app = "AAPS",
+            date = TestTimeProvider.GetTestTime().ToUnixTimeMilliseconds(),
+            eventType = "Correction Bolus",
+            insulin = 0.05,
+            isBasalInsulin = false,
+            isReadOnly = false,
+            isValid = true,
+            pumpId = 1,
+            pumpSerial = "1",
+            pumpType = "OMNIPOD_DASH",
+            type = "SMB",
+            utcOffset = 120,
+        };
+
+        await AssertReadByIdParityAsync("treatments", treatment);
+    }
+
+    [Fact]
     public async Task Read_NotFound_ReturnsSameShape()
     {
         await AssertGetParityAsync("/api/v3/treatments/nonexistent123456789012");
@@ -300,16 +322,73 @@ public class TreatmentsParityTests : ParityTestBase
     #region UPDATE - PUT /api/v3/treatments/{id}
 
     [Fact]
+    public async Task Create_Repeated_ReturnsSameShape()
+    {
+        foreach (var amount in new[] { 100, 101 })
+        {
+            await AssertPostParityAsync("/api/v3/treatments", new
+            {
+                eventType = "Correction Bolus",
+                insulin = amount,
+                date = TestTimeProvider.GetTestTime().ToUnixTimeMilliseconds(),
+                utcOffset = 0,
+                app = "test",
+            });
+        }
+
+        await AssertGetParityAsync("/api/v3/treatments");
+    }
+
+    [Fact]
     public async Task Update_NotFound_ReturnsSameShape()
     {
         var treatment = new
         {
             eventType = "Correction Bolus",
             insulin = 3.0,
-            created_at = TestTimeProvider.GetTestTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+            date = TestTimeProvider.GetTestTime().ToUnixTimeMilliseconds(),
+            utcOffset = 0,
+            app = "test"
         };
 
         await AssertPutParityAsync("/api/v3/treatments/nonexistent123456789012", treatment);
+    }
+
+    private static object HeldTreatment(bool readOnly = false, int utcOffset = 0) => new
+    {
+        eventType = "Correction Bolus",
+        insulin = 1.5,
+        date = TestTimeProvider.GetTestTime().ToUnixTimeMilliseconds(),
+        utcOffset,
+        app = "AAPS",
+        device = "test-device",
+        isReadOnly = readOnly ? true : (bool?)null,
+    };
+
+    private static object TreatmentWrite(string identifier, bool readOnly = false, int utcOffset = 0, double insulin = 2) => new
+    {
+        identifier,
+        eventType = "Correction Bolus",
+        insulin,
+        date = TestTimeProvider.GetTestTime().ToUnixTimeMilliseconds(),
+        utcOffset,
+        app = "AAPS",
+        device = "test-device",
+        isReadOnly = readOnly ? true : (bool?)null,
+    };
+
+    [Fact]
+    public async Task Update_ReadOnlyStored_ReturnsSameShape()
+    {
+        await AssertWriteToStoredParityAsync(
+            "treatments", HeldTreatment(readOnly: true), put: true, id => TreatmentWrite(id, readOnly: true));
+    }
+
+    [Fact]
+    public async Task Update_ChangedImmutableField_ReturnsSameShape()
+    {
+        await AssertWriteToStoredParityAsync(
+            "treatments", HeldTreatment(), put: true, id => TreatmentWrite(id, utcOffset: 60));
     }
 
     #endregion

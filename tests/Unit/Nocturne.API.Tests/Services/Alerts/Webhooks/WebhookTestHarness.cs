@@ -1,7 +1,9 @@
 using System.Net;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Moq;
+using Nocturne.API.Configuration;
 using Nocturne.API.Services.Alerts.Webhooks;
 using Nocturne.Core.Constants;
 using Nocturne.Core.Contracts.Auth;
@@ -51,12 +53,15 @@ internal static class WebhookTestHarness
             httpClientFactory.Object,
             NullLogger<WebhookRequestSender>.Instance,
             timeProvider ?? TimeProvider.System,
+            Options.Create(new WebhookDeliveryOptions()),
             resolver);
     }
 
-    internal sealed class CapturingWebhookHandler : HttpMessageHandler
+    internal sealed class CapturingWebhookHandler(HttpStatusCode answer = HttpStatusCode.OK) : HttpMessageHandler
     {
         public string? CapturedBody { get; private set; }
+
+        public int Requests { get; private set; }
 
         public Dictionary<string, string> CapturedHeaders { get; } = [];
 
@@ -68,6 +73,7 @@ internal static class WebhookTestHarness
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            Requests++;
             // Read inside the handler: the sender disposes its StringContent once the send returns.
             CapturedBody = await request.Content!.ReadAsStringAsync(cancellationToken);
             foreach (var (name, values) in request.Content.Headers)
@@ -75,7 +81,7 @@ internal static class WebhookTestHarness
                 CapturedHeaders[name] = string.Join(',', values);
             }
 
-            return new HttpResponseMessage(HttpStatusCode.OK);
+            return new HttpResponseMessage(answer);
         }
     }
 }

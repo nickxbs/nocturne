@@ -1,18 +1,23 @@
+using Nocturne.API.Services.Audit;
+using Nocturne.API.Tests.Infrastructure;
 using Nocturne.Connectors.Core.Models;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Nocturne.API.Services.ConnectorPublishing;
+using Nocturne.API.Services.V4;
 using Nocturne.Core.Constants;
 using Nocturne.Core.Contracts.Audit;
 using Nocturne.Core.Contracts.Devices;
 using Nocturne.Core.Contracts.Alerts;
-using Nocturne.Core.Contracts.Multitenancy;
+using Nocturne.Core.Contracts.Legacy;
+using Nocturne.Core.Contracts.Uploads;
 using Nocturne.Core.Contracts.V4.Repositories;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.V4;
 using Nocturne.Infrastructure.Data;
+using Nocturne.Tests.Shared.Infrastructure;
 using Xunit;
 using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Contracts.Entries;
@@ -27,6 +32,8 @@ public class GlucosePublisherTests
     private readonly Mock<IMeterGlucoseRepository> _mockMeterGlucoseRepository;
     private readonly Mock<ICalibrationRepository> _mockCalibrationRepository;
     private readonly Mock<IPatientDeviceStamper> _mockPatientDeviceStamper;
+    private readonly PublishSkipTally _tally = new();
+    private readonly Mock<IRejectedUploadRecorder> _rejected = new();
     private readonly GlucosePublisher _publisher;
 
     public GlucosePublisherTests()
@@ -39,14 +46,86 @@ public class GlucosePublisherTests
 
         _publisher = new GlucosePublisher(
             _mockEntryService.Object,
+            Mock.Of<IDecomposedEntryKeys>(),
+            new WithdrawnReadings(Mock.Of<IDecomposedEntryKeys>(), NullLogger<WithdrawnReadings>.Instance),
             _mockSensorGlucoseRepository.Object,
             _mockMeterGlucoseRepository.Object,
             _mockCalibrationRepository.Object,
             _mockPatientDeviceStamper.Object,
-            Mock.Of<IAuditContext>(),
-            new PublishSkipTally(),
-            Mock.Of<ITenantAccessor>(), NullLogger<GlucosePublisher>.Instance
+            new AuditContext(),
+            _tally,
+            new SettableTenantAccessor(), Mock.Of<IDocumentProcessingService>(), TimeProvider.System, _rejected.Object, NullLogger<GlucosePublisher>.Instance
         );
+    }
+
+    [Fact]
+    public async Task AFutureDatedReading_IsCountedAsRefused_AndItsCauseIsKept()
+    {
+        List<RefusedUpload> kept = [];
+        _rejected.Setup(r => r.RecordAsync(It.IsAny<IReadOnlyList<RefusedUpload>>(), It.IsAny<CancellationToken>()))
+            .Callback((IReadOnlyList<RefusedUpload> refused, CancellationToken _) => kept.AddRange(refused));
+        _mockSensorGlucoseRepository
+            .Setup(r => r.BulkCreateAsync(It.IsAny<IEnumerable<SensorGlucose>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new BulkWrite<SensorGlucose>([], 0));
+        var now = DateTime.UtcNow;
+        SensorGlucose At(DateTime time) => new() { Timestamp = time, Mgdl = 120, Device = "G7", App = "cloud" };
+
+        await _publisher.PublishSensorGlucoseAsync(
+            [At(now.AddYears(3)), At(now), At(now.AddYears(4))], "dexcom-connector", WriteOrigin.Live);
+
+        _tally.Refused.Should().Be(2);
+        kept.Should().Equal(Enumerable.Repeat(
+            new RefusedUpload("entry", FutureDatedReadings.Message, "dexcom-connector", "cloud", "G7"), 2));
+        _mockSensorGlucoseRepository.Verify(r => r.BulkCreateAsync(
+            It.Is<IEnumerable<SensorGlucose>>(written => written.Single().Timestamp == now),
+            WriteOrigin.Live, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public void AnEntryWithoutAFlagKeepsItsFingerprint()
+    {
+        var entry = new Entry
+        {
+            Type = "sgv",
+            Mills = 1700000000000,
+            Sgv = 120,
+            Direction = "Flat",
+            Device = "dev",
+            IsValid = true,
+        };
+
+        GlucosePublisher.UpstreamFingerprint(entry).Should().Be(DecomposerBase.Fingerprint(
+        [
+            entry.Type, entry.Mills, entry.Sgv, entry.Mgdl, entry.Mbg, entry.Direction, entry.Trend,
+            entry.TrendRate, entry.Delta, entry.Noise, entry.Filtered, entry.Unfiltered, entry.Rssi,
+            entry.Slope, entry.Intercept, entry.Scale, entry.Device, entry.Notes, entry.IsValid,
+        ]));
+    }
+
+    [Fact]
+    public void AFlaggedEntryHashesTheRawQualityAndSensorStatusAfterTheTag()
+    {
+        var entry = new Entry { Type = "sgv", Mills = 1, Quality = "Invalid", SensorStatus = "G7:Errors/info2" };
+
+        GlucosePublisher.UpstreamFingerprint(entry).Should().Be(DecomposerBase.Fingerprint(
+        [
+            entry.Type, entry.Mills, entry.Sgv, entry.Mgdl, entry.Mbg, entry.Direction, entry.Trend,
+            entry.TrendRate, entry.Delta, entry.Noise, entry.Filtered, entry.Unfiltered, entry.Rssi,
+            entry.Slope, entry.Intercept, entry.Scale, entry.Device, entry.Notes, entry.IsValid,
+            "quality", "Invalid", "G7:Errors/info2",
+        ]));
+    }
+
+    [Fact]
+    public void TheQualityAndTheSensorStatusAreNotInterchangeableInTheFingerprint()
+    {
+        var plain = GlucosePublisher.UpstreamFingerprint(new Entry { Type = "sgv", Mills = 1 });
+        var quality = GlucosePublisher.UpstreamFingerprint(new Entry { Type = "sgv", Mills = 1, Quality = "Invalid" });
+        var status = GlucosePublisher.UpstreamFingerprint(new Entry { Type = "sgv", Mills = 1, SensorStatus = "Invalid" });
+
+        var outside = GlucosePublisher.UpstreamFingerprint(new Entry { Type = "sgv", Mills = 1, OutsideSensorRange = "Above" });
+        var below = GlucosePublisher.UpstreamFingerprint(new Entry { Type = "sgv", Mills = 1, OutsideSensorRange = "Below" });
+        new[] { plain, quality, status, outside, below }.Distinct().Should().HaveCount(5);
     }
 
     [Fact]
@@ -84,17 +163,32 @@ public class GlucosePublisherTests
         );
     }
 
-    [Fact]
-    public async Task PublishEntriesAsync_ReturnsFalse_OnException()
+    [Theory]
+    [MemberData(nameof(StoreFailureTests.StoreFailures), MemberType = typeof(StoreFailureTests))]
+    public async Task PublishEntriesAsync_ReturnsFalse_OnAStoreFailure(Exception failure)
     {
         _mockEntryService
             .Setup(s => s.CreateEntriesAsync(It.IsAny<IEnumerable<Entry>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("test error"));
+            .ThrowsAsync(failure);
 
         var result = await _publisher.PublishEntriesAsync(
             new List<Entry> { new() { Id = "1", Sgv = 120 } }, "test-source", WriteOrigin.Live);
 
         result.Should().BeFalse();
+    }
+
+    [Theory]
+    [MemberData(nameof(StoreFailureTests.Defects), MemberType = typeof(StoreFailureTests))]
+    public async Task PublishEntriesAsync_Propagates_ADefect(Exception defect)
+    {
+        _mockEntryService
+            .Setup(s => s.CreateEntriesAsync(It.IsAny<IEnumerable<Entry>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(defect);
+
+        var act = () => _publisher.PublishEntriesAsync(
+            new List<Entry> { new() { Id = "1", Sgv = 120 } }, "test-source", WriteOrigin.Live);
+
+        (await act.Should().ThrowAsync<Exception>()).Which.Should().BeSameAs(defect);
     }
 
     [Fact]
@@ -138,6 +232,57 @@ public class GlucosePublisherTests
     }
 
     [Fact]
+    public async Task PublishSensorGlucoseAsync_WritesNoReadingDatedPastTheMargin_AndCountsItRefused()
+    {
+        var current = new SensorGlucose { Mgdl = 120, Timestamp = DateTime.UtcNow, DataSource = DataSources.DexcomConnector };
+        var backfilled = new SensorGlucose
+        {
+            Mgdl = 400,
+            Timestamp = new DateTime(2161, 2, 18, 20, 30, 31, DateTimeKind.Utc),
+            DataSource = DataSources.DexcomConnector,
+        };
+        IEnumerable<SensorGlucose>? written = null;
+        _mockSensorGlucoseRepository
+            .Setup(r => r.BulkCreateAsync(It.IsAny<IEnumerable<SensorGlucose>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .Callback<IEnumerable<SensorGlucose>, WriteOrigin, CancellationToken>((records, _, _) => written = records.ToList())
+            .ReturnsAsync([current]);
+
+        var result = await _publisher.PublishSensorGlucoseAsync([backfilled, current], DataSources.DexcomConnector, WriteOrigin.Live);
+
+        result.Should().BeTrue();
+        written.Should().Equal(current);
+        _tally.Refused.Should().Be(1);
+    }
+
+    [Theory]
+    [MemberData(nameof(StoreFailureTests.StoreFailures), MemberType = typeof(StoreFailureTests))]
+    public async Task PublishSensorGlucoseAsync_ReturnsFalse_OnAStoreFailure(Exception failure)
+    {
+        _mockSensorGlucoseRepository
+            .Setup(r => r.BulkCreateAsync(It.IsAny<IEnumerable<SensorGlucose>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(failure);
+
+        var result = await _publisher.PublishSensorGlucoseAsync(
+            [new SensorGlucose { Mgdl = 120, Timestamp = DateTime.UtcNow }], DataSources.DexcomConnector, WriteOrigin.Live);
+
+        result.Should().BeFalse();
+    }
+
+    [Theory]
+    [MemberData(nameof(StoreFailureTests.Defects), MemberType = typeof(StoreFailureTests))]
+    public async Task PublishSensorGlucoseAsync_Propagates_ADefect(Exception defect)
+    {
+        _mockSensorGlucoseRepository
+            .Setup(r => r.BulkCreateAsync(It.IsAny<IEnumerable<SensorGlucose>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(defect);
+
+        var act = () => _publisher.PublishSensorGlucoseAsync(
+            [new SensorGlucose { Mgdl = 120, Timestamp = DateTime.UtcNow }], DataSources.DexcomConnector, WriteOrigin.Live);
+
+        (await act.Should().ThrowAsync<Exception>()).Which.Should().BeSameAs(defect);
+    }
+
+    [Fact]
     public async Task PublishSensorGlucoseAsync_StampsRecordsAsCgm_BeforeWriting()
     {
         var records = new List<SensorGlucose>
@@ -165,10 +310,10 @@ public class GlucosePublisherTests
     {
         var expectedDate = new DateTime(2026, 1, 15, 12, 0, 0, DateTimeKind.Utc);
         _mockSensorGlucoseRepository
-            .Setup(r => r.GetLatestTimestampAsync(DataSources.NightscoutConnector, It.IsAny<CancellationToken>()))
+            .Setup(r => r.GetLatestTimestampAsync(DataSources.NightscoutConnector, It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(expectedDate);
 
-        var result = await _publisher.GetLatestEntryTimestampAsync(DataSources.NightscoutConnector);
+        var result = await _publisher.GetLatestEntryTimestampAsync(DataSources.NightscoutConnector, DateTime.MaxValue);
 
         result.Should().Be(expectedDate);
     }
@@ -178,13 +323,13 @@ public class GlucosePublisherTests
     {
         var meterDate = new DateTime(2026, 1, 15, 12, 0, 0, DateTimeKind.Utc);
         _mockSensorGlucoseRepository
-            .Setup(r => r.GetLatestTimestampAsync(DataSources.NightscoutConnector, It.IsAny<CancellationToken>()))
+            .Setup(r => r.GetLatestTimestampAsync(DataSources.NightscoutConnector, It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((DateTime?)null);
         _mockMeterGlucoseRepository
-            .Setup(r => r.GetLatestTimestampAsync(DataSources.NightscoutConnector, It.IsAny<CancellationToken>()))
+            .Setup(r => r.GetLatestTimestampAsync(DataSources.NightscoutConnector, It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(meterDate);
 
-        var result = await _publisher.GetLatestEntryTimestampAsync(DataSources.NightscoutConnector);
+        var result = await _publisher.GetLatestEntryTimestampAsync(DataSources.NightscoutConnector, DateTime.MaxValue);
 
         result.Should().Be(meterDate);
     }
@@ -195,13 +340,13 @@ public class GlucosePublisherTests
         var sensorDate = new DateTime(2026, 1, 15, 12, 0, 0, DateTimeKind.Utc);
         var meterDate = new DateTime(2026, 1, 20, 8, 0, 0, DateTimeKind.Utc);
         _mockSensorGlucoseRepository
-            .Setup(r => r.GetLatestTimestampAsync(DataSources.NightscoutConnector, It.IsAny<CancellationToken>()))
+            .Setup(r => r.GetLatestTimestampAsync(DataSources.NightscoutConnector, It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(sensorDate);
         _mockMeterGlucoseRepository
-            .Setup(r => r.GetLatestTimestampAsync(DataSources.NightscoutConnector, It.IsAny<CancellationToken>()))
+            .Setup(r => r.GetLatestTimestampAsync(DataSources.NightscoutConnector, It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(meterDate);
 
-        var result = await _publisher.GetLatestEntryTimestampAsync(DataSources.NightscoutConnector);
+        var result = await _publisher.GetLatestEntryTimestampAsync(DataSources.NightscoutConnector, DateTime.MaxValue);
 
         result.Should().Be(meterDate);
     }
@@ -214,16 +359,16 @@ public class GlucosePublisherTests
         // watermark must be null — a cross-source fallback here made the first sync look
         // incremental and permanently skipped the full-history backfill.
         _mockSensorGlucoseRepository
-            .Setup(r => r.GetLatestTimestampAsync(DataSources.NightscoutConnector, It.IsAny<CancellationToken>()))
+            .Setup(r => r.GetLatestTimestampAsync(DataSources.NightscoutConnector, It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((DateTime?)null);
         _mockMeterGlucoseRepository
-            .Setup(r => r.GetLatestTimestampAsync(DataSources.NightscoutConnector, It.IsAny<CancellationToken>()))
+            .Setup(r => r.GetLatestTimestampAsync(DataSources.NightscoutConnector, It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((DateTime?)null);
         _mockEntryService
             .Setup(s => s.GetCurrentEntryAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(new Entry { Date = DateTime.UtcNow });
 
-        var result = await _publisher.GetLatestEntryTimestampAsync(DataSources.NightscoutConnector);
+        var result = await _publisher.GetLatestEntryTimestampAsync(DataSources.NightscoutConnector, DateTime.MaxValue);
 
         result.Should().BeNull();
         _mockEntryService.Verify(

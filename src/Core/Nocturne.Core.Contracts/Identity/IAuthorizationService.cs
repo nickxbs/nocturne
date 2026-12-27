@@ -8,8 +8,8 @@ namespace Nocturne.Core.Contracts.Identity;
 /// </summary>
 /// <seealso cref="Subject"/>
 /// <seealso cref="Role"/>
-/// <seealso cref="ISubjectService"/>
-/// <seealso cref="IRoleService"/>
+/// <seealso cref="Auth.ISubjectService"/>
+/// <seealso cref="Auth.IRoleService"/>
 public interface IAuthorizationService
 {
     /// <param name="accessToken">Access token to exchange</param>
@@ -43,6 +43,7 @@ public interface IAuthorizationService
     /// Mints a Nightscout API token as a device credential. It expires when
     /// <paramref name="maker"/>'s access ends, and never when that does not end or there is no maker.
     /// </summary>
+    /// <exception cref="Auth.MemberAccessChangedException">The maker was removed before the token was stored.</exception>
     Task<Subject> CreateSubjectAsync(Subject subject, CredentialMaker? maker);
 
     /// <returns>Updated subject or null if not found</returns>

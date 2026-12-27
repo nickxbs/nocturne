@@ -1,4 +1,3 @@
-using System.Reflection;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -70,6 +69,34 @@ public static class ConnectorServiceCollectionExtensions
         }
 
         /// <summary>
+        ///     Adds the registered <typeparamref name="TInvalidator"/> singleton to the
+        ///     <see cref="IConnectorCacheInvalidator"/>s a configuration save runs, once however many
+        ///     installers add it. The save runs every one registered, so this neither suppresses nor
+        ///     is suppressed by another cache's invalidator, whichever registers first.
+        /// </summary>
+        public IServiceCollection AddConnectorCacheInvalidator<TInvalidator>()
+            where TInvalidator : class, IConnectorCacheInvalidator
+        {
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IConnectorCacheInvalidator, TInvalidator>(
+                provider => provider.GetRequiredService<TInvalidator>()));
+
+            return services;
+        }
+
+        /// <summary>Has the host warn, when it starts, of each setting that could not be read.</summary>
+        /// <param name="keys">The settings' configuration keys, never their values.</param>
+        public IServiceCollection AddRefusedConnectorSettings(IReadOnlyCollection<string> keys)
+        {
+            if (keys.Count > 0)
+            {
+                services.AddSingleton(new RefusedConnectorSettings(keys));
+                services.AddHostedService<RefusedConnectorSettingsWarning>();
+            }
+
+            return services;
+        }
+
+        /// <summary>
         ///     Binds the connector's startup configuration under the name its
         ///     <see cref="ConnectorRegistrationAttribute"/> declares, and registers it as the frozen
         ///     defaults the configuration loader starts from.
@@ -79,7 +106,7 @@ public static class ConnectorServiceCollectionExtensions
         {
             var connectorName = ConnectorRegistrationAttribute.DeclaredOn(typeof(TConfig)).ConnectorName;
             var config = new TConfig();
-            configuration.BindConnectorConfiguration(config, connectorName);
+            services.AddRefusedConnectorSettings(configuration.BindConnectorConfiguration(config, connectorName));
 
             // Register as frozen startup defaults (NOT as a DI service consumers inject)
             services.AddSingleton<IConnectorRegistration<TConfig>>(
@@ -126,7 +153,7 @@ public static class ConnectorServiceCollectionExtensions
 
             // Register token cache (shared singleton across all connectors)
             services.TryAddSingleton<IConnectorTokenCache, ConnectorTokenCache>();
-            services.TryAddSingleton<IConnectorCacheInvalidator>(sp => sp.GetRequiredService<IConnectorTokenCache>());
+            services.AddConnectorCacheInvalidator<IConnectorTokenCache>();
 
             // Register HttpClients WITHOUT BaseAddress (server resolved per-tenant at call time)
             services.AddHttpClient<TService>()
@@ -170,7 +197,7 @@ public static class ConnectorServiceCollectionExtensions
         }
 
         /// <summary>
-        ///     Registers a token provider as a singleton, resolving the named HttpClient
+        ///     Registers a token provider as scoped, resolving the named HttpClient
         ///     from IHttpClientFactory and all other constructor dependencies from DI.
         ///     This replaces the manual factory lambda pattern used across connector installers.
         /// </summary>
@@ -242,29 +269,7 @@ public static class ConnectorServiceCollectionExtensions
             IConfiguration configuration,
             Type? pollingService = null)
         {
-            // The host references no connector assembly, so the scan below would find none until they
-            // are loaded from the app's base directory.
-            var baseDir = AppDomain.CurrentDomain.BaseDirectory;
-            foreach (var dll in Directory.GetFiles(baseDir, "Nocturne.Connectors.*.dll"))
-            {
-                try
-                {
-                    var assemblyName = AssemblyName.GetAssemblyName(dll);
-                    if (AppDomain.CurrentDomain.GetAssemblies()
-                        .All(a => a.GetName().Name != assemblyName.Name))
-                    {
-                        Assembly.LoadFrom(dll);
-                    }
-                }
-                catch (Exception ex) when (ex is BadImageFormatException or FileLoadException or FileNotFoundException)
-                {
-                    // Not a loadable managed assembly; nothing in it can register a connector.
-                }
-            }
-
-            var connectorAssemblies = AppDomain.CurrentDomain.GetAssemblies()
-                .Where(a => a.FullName?.Contains("Nocturne.Connectors") == true)
-                .ToList();
+            var connectorAssemblies = ConnectorAssemblies.Load();
 
             // Discover and invoke all IConnectorInstaller implementations
             foreach (var assembly in connectorAssemblies)

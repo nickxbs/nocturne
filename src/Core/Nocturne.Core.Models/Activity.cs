@@ -43,11 +43,9 @@ public class Activity : ProcessableDocumentBase
     public override int? UtcOffset { get; set; }
 
     [JsonPropertyName("type")]
-    [Sanitizable]
     public string? Type { get; set; }
 
     [JsonPropertyName("description")]
-    [Sanitizable]
     public string? Description { get; set; }
 
     /// <summary>
@@ -60,11 +58,9 @@ public class Activity : ProcessableDocumentBase
     public string? Intensity { get; set; }
 
     [JsonPropertyName("notes")]
-    [Sanitizable]
     public string? Notes { get; set; }
 
     [JsonPropertyName("enteredBy")]
-    [Sanitizable]
     public string? EnteredBy { get; set; }
 
     /// <summary>
@@ -98,7 +94,6 @@ public class Activity : ProcessableDocumentBase
     public string? EnergyUnits { get; set; }
 
     [JsonPropertyName("name")]
-    [Sanitizable]
     public string? Name { get; set; }
 
     /// <summary>
@@ -108,7 +103,8 @@ public class Activity : ProcessableDocumentBase
     /// <remarks>
     /// Carried through decomposition onto <see cref="StateSpan.Source"/>,
     /// <see cref="HeartRate.DataSource"/> and <see cref="StepCount.DataSource"/> so a connector's
-    /// resume watermark can be scoped to its own records.
+    /// resume watermark can be scoped to its own records. On an activity read from a state span it holds
+    /// the span's source, which can be the uploader's name.
     /// </remarks>
     /// <example>
     /// Common values: "nightscout-connector", "glooko-connector", "manual"

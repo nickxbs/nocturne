@@ -29,9 +29,17 @@ public class TherapySettings : V4RecordBase, IProfileScoped
     /// whole legacy id when it has no colon; or the row's own id when it has no legacy id.
     /// </summary>
     public static string DocumentIdOf(TherapySettings settings) =>
-        settings.LegacyId?.Contains(':') == true
-            ? settings.LegacyId.Split(':')[0]
-            : settings.LegacyId ?? settings.Id.ToString();
+        settings.LegacyId is { } legacyId ? LegacyIdCase.DocumentIdOf(legacyId) : settings.Id.ToString();
+
+    /// <summary>
+    /// The rows of one profile document, first the one its document-level fields, such as its start, are served from:
+    /// the default's, else the newest.
+    /// </summary>
+    public static IOrderedEnumerable<TRow> HeadFirst<TRow>(
+        IEnumerable<TRow> rows, Func<TRow, (bool IsDefault, DateTime Timestamp, string ProfileName)> of) =>
+        rows.OrderByDescending(row => of(row).IsDefault)
+            .ThenByDescending(row => of(row).Timestamp)
+            .ThenBy(row => of(row).ProfileName, StringComparer.Ordinal);
 
     /// <summary>
     /// Named profile this came from (e.g., "Default", "Weekday")
@@ -46,14 +54,14 @@ public class TherapySettings : V4RecordBase, IProfileScoped
     public string? Units { get; set; }
 
     /// <summary>
-    /// Duration of Insulin Action in hours
+    /// Duration of Insulin Action in hours; 0 when it is not set
     /// </summary>
-    public double Dia { get; set; } = 3.0;
+    public double Dia { get; set; }
 
     /// <summary>
-    /// Carb absorption rate in grams per hour
+    /// Carb absorption rate in grams per hour; null when the profile does not set one
     /// </summary>
-    public int CarbsHr { get; set; } = 20;
+    public int? CarbsHr { get; set; }
 
     /// <summary>
     /// Carb absorption delay in minutes

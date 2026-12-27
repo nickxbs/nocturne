@@ -6,6 +6,31 @@ namespace Nocturne.API.Tests.Services.ChartData;
 
 public class DashboardChartDataAssemblerTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Assemble_SaysWhyAnIobIsUnknown_FromTheStageAlone(bool missing)
+    {
+        var context = new ChartDataContext
+        {
+            IobSeries = [new TimeSeriesPoint { Timestamp = 1, Value = null }],
+            IobMissingSettings = missing ? [MissingTherapySetting.InsulinActionTime] : null,
+        };
+
+        new DashboardChartDataAssembler().Assemble(context).IobMissingSettings.Should()
+            .BeEquivalentTo(missing ? new[] { MissingTherapySetting.InsulinActionTime } : null);
+    }
+
+    [Fact]
+    public void Assemble_CarriesTheSettingsAnUnknownCobLacked()
+    {
+        IReadOnlyList<MissingTherapySetting> missing = [MissingTherapySetting.InsulinActionTime, MissingTherapySetting.CarbRatio, MissingTherapySetting.AbsorptionRate];
+
+        new DashboardChartDataAssembler().Assemble(new ChartDataContext { CobMissingSettings = missing })
+            .CobMissingSettings.Should().Equal(missing);
+        new DashboardChartDataAssembler().Assemble(new ChartDataContext()).CobMissingSettings.Should().BeNull();
+    }
+
     [Fact]
     public void Assemble_MapsAllFieldsFromContext()
     {
@@ -26,8 +51,7 @@ public class DashboardChartDataAssemblerTests
             MaxCob = 60.0,
 
             GlucoseData = new List<GlucosePointDto> { new() { Time = 1700000000000L, Sgv = 120.0, Direction = "Flat", DataSource = "dexcom" } },
-            GlucoseYMax = 300.0,
-            Thresholds = new ChartThresholdsDto { Low = 70, High = 180, VeryLow = 54, VeryHigh = 250, GlucoseYMax = 0 },
+            Thresholds = new ChartThresholdsDto { Low = 70, High = 180, VeryLow = 54, VeryHigh = 250 },
 
             BolusMarkers = new List<BolusMarkerDto> { new() { Time = 1700000000000L, Insulin = 2.0, TreatmentId = "t1", BolusType = BolusType.MealBolus, IsOverride = false, DataSource = "loop" } },
             CarbMarkers = new List<CarbMarkerDto> { new() { Time = 1700000000000L, Carbs = 45.0, MealPeriod = MealPeriod.Lunch, TreatmentId = "t2", IsOffset = false, DataSource = "loop" } },
@@ -75,13 +99,10 @@ public class DashboardChartDataAssemblerTests
         result.MaxIob.Should().Be(context.MaxIob);
         result.MaxCob.Should().Be(context.MaxCob);
 
-        // Assert — Thresholds with expression: GlucoseYMax comes from context.GlucoseYMax, not context.Thresholds.GlucoseYMax
         result.Thresholds.Low.Should().Be(context.Thresholds.Low);
         result.Thresholds.High.Should().Be(context.Thresholds.High);
         result.Thresholds.VeryLow.Should().Be(context.Thresholds.VeryLow);
         result.Thresholds.VeryHigh.Should().Be(context.Thresholds.VeryHigh);
-        result.Thresholds.GlucoseYMax.Should().Be(context.GlucoseYMax);
-        result.Thresholds.GlucoseYMax.Should().NotBe(context.Thresholds.GlucoseYMax, "the with expression should override the stale value from context.Thresholds");
 
         // Assert — collection reference identity (same list instances passed through)
         result.IobSeries.Should().BeSameAs(context.IobSeries);
@@ -95,6 +116,7 @@ public class DashboardChartDataAssemblerTests
         result.PumpModeSpans.Should().BeSameAs(context.PumpModeSpans);
         result.ProfileSpans.Should().BeSameAs(context.ProfileSpans);
         result.OverrideSpans.Should().BeSameAs(context.OverrideSpans);
+        result.TemporaryTargetSpans.Should().BeSameAs(context.TemporaryTargetSpans);
         result.ActivitySpans.Should().BeSameAs(context.ActivitySpans);
         result.TempBasalSpans.Should().BeSameAs(context.TempBasalSpans);
         result.BasalDeliverySpans.Should().BeSameAs(context.BasalDeliverySpans);

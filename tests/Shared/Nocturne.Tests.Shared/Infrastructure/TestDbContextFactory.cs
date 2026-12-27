@@ -1,11 +1,11 @@
 using System.Collections.Concurrent;
 using System.Reflection;
-using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.InMemory.Storage.Internal;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Nocturne.Core.Contracts.Auth;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Repositories;
@@ -34,10 +34,38 @@ public static class TestDbContextFactory
     }
 
     /// <summary>
+    /// A factory over the named InMemory database, for a service that opens a context per operation
+    /// and a test that seeds and reads the same store; each context is pinned to <paramref name="tenantId"/>
+    /// (<see cref="Guid.Empty"/> by default, never unpinned).
+    /// </summary>
+    public static TestNocturneDbContextFactory ForInMemoryDatabase(string databaseName, Guid tenantId = default)
+    {
+        var seed = CreateInMemoryContext(databaseName);
+        seed.TenantId = tenantId;
+        return new TestNocturneDbContextFactory(seed);
+    }
+
+    /// <summary>
+    /// A factory handing out a fresh context over <paramref name="options"/> per call, pinned to
+    /// <paramref name="tenantId"/> (<see cref="Guid.Empty"/> by default, never unpinned).
+    /// </summary>
+    public static TestNocturneDbContextFactory ForOptions(
+        DbContextOptions<NocturneDbContext> options, Guid tenantId = default) =>
+        new(new NocturneDbContext(options) { TenantId = tenantId });
+
+    /// <summary>
     /// Creates an empty SQLite-backed schema with no tenant seeded; contexts it creates carry
     /// <see cref="Guid.Empty"/> as their tenant id. Use when the test seeds its own rows, or none.
     /// </summary>
     public static SqliteTestDatabase CreateSqlite() => new(tenantId: null, tenantSlug: null);
+
+    /// <summary>
+    /// <see cref="CreateSqlite"/> over a shared-cache in-memory database that gives every context its own
+    /// connection, for a service that reads on several threads at once: a <see cref="SqliteConnection"/> is
+    /// not safe for concurrent use. <see cref="SqliteTestDatabase.Connection"/> is only the connection that
+    /// keeps the database alive.
+    /// </summary>
+    public static SqliteTestDatabase CreateSqliteSharedCache() => new(tenantId: null, tenantSlug: null, sharedCache: true);
 
     /// <summary>
     /// Creates a SQLite-backed schema with one tenant row, so inserts that carry a
@@ -47,7 +75,7 @@ public static class TestDbContextFactory
     /// <c>MutationAuditInterceptor</c> for anything reading the soft-delete attribution flag.</param>
     public static SqliteTestDatabase CreateSqliteWithTenant(
         Guid tenantId, string tenantSlug = "test", params IInterceptor[] interceptors) =>
-        new(tenantId, tenantSlug, null, interceptors);
+        new(tenantId, tenantSlug, null, interceptors: interceptors);
 
     /// <param name="configure">Provider services the query under test needs replaced, e.g. a
     /// translator SQLite lacks.</param>
@@ -55,13 +83,14 @@ public static class TestDbContextFactory
         Guid tenantId,
         Action<DbContextOptionsBuilder<NocturneDbContext>> configure,
         params IInterceptor[] interceptors) =>
-        new(tenantId, "test", configure, interceptors);
+        new(tenantId, "test", configure, interceptors: interceptors);
 }
 
 /// <summary>
 /// An open SQLite in-memory connection and the <see cref="NocturneDbContext"/> options bound
-/// to it. The schema only lives as long as the connection, so the owning fixture must dispose
-/// this after the test.
+/// to it, or, for <see cref="TestDbContextFactory.CreateSqliteSharedCache"/>, to the shared-cache
+/// database it keeps alive. The schema only lives as long as the connection, so the owning fixture
+/// must dispose this after the test.
 /// </summary>
 public sealed class SqliteTestDatabase : IDisposable
 {
@@ -69,20 +98,26 @@ public sealed class SqliteTestDatabase : IDisposable
         Guid? tenantId,
         string? tenantSlug,
         Action<DbContextOptionsBuilder<NocturneDbContext>>? configure = null,
+        bool sharedCache = false,
         params IInterceptor[] interceptors)
     {
         TenantId = tenantId ?? Guid.Empty;
 
-        Connection = new SqliteConnection("DataSource=:memory:");
+        Connection = new SqliteConnection(
+            sharedCache ? $"Data Source=file:{Guid.NewGuid():N}?mode=memory&cache=shared;Pooling=False" : "DataSource=:memory:");
         Connection.Open();
-        Connection.CreateFunction<string?, string?, int?>(ArrayPositionFunction, ArrayPosition, isDeterministic: true);
+        SqliteNpgsqlCompat.Define(Connection);
 
-        var builder = new DbContextOptionsBuilder<NocturneDbContext>()
-            .UseSqlite(Connection)
+        var builder = new DbContextOptionsBuilder<NocturneDbContext>();
+        if (sharedCache)
+            builder.UseSqlite(Connection.ConnectionString);
+        else
+            builder.UseSqlite(Connection);
+        builder
             .ConfigureWarnings(w => w.Ignore(RelationalEventId.PendingModelChangesWarning))
             .AddInterceptors(interceptors)
             .EnableSensitiveDataLogging();
-        SqliteNpgsqlJson.Translate(builder);
+        SqliteNpgsqlCompat.Apply(builder);
         configure?.Invoke(builder);
         Options = builder.Options;
 
@@ -107,29 +142,6 @@ public sealed class SqliteTestDatabase : IDisposable
         seed.SaveChanges();
     }
 
-    /// <summary>
-    /// PostgreSQL's <c>array_position</c> over the JSON array a parameter array is bound as here: the
-    /// one-based position of the first element equal to the value, or null. Elements are compared as text.
-    /// </summary>
-    public const string ArrayPositionFunction = "array_position";
-
-    private static int? ArrayPosition(string? array, string? value)
-    {
-        if (array is null || value is null)
-            return null;
-
-        using var json = JsonDocument.Parse(array);
-        var position = 1;
-        foreach (var element in json.RootElement.EnumerateArray())
-        {
-            if ((element.ValueKind == JsonValueKind.String ? element.GetString() : element.GetRawText()) == value)
-                return position;
-            position++;
-        }
-
-        return null;
-    }
-
     public SqliteConnection Connection { get; }
 
     public DbContextOptions<NocturneDbContext> Options { get; }
@@ -139,25 +151,44 @@ public sealed class SqliteTestDatabase : IDisposable
     /// <summary>
     /// Stands in for the registered context pool, for services that take
     /// <see cref="IDbContextFactory{TContext}"/> rather than an injected context. Every call hands
-    /// out a fresh context over the same connection, pinned to <see cref="TenantId"/>.
+    /// out a fresh context over the same database, pinned to <see cref="TenantId"/>.
     /// </summary>
     public IDbContextFactory<NocturneDbContext> ContextFactory { get; }
 
     public NocturneDbContext CreateContext() => CreateContext(TenantId);
 
-    public NocturneDbContext CreateContext(Guid tenantId) => new(Options) { TenantId = tenantId };
+    public NocturneDbContext CreateContext(Guid tenantId) =>
+        new(Options) { TenantId = tenantId, Clock = Clock };
+
+    /// <summary>
+    /// The clock every context this database creates stamps rows from, the system clock unless
+    /// <see cref="WithClock"/> replaced it.
+    /// </summary>
+    public TimeProvider Clock { get; private set; } = TimeProvider.System;
+
+    /// <summary>
+    /// Makes every context created from here on stamp rows from <paramref name="clock"/>, so a service
+    /// on that clock and the stamps it compares read one time.
+    /// </summary>
+    public SqliteTestDatabase WithClock(TimeProvider clock)
+    {
+        Clock = clock;
+        return this;
+    }
 
     /// <summary>
     /// Registers this database the way the request pipeline resolves it: <see cref="ContextFactory"/>
     /// as the context pool and behind <c>INocturneDbContextFactory</c>, every context over the same
-    /// connection, and the subject repository the authentication pipeline reads through, with no
-    /// account link route (<see cref="AccountLinkRoutes.Off"/>).
+    /// database, and the subject repository the authentication pipeline reads through, with no
+    /// account link route (<see cref="AccountLinkRoutes.Off"/>), on <see cref="Clock"/> unless the
+    /// services already hold a clock.
     /// </summary>
     public IServiceCollection AddToServices(IServiceCollection services)
     {
         services.AddSingleton(AccountLinkRoutes.Off);
         services.AddSingleton(ContextFactory);
         services.AddSingleton(ContextFactory.AsNocturneFactory());
+        services.TryAddSingleton(Clock);
         services.AddTransient<ISubjectRepository, SubjectRepository>();
         services.AddTransient<ITenantRepository, TenantRepository>();
         services.AddTransient<ITenantMembershipRepository, TenantMembershipRepository>();

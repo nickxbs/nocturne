@@ -23,12 +23,20 @@ internal sealed class ReportRenderer(
     ISubjectRepository subjects)
 {
     /// <summary>The report, with each panel's built-in web report link on the request's host.</summary>
-    public async Task<ReportResult> RunAsync(ReportSpec spec, CancellationToken cancellationToken)
+    public Task<ReportResult> RunAsync(ReportSpec spec, CancellationToken cancellationToken) =>
+        RunAsync(spec, null, cancellationToken);
+
+    /// <summary>
+    /// The report in <paramref name="useMmol"/>'s unit (a viewer's own choice), else the tenant's, with each panel's
+    /// built-in web report link on the request's host.
+    /// </summary>
+    public async Task<ReportResult> RunAsync(ReportSpec spec, bool? useMmol, CancellationToken cancellationToken)
     {
         var http = httpContextAccessor.HttpContext
             ?? throw new InvalidOperationException("A report ran outside an HTTP request.");
-        var useMmol = await UsesMmolAsync(cancellationToken);
-        var tenantZone = (await tenantClock.ResolveAsync(cancellationToken)).Zone;
+        var mmol = useMmol ?? await UsesMmolAsync(cancellationToken);
+        var clock = await tenantClock.ResolveAsync(cancellationToken);
+        var tenantZone = clock.Zone;
         var look = await appearance.GetTenantAppearanceAsync(tenant.TenantId, cancellationToken);
         var own = await CallerPreferencesAsync(http, cancellationToken);
         var timeFormat = own?.TimeFormat ?? look.TimeFormat;
@@ -37,8 +45,8 @@ internal sealed class ReportRenderer(
 
         var report = await runner.RunAsync(
             spec,
-            new ReportRunContext(useMmol, http.GetGrantedScopes(), services, readLog, http.IsCallerHistoryClamped(), tenantZone, hour12,
-                string.IsNullOrWhiteSpace(regionFormat) ? null : regionFormat),
+            new ReportRunContext(mmol, http.GetGrantedScopes(), services, readLog, http.IsCallerHistoryClamped(), tenantZone, hour12,
+                string.IsNullOrWhiteSpace(regionFormat) ? null : regionFormat, ReadsA1cInMmolMol(own)),
             cancellationToken);
 
         var origin = $"{http.Request.PublicScheme()}://{http.Request.Host}";
@@ -47,6 +55,7 @@ internal sealed class ReportRenderer(
         {
             TimeZone = zone is null ? null
                 : TimeZoneInfo.TryConvertWindowsIdToIanaId(zone, out var iana) ? iana : zone,
+            TimeZoneUnavailableReason = zone is null ? clock.Reason : null,
             Panels = [.. report.Panels.Select((panel, i) => panel.Status == ReportPanelStatus.Ok
                 ? panel with { Link = ReportLinks.For(origin, spec.Panels[i], panel, zone) }
                 : panel)],
@@ -67,6 +76,13 @@ internal sealed class ReportRenderer(
         var subject = await subjects.GetAsync(subjectId, cancellationToken);
         return subject is null ? null : UserDisplayPreferences.Deserialize(subject.Preferences);
     }
+
+    /// <summary>Whether the caller reads HbA1c in mmol/mol: its own HbA1c unit, which has no tenant default.</summary>
+    internal static bool ReadsA1cInMmolMol(UserDisplayPreferences? own) => own?.A1cUnits == "mmol/mol";
+
+    /// <summary>Whether the caller reads HbA1c in mmol/mol.</summary>
+    public async Task<bool> ReadsA1cInMmolMolAsync(CancellationToken cancellationToken) =>
+        httpContextAccessor.HttpContext is { } http && ReadsA1cInMmolMol(await CallerPreferencesAsync(http, cancellationToken));
 
     /// <summary>Whether the tenant shows glucose in mmol/L.</summary>
     public Task<bool> UsesMmolAsync(CancellationToken cancellationToken) =>

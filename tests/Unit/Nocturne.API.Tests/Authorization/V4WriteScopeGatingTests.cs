@@ -181,13 +181,13 @@ public class V4WriteScopeGatingTests
             ["SubjectAdminController"] = V4ScopeGuardExemptions.PlatformAdminRole,
             ["TenantCreationInviteAdminController"] = V4ScopeGuardExemptions.PlatformAdminRole,
             ["PlatformPolicyController"] = V4ScopeGuardExemptions.PlatformAdminRole,
+            ["PeerAdminController"] = V4ScopeGuardExemptions.PlatformAdminRole,
+            ["RelayAdminController"] = V4ScopeGuardExemptions.PlatformAdminRole,
+            ["UsageReportAdminController"] = V4ScopeGuardExemptions.PlatformAdminRole,
+            ["TenantNotificationsController"] = V4ScopeGuardExemptions.PlatformAdminRole,
 
             ["DeduplicationController"] = NotDataCategory.SuperuserAttribute,
             ["MigrationController"] = NotDataCategory.SuperuserAttribute,
-
-            // CompatibilityController repeats [RequireSuperuser] per action rather than carrying it on
-            // the class.
-            ["CompatibilityController"] = NotDataCategory.SuperuserAttribute,
             ["RejectedUploadsController"] = NotDataCategory.TenantSettingsScope,
 
             ["DevAdminController"] = NotDataCategory.DevelopmentOnly,
@@ -210,7 +210,15 @@ public class V4WriteScopeGatingTests
             ["SessionsController"] = NotDataCategory.IdentityAndDelegation,
             ["ShareLinkController"] = NotDataCategory.IdentityAndDelegation,
 
+            // Public year-in-review links, share state under sharing.manage like the share link, and
+            // only from the person's own sign-in. Making one also needs reports.read and glucose read,
+            // checked in the action.
+            ["WrappedLinksController"] = NotDataCategory.IdentityAndDelegation,
+
             ["MyFitnessPalSettingsController"] = NotDataCategory.TenantSettingsScope,
+            // Which temporary targets and overrides Loop Analysis counts as exercise: one definition
+            // for the whole tenant, applied to every member's analysis.
+            ["ExerciseAdjustmentsController"] = NotDataCategory.TenantSettingsScope,
             ["WebhookSettingsController"] = NotDataCategory.TenantSettingsScope,
 
             ["CareLinkConnectController"] = NotDataCategory.ConnectorHandlerGuard,
@@ -233,7 +241,6 @@ public class V4WriteScopeGatingTests
             ["CoachMarkController"] = NotDataCategory.PresentationState,
             ["UserPreferencesController"] = NotDataCategory.PresentationState,
 
-            ["AnalyticsController"] = NotDataCategory.TenantOperationalConfig,
             ["AuditController"] = NotDataCategory.TenantOperationalConfig,
             ["TenantSettingsController"] = NotDataCategory.TenantOperationalConfig,
 
@@ -246,6 +253,10 @@ public class V4WriteScopeGatingTests
             // The heartbeat sets the instance-wide chat-channel availability; only the web app's own
             // bot process, which presents the instance key, reports it.
             ["SystemController"] = V4ScopeGuardExemptions.InstanceKey,
+
+            // Resolve is a POST only to keep the session token out of the URL; it reads a refresh
+            // token's owner and writes nothing. Only the hosting operator, with the instance key, asks.
+            ["SessionResolutionController"] = V4ScopeGuardExemptions.InstanceKey,
         };
 
     /// <summary>
@@ -257,20 +268,19 @@ public class V4WriteScopeGatingTests
     private static readonly IReadOnlyDictionary<string, string> GateExemptWriteActions =
         new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            // The rest of DiscrepancyController is [RequireSuperuser]; the ingest route is deliberately
-            // [AllowAnonymous], so there is no credential whose scopes could be checked.
-            ["DiscrepancyController.IngestDiscrepancy"] = NotDataCategory.AnonymousByDeclaration,
-
             // The caller's own notification bookkeeping: MarkAsRead / MarkAllAsRead set read_at,
             // DismissNotification sets the archive flags. Each is confined to a row whose UserId is
             // the caller's subject (InAppNotificationService checks it, and the mark-all repository
             // query is keyed by user), and none changes alert state — archiving an alert.firing
-            // notification neither acknowledges nor silences the excursion behind it. Same category
-            // as CoachMarkController and UserPreferencesController above; the rest of
-            // NotificationsController is gated on alerts.readwrite.
+            // notification neither acknowledges nor silences the excursion behind it. SetBellSetting
+            // writes which types the caller's own bell shows, keyed by their subject, needs the
+            // member's own sign-in ([RequireInteractiveSession]), and changes no notification or
+            // alert. Same category as CoachMarkController and UserPreferencesController above; the
+            // rest of NotificationsController is gated on alerts.readwrite.
             ["NotificationsController.MarkAsRead"] = NotDataCategory.PresentationState,
             ["NotificationsController.MarkAllAsRead"] = NotDataCategory.PresentationState,
             ["NotificationsController.DismissNotification"] = NotDataCategory.PresentationState,
+            ["NotificationsController.SetBellSetting"] = NotDataCategory.PresentationState,
 
             // Both open a pull request on the upstream repository through the GitHub API and
             // persist no tenant row, the same shape as SupportController above. The relay route is
@@ -296,15 +306,41 @@ public class V4WriteScopeGatingTests
             // The clock face is the capability, and the face's owner turned acknowledging on.
             ["ClockFaceAlertsController.MarkClockAlertSeen"] = NotDataCategory.AnonymousByDeclaration,
 
+            // The clock face is the capability; each action is behind its own opt-in, which takes the
+            // owner's direct alerts.readwrite and is served only while the owner may still give it.
+            ["ClockFaceAlertsController.AcknowledgeClockAlert"] = NotDataCategory.AnonymousByDeclaration,
+            ["ClockFaceAlertsController.SnoozeClockAlert"] = NotDataCategory.AnonymousByDeclaration,
+
+            // The page-view beacon adds one to an instance-wide count of a route id and stores
+            // nothing about the caller or the tenant, and pages a viewer opens before signing in
+            // are counted too.
+            ["PageViewController.RecordPageView"] = NotDataCategory.AnonymousByDeclaration,
+
             // Actions in a controller of GateExemptControllers that declare no admission. The
             // controller entry waives only the data-category mapping, so each is named here.
             ["CoachMarkController.UpdateStatus"] = NotDataCategory.PresentationState,
             ["CoachMarkController.DeleteAll"] = NotDataCategory.PresentationState,
             ["UserPreferencesController.UpdatePreferences"] = NotDataCategory.PresentationState,
             ["DebugController.PreviewEntries"] = NotDataCategory.ComputesAndReturns,
+            // Reads the query's body forced off GET: the service reads each person under the caller's own
+            // access to them, as the overview's GET did, and stores nothing.
+            ["MyTenantsController.GetOverview"] = NotDataCategory.ComputesAndReturns,
+            ["MyTenantsController.GetReview"] = NotDataCategory.ComputesAndReturns,
             ["SupportController.CreateIssue"] = NotDataCategory.OutboundOnly,
 
             ["RecoveryEmailController.SetRecoveryEmail"] = NotDataCategory.OwnIdentity,
+            // A rule is found only on a context pinned to the caller's subject, under a strict subject_pin.
+            ["FlagRulesController.CreateFlagRule"] = NotDataCategory.OwnIdentity,
+            ["FlagRulesController.UpdateFlagRule"] = NotDataCategory.OwnIdentity,
+            ["FlagRulesController.DeleteFlagRule"] = NotDataCategory.OwnIdentity,
+            ["FlagRulesController.CreateTeamFlagRule"] = NotDataCategory.OwnTeams,
+            ["FlagRulesController.UpdateTeamFlagRule"] = NotDataCategory.OwnTeams,
+            ["FlagRulesController.DeleteTeamFlagRule"] = NotDataCategory.OwnTeams,
+            // A view is found only on a context pinned to the caller's subject, under a strict subject_pin.
+            ["PeopleViewsController.CreatePeopleView"] = NotDataCategory.OwnIdentity,
+            ["PeopleViewsController.UpdatePeopleView"] = NotDataCategory.OwnIdentity,
+            ["PeopleViewsController.DeletePeopleView"] = NotDataCategory.OwnIdentity,
+            ["PeopleViewsController.ReorderPeopleViews"] = NotDataCategory.OwnIdentity,
             ["RecoveryEmailController.DeleteRecoveryEmail"] = NotDataCategory.OwnIdentity,
             ["AvatarController.Upload"] = NotDataCategory.OwnIdentity,
             ["AvatarController.Delete"] = NotDataCategory.OwnIdentity,
@@ -320,6 +356,10 @@ public class V4WriteScopeGatingTests
 
             // Links the chat account the pending token names to the caller's own subject.
             ["ChatIdentityController.ClaimLink"] = NotDataCategory.OwnSignIn,
+            // Starts, then finishes, a relayed Discord sign-in that links the caller's own account,
+            // or adds the bot to a server (a platform admin only, checked in the action).
+            ["RelayDiscordController.AuthorizeRelayDiscord"] = NotDataCategory.OwnSignIn,
+            ["RelayDiscordController.ReadRelayDiscordClaim"] = NotDataCategory.OwnSignIn,
             // [InviteTokenAuthorized]: the invite token admits an identity with no scopes at all.
             ["MemberInviteController.AcceptInvite"] = NotDataCategory.CapabilityToken,
 
@@ -345,6 +385,13 @@ public class V4WriteScopeGatingTests
             ["TeamsController.UpdateStaff"] = NotDataCategory.OwnTeams,
             // A manager removes any staff member, and a staff member only their own row, which is leaving.
             ["TeamsController.RemoveStaff"] = NotDataCategory.OwnTeams,
+            ["TeamsController.CreateGroup"] = NotDataCategory.OwnTeams,
+            ["TeamsController.RenameGroup"] = NotDataCategory.OwnTeams,
+            ["TeamsController.DeleteGroup"] = NotDataCategory.OwnTeams,
+            ["TeamsController.RemoveGroupPerson"] = NotDataCategory.OwnTeams,
+            ["TeamsController.AddGroupMembers"] = NotDataCategory.OwnTeams,
+            ["TeamsController.RemoveGroupStaff"] = NotDataCategory.OwnTeams,
+            ["TeamsController.SetStaffReach"] = NotDataCategory.OwnTeams,
             // The invite token is what admits the caller to the team.
             ["TeamsController.AcceptInvite"] = NotDataCategory.CapabilityToken,
             ["TeamsController.AcceptStaffInvite"] = NotDataCategory.CapabilityToken,
@@ -383,6 +430,10 @@ public class V4WriteScopeGatingTests
             // detection write the compression_low_suggestions rows that propose one.
             ["CompressionLowController"] = Scope.GlucoseReadWrite,
 
+            // glucose: a person's mark is a DataExclusion state span, the same category as an
+            // accepted compression low above. The controller's reads take the analytics scopes.
+            ["ErroneousReadingsController"] = Scope.GlucoseReadWrite,
+
             // treatments: boluses / basal_injections / bolus_calculations sit under treatments.read;
             // notes are the V4 form of a legacy text treatment. v1 treatments create requires
             // treatments.readwrite.
@@ -409,6 +460,10 @@ public class V4WriteScopeGatingTests
             // person's profile switch takes therapy.readwrite, as writing the profile does.
             ["ProfileActivationsController"] = Scope.TherapyReadWrite,
 
+            // therapy: a remote-control registration is served on the profile, which v1 uploaders
+            // write with therapy.readwrite.
+            ["RemoteControlRegistrationsController"] = Scope.TherapyReadWrite,
+
             // treatments: carb_intakes sits under treatments.read, POST /meals also writes a bolus,
             // and treatment_foods is keyed by carb intake (the food catalog is only read).
             ["CarbIntakeController"] = Scope.TreatmentsReadWrite,
@@ -425,11 +480,16 @@ public class V4WriteScopeGatingTests
             // therapy: body_weights has no category scope of its own. The record is patient clinical
             // configuration written from the Patient Record settings form alongside therapy settings.
             ["BodyWeightController"] = Scope.TherapyReadWrite,
+
+            // goals: goals and goal_events have a write scope of their own, which every write needs
+            // alone. The reads need reports.read, since a goal is judged with the reports engine.
+            ["GoalsController"] = Scope.GoalsWrite,
             ["GoogleHealthController"] = Scope.TenantSettings,
 
             // connectors: a connector's configuration and secrets. ConnectorConfigurationScopeTests
             // pins who keeps it.
             ["ConfigurationController"] = Scope.ConnectorsReadWrite,
+            ["ConnectorStatusController"] = Scope.ConnectorsReadWrite,
             ["OuraController"] = Scope.TenantSettings,
 
             // treatments: state_spans is the decomposed form of the legacy treatment events
@@ -472,6 +532,7 @@ public class V4WriteScopeGatingTests
             // categories are their own dedicated tables.
             ["SleepController"] = Scope.SleepReadWrite,
             ["HeartRateController"] = Scope.HeartRateReadWrite,
+            ["FluidIntakeController"] = Scope.FoodReadWrite,
             ["StepCountController"] = Scope.StepCountReadWrite,
             ["TempBasalController"] = Scope.TreatmentsReadWrite,
 
@@ -492,6 +553,10 @@ public class V4WriteScopeGatingTests
 
             // See the ClockFacesController remarks.
             ["ClockFacesController"] = Scope.SharingManage,
+
+            // Its POSTs write nothing: they preview the values and the chart of a layout the editor
+            // has not saved, under the same scope as saving one.
+            ["ClockFaceDataController"] = Scope.SharingManage,
         };
 
     /// <summary>
@@ -506,6 +571,8 @@ public class V4WriteScopeGatingTests
             // profile and bolus maths read; patient_insulins carries DIA / peak / curve, the inputs
             // to the IOB calculation. Both are therapy settings.
             ["PatientRecordController.UpdatePatientRecord"] = Scope.TherapyReadWrite,
+            ["PatientRecordController.SetCarbAbsorptionRate"] = Scope.TherapyReadWrite,
+            ["PatientRecordController.SetTargetGroup"] = Scope.TherapyReadWrite,
             ["PatientRecordController.CreateInsulin"] = Scope.TherapyReadWrite,
             ["PatientRecordController.UpdateInsulin"] = Scope.TherapyReadWrite,
             ["PatientRecordController.DeleteInsulin"] = Scope.TherapyReadWrite,
@@ -516,12 +583,19 @@ public class V4WriteScopeGatingTests
             ["PatientRecordController.UpdateDevice"] = Scope.DevicesReadWrite,
             ["PatientRecordController.DeleteDevice"] = Scope.DevicesReadWrite,
             ["PatientRecordController.ReorderDevices"] = Scope.DevicesReadWrite,
+            ["PatientRecordController.SetPrimaryCgm"] = Scope.DevicesReadWrite,
+            ["PatientRecordController.ClearPrimaryCgm"] = Scope.DevicesReadWrite,
 
             // Accepting a match writes a treatment_foods row keyed by the carb intake — a COB input,
             // the same table NutritionController gates on treatments.readwrite. Dismissing writes
             // only the connector_food_entries status, which is the food category.
             ["MealMatchingController.AcceptMatch"] = Scope.TreatmentsReadWrite,
             ["MealMatchingController.DismissMatch"] = Scope.FoodReadWrite,
+
+            // A connected app's notices for members' trays: no data category, a capability scope
+            // of their own. The handler also refuses any credential but an app's access token.
+            ["ExternalNotificationsController.Send"] = Scope.NotificationsSend,
+            ["ExternalNotificationsController.Withdraw"] = Scope.NotificationsSend,
 
             // Setup is the owner's: entering or confirming therapy settings takes full access as
             // well as the therapy.readwrite the controller declares.

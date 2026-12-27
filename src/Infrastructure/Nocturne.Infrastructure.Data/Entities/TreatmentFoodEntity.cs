@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
+using Nocturne.Core.Constants;
 using Nocturne.Infrastructure.Data.Entities.V4;
 
 namespace Nocturne.Infrastructure.Data.Entities;
@@ -47,6 +48,12 @@ public class TreatmentFoodEntity : ITenantScoped, ISystemTimestamped
     public decimal Carbs { get; set; }
 
     /// <summary>
+    /// Whether the carbs of the food are not known (<see cref="Core.Models.TreatmentFood.CarbsUnknown"/>)
+    /// </summary>
+    [Column("carbs_unknown")]
+    public bool CarbsUnknown { get; set; }
+
+    /// <summary>
     /// Offset from carb intake timestamp in minutes
     /// </summary>
     [Column("time_offset_minutes")]
@@ -56,7 +63,8 @@ public class TreatmentFoodEntity : ITenantScoped, ISystemTimestamped
     /// Optional note (especially for "other" entries)
     /// </summary>
     [Column("note")]
-    [MaxLength(1000)]
+    [MaxLength(ColumnLengths.TreatmentFood.Note)]
+    [FitToColumn]
     public string? Note { get; set; }
 
     /// <summary>

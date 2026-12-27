@@ -15,16 +15,24 @@ namespace Nocturne.Infrastructure.Data.Interceptors;
 /// transaction. Registered as a singleton; the actor is the <see cref="NocturneDbContext.AuditContext"/>
 /// of the context being saved.
 /// </summary>
-public class MutationAuditInterceptor : SaveChangesInterceptor
+/// <param name="entityIds">Keys the id of an <see cref="AuditHashedEntityIdAttribute"/> entity; a save
+/// that audits one without it throws.</param>
+public class MutationAuditInterceptor(IAuditEntityIdKey? entityIds = null) : SaveChangesInterceptor
 {
+    private static readonly ConcurrentDictionary<(Type EntityType, string PropertyName), AuditJsonDiffAttribute>
+        JsonDiffCache = new();
+
     private static readonly ConcurrentDictionary<(Type EntityType, string PropertyName), AuditPropertyBehavior>
         PropertyBehaviorCache = new();
 
-    private static readonly JsonSerializerOptions JsonOptions = new()
+    internal static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = false,
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower
     };
+
+    /// <summary>The <c>entity_type</c> an audit row records for <paramref name="entityType"/>.</summary>
+    internal static string EntityName(Type entityType) => entityType.Name.Replace("Entity", "");
 
     /// <inheritdoc />
     public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
@@ -41,7 +49,7 @@ public class MutationAuditInterceptor : SaveChangesInterceptor
         var auditContext = context.AuditContext;
 
         var auditEntries = new List<MutationAuditLogEntity>();
-        var now = DateTime.UtcNow;
+        var now = context.NowAtStoredPrecision();
 
         foreach (var entry in context.ChangeTracker.Entries())
         {
@@ -63,37 +71,48 @@ public class MutationAuditInterceptor : SaveChangesInterceptor
                     entry.Property(NocturneDbContext.DeletedByUserProperty).CurrentValue = false;
             }
 
-            if (entry.Entity is not IAuditable)
-                continue;
-
-            var (action, changesJson) = DetermineActionAndChanges(entry);
-
-            // Skip if Modified state but no actual field changes
-            if (action == "update" && changesJson is null)
-                continue;
-
-            // System/connector/background mutations have no human actor. They are high-volume
-            // automated data ingestion (CGM readings, temp basals, etc.) whose provenance is
-            // already captured on the records themselves (data_source), so they are not recorded
-            // here — auditing them grew this table to 36GB / ~1.8M rows-per-day in production.
-            // The soft-delete/dedup maintenance above still runs for these mutations.
-            if (auditContext.IsSystemMutation())
-                continue;
-
-            auditEntries.Add(MutationAuditLogEntity.Create(
-                context.TenantId,
-                auditContext,
-                entry.Entity.GetType().Name.Replace("Entity", ""),
-                GetEntityId(entry),
-                action,
-                changesJson,
-                now));
+            if (RowOf(context, entry, entityIds, now) is { } row)
+                auditEntries.Add(row);
         }
 
         if (auditEntries.Count > 0)
             context.Set<MutationAuditLogEntity>().AddRange(auditEntries);
 
         return new ValueTask<InterceptionResult<int>>(result);
+    }
+
+    /// <summary>
+    /// The audit row of the change <paramref name="entry"/> holds, or null when it is not one to record: the entity
+    /// is not auditable, nothing recorded changed, or no person made it.
+    /// </summary>
+    internal static MutationAuditLogEntity? RowOf(
+        NocturneDbContext context, EntityEntry entry, IAuditEntityIdKey? entityIds, DateTime now)
+    {
+        if (entry.Entity is not IAuditable)
+            return null;
+
+        var (action, changesJson) = DetermineActionAndChanges(entry);
+
+        // Skip if Modified state but no actual field changes
+        if (action == "update" && changesJson is null)
+            return null;
+
+        // System/connector/background mutations have no human actor. They are high-volume
+        // automated data ingestion (CGM readings, temp basals, etc.) whose provenance is
+        // already captured on the records themselves (data_source), so they are not recorded
+        // here — auditing them grew this table to 36GB / ~1.8M rows-per-day in production.
+        // The soft-delete/dedup maintenance of a save still runs for these mutations.
+        if (context.AuditContext.IsSystemMutation())
+            return null;
+
+        return MutationAuditLogEntity.Create(
+            context.TenantId,
+            context.AuditContext,
+            EntityName(entry.Entity.GetType()),
+            AuditedEntityIds.Recorded(entry.Entity.GetType(), GetEntityId(entry), entityIds),
+            action,
+            changesJson,
+            now);
     }
 
     private static (string Action, string? ChangesJson) DetermineActionAndChanges(EntityEntry entry)
@@ -150,7 +169,12 @@ public class MutationAuditInterceptor : SaveChangesInterceptor
             if (Equals(oldValue, newValue))
                 continue;
 
-            if (behavior == AuditPropertyBehavior.Redacted)
+            if (behavior == AuditPropertyBehavior.JsonDiff)
+            {
+                AuditJsonDiff.AddChanges(
+                    changes, prop.Metadata.Name, JsonDiffOf(entry, prop), oldValue as string, newValue as string);
+            }
+            else if (behavior == AuditPropertyBehavior.Redacted)
             {
                 changes[prop.Metadata.Name] = new Dictionary<string, object?>
                 {
@@ -174,7 +198,17 @@ public class MutationAuditInterceptor : SaveChangesInterceptor
         return JsonSerializer.Serialize(changes, JsonOptions);
     }
 
-    private static string BuildDeleteSnapshot(EntityEntry entry)
+    /// <summary>
+    /// The audit snapshot of an entity as it was before a delete: every property that is not its key or
+    /// <see cref="AuditIgnoredAttribute"/>, a <see cref="AuditRedactedAttribute"/> one as
+    /// <c>[redacted]</c>, an <see cref="AuditJsonDiffAttribute"/> one as its values
+    /// and an unreadable one as <c>[unreadable]</c>.
+    /// </summary>
+    internal static string BuildDeleteSnapshot(EntityEntry entry) => BuildSnapshot(entry, prop => prop.OriginalValue);
+
+    private static string BuildRestoreSnapshot(EntityEntry entry) => BuildSnapshot(entry, prop => prop.CurrentValue);
+
+    private static string BuildSnapshot(EntityEntry entry, Func<PropertyEntry, object?> read)
     {
         var snapshot = new Dictionary<string, object?>();
 
@@ -188,35 +222,20 @@ public class MutationAuditInterceptor : SaveChangesInterceptor
             if (behavior == AuditPropertyBehavior.Ignored)
                 continue;
 
-            snapshot[prop.Metadata.Name] = behavior == AuditPropertyBehavior.Redacted
-                ? "[redacted]"
-                : Recorded(prop, prop.OriginalValue);
+            if (behavior == AuditPropertyBehavior.JsonDiff)
+                AuditJsonDiff.AddSnapshot(snapshot, prop.Metadata.Name, JsonDiffOf(entry, prop), read(prop) as string);
+            else
+                snapshot[prop.Metadata.Name] = behavior == AuditPropertyBehavior.Redacted
+                    ? "[redacted]"
+                    : Recorded(prop, read(prop));
         }
 
         return JsonSerializer.Serialize(snapshot, JsonOptions);
     }
 
-    private static string BuildRestoreSnapshot(EntityEntry entry)
-    {
-        var snapshot = new Dictionary<string, object?>();
-
-        foreach (var prop in entry.Properties)
-        {
-            if (prop.Metadata.IsPrimaryKey())
-                continue;
-
-            var behavior = GetPropertyBehavior(entry.Entity.GetType(), prop.Metadata.Name);
-
-            if (behavior == AuditPropertyBehavior.Ignored)
-                continue;
-
-            snapshot[prop.Metadata.Name] = behavior == AuditPropertyBehavior.Redacted
-                ? "[redacted]"
-                : Recorded(prop, prop.CurrentValue);
-        }
-
-        return JsonSerializer.Serialize(snapshot, JsonOptions);
-    }
+    /// <summary>Whether the property is left out of the audit log and of what counts as a change.</summary>
+    internal static bool IsAuditIgnored(Type entityType, string propertyName) =>
+        GetPropertyBehavior(entityType, propertyName) == AuditPropertyBehavior.Ignored;
 
     /// <summary>
     /// The value as recorded: a stored value its converter could not read is not known, so it is
@@ -227,7 +246,12 @@ public class MutationAuditInterceptor : SaveChangesInterceptor
             ? "[unreadable]"
             : value;
 
-    private static Guid GetEntityId(EntityEntry entry)
+    private static AuditJsonDiffAttribute JsonDiffOf(EntityEntry entry, PropertyEntry prop) =>
+        JsonDiffCache.GetOrAdd((entry.Entity.GetType(), prop.Metadata.Name), key =>
+            key.EntityType.GetProperty(key.PropertyName, BindingFlags.Public | BindingFlags.Instance)!
+                .GetCustomAttribute<AuditJsonDiffAttribute>()!);
+
+    internal static Guid GetEntityId(EntityEntry entry)
     {
         var idProp = entry.Property("Id");
         return (Guid)idProp.CurrentValue!;
@@ -249,6 +273,9 @@ public class MutationAuditInterceptor : SaveChangesInterceptor
             if (property.GetCustomAttribute<AuditRedactedAttribute>() is not null)
                 return AuditPropertyBehavior.Redacted;
 
+            if (property.GetCustomAttribute<AuditJsonDiffAttribute>() is not null)
+                return AuditPropertyBehavior.JsonDiff;
+
             return AuditPropertyBehavior.Normal;
         });
     }
@@ -257,6 +284,7 @@ public class MutationAuditInterceptor : SaveChangesInterceptor
     {
         Normal,
         Ignored,
-        Redacted
+        Redacted,
+        JsonDiff
     }
 }

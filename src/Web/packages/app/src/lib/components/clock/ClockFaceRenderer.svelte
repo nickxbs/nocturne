@@ -1,32 +1,50 @@
+<script lang="ts" module>
+  import type { Snippet } from "svelte";
+
+  /**
+   * The editor's controls around a face, so the editor draws the face through the renderer the
+   * screen uses. Each snippet takes the content it wraps.
+   */
+  export interface ClockFaceEditor {
+    row: Snippet<[rowIndex: number, content: Snippet]>;
+    element: Snippet<[rowIndex: number, elementIndex: number, content: Snippet]>;
+    /** Over the background chart, which has no place in a row to select it by. */
+    backgroundChart: Snippet<[rowIndex: number, elementIndex: number]>;
+    above: Snippet;
+    below: Snippet;
+  }
+</script>
+
 <script lang="ts">
-  import {
-    chartLineColor,
-    chartLineColorMode,
-    predictionDisplayMode,
-    predictionEnabled,
-  } from "#lib/stores/appearance-store.svelte.js";
   import { browser } from "$app/env";
+  import { shortElementName } from "#lib/clock-builder/labels.svelte.js";
+  import { Now } from "#lib/hooks/now.svelte.js";
   import { getClockGlucoseSource } from "#lib/stores/realtime-store.svelte.js";
   import {
+    backgroundImageUrl,
     buildCustomCssString,
     buildStyleString,
     clockBackgroundStyle,
+    elementInfo,
     elementSize,
     getElementColor,
+    isFilledByGlucose,
     getFontClass,
     getFontWeightClass,
-    getTrackerDefinition,
-    isUnwiredElementType,
+    isBackgroundChart,
   } from "#lib/clock-builder/index.js";
   import { faceUnits, renderClockElementValue } from "#lib/components/clock/element-value.js";
-  import TrendArrow from "#lib/components/clock/TrendArrow.svelte";
-  import { createChartDataEngine } from "#lib/components/dashboard/glucose-chart/engine/chart-data-engine.svelte.js";
-  import GlucoseChartShell from "#lib/components/dashboard/glucose-chart/GlucoseChartShell.svelte";
-  import { GlucoseTrack, BasalTrack, IobCobTrack, ThresholdRules, PredictionTrack, DeviceEventMarkers, TrackerMarkers, ChartTooltip } from "@nocturne/charts";
-  import { openDayInReview } from "#lib/components/dashboard/glucose-chart/day-in-review.js";
-  import { TrackerCategoryIcon } from "@nocturne/charts/icons";
-  import type { ClockFaceConfig, TrackerDefinitionDto } from "#lib/api/index.js";
-  import { getDefinitions } from "#lib/api/generated/trackers.generated.remote.js";
+  import TrendArrow from "@nocturne/ui/ui/trend-arrow.svelte";
+  import { shownDirection } from "@nocturne/ui/glucose";
+  import ClockChart from "#lib/components/clock/ClockChart.svelte";
+  import ClockTrackers from "#lib/components/clock/ClockTrackers.svelte";
+  import {
+    clockDefaultsOf,
+    getClockFaceDataSource,
+    visibleTrackers,
+  } from "#lib/components/clock/clock-face-data.svelte.js";
+  import { getChartOptions } from "#lib/api/generated/metadatas.generated.remote.js";
+  import type { ClockElement, ClockFaceConfig } from "#lib/api/index.js";
   import {
     advance,
     angleToVel,
@@ -34,8 +52,11 @@
     randomNonAxialAngle,
     type Vec2,
   } from "#lib/components/clock/screensaver-math.js";
-  import ScreensaverPulse, { PULSE_DURATION_MS } from "#lib/components/clock/ScreensaverPulse.svelte";
+  import ScreensaverPulse from "#lib/components/clock/ScreensaverPulse.svelte";
   import { isClockReadingStale } from "#lib/components/clock/staleness.js";
+  import { serverTime } from "#lib/stores/server-clock.svelte.js";
+  import { summaryReads } from "#lib/stores/current-glucose-status.svelte.js";
+  import { glucoseReadingText } from "#lib/utils/glucose-reading-text.svelte.js";
 
   interface Props {
     config: ClockFaceConfig;
@@ -47,12 +68,10 @@
     class?: string;
     /** Enable bouncing screensaver mode. Only honour from fullscreen views. */
     screensaver?: boolean;
-    /**
-     * Fetch tracker definitions for tracker elements. Disable on the anonymous
-     * public clock view, where the trackers endpoint requires auth (and would
-     * otherwise redirect the viewer to sign in).
-     */
-    loadTrackerDefinitions?: boolean;
+    /** Speak the reading politely when it changes. Only the screen a person watches does. */
+    announce?: boolean;
+    /** Set in the editor, where an element that shows nothing is named so it can be selected. */
+    editor?: ClockFaceEditor;
   }
 
   let {
@@ -61,62 +80,63 @@
     showCharts = true,
     class: className = "",
     screensaver = false,
-    loadTrackerDefinitions = true,
+    announce = false,
+    editor,
   }: Props = $props();
 
   // Live glucose source: the realtime store in authenticated previews, or the
   // polling PublicClockStore on an anonymous public clock link.
-  const glucose = getClockGlucoseSource();
+  const glucose = getClockGlucoseSource(summaryReads);
+  // Everything else the elements show: IOB, COB, basal, forecast, time in range, trackers, charts.
+  const faceData = getClockFaceDataSource();
+  // What an element draws for a setting it does not name; none until the API has served them.
+  const chartOptions = getChartOptions();
+  const defaults = $derived(clockDefaultsOf(chartOptions.current));
 
   const currentBG = $derived(glucose.currentBG);
   const direction = $derived(glucose.direction);
+  const arrowDirection = $derived(shownDirection(direction, glucose.outsideSensorRange));
   const lastUpdated = $derived(glucose.lastUpdated);
 
-  // Current time state
-  let currentTime = $state(new Date());
-  $effect(() => {
-    if (!browser) return;
-    const interval = setInterval(() => {
-      currentTime = new Date();
-    }, 1000);
-    return () => clearInterval(interval);
-  });
+  const clock = new Now(1000);
+  const currentTime = $derived(new Date(clock.current));
 
   const isStale = $derived(
-    isClockReadingStale(
-      config?.settings?.staleMinutes,
-      lastUpdated,
-      currentTime.getTime()
+    isClockReadingStale(config?.settings?.staleMinutes, lastUpdated, serverTime(clock.current))
+  );
+
+  // A stale reading has no range, so neither its colours nor its text claim one.
+  const faceStatus = $derived(isStale ? undefined : glucose.status);
+
+  const readingText = $derived(
+    glucoseReadingText(
+      {
+        value: currentBG,
+        outsideSensorRange: glucose.outsideSensorRange,
+        direction,
+        status: faceStatus,
+      },
+      faceUnits(config?.settings),
+      !isStale
     )
   );
 
-  // Tracker definitions (skipped on the anonymous public clock — see loadTrackerDefinitions)
-  const definitionsQuery = loadTrackerDefinitions ? getDefinitions({}) : null;
-  const trackerDefinitions = $derived<TrackerDefinitionDto[]>(
-    definitionsQuery?.current ?? [],
-  );
-
-  // Background chart element
   const backgroundChart = $derived.by(() => {
-    if (!config?.rows) return null;
-    for (const row of config.rows) {
-      for (const element of row.elements ?? []) {
-        if (element.type === "chart" && element.chartConfig?.asBackground) {
-          return element;
-        }
-      }
+    const rows = config?.rows ?? [];
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+      const elements = rows[rowIndex].elements ?? [];
+      const elementIndex = elements.findIndex(isBackgroundChart);
+      if (elementIndex >= 0) return { rowIndex, elementIndex, element: elements[elementIndex] };
     }
     return null;
   });
 
-  const bgStyle = $derived(
-    clockBackgroundStyle(config?.settings, currentBG, "var(--background)", glucose.thresholds)
-  );
+  const filled = $derived(isFilledByGlucose(config?.settings, faceStatus));
+  const bgStyle = $derived(clockBackgroundStyle(config?.settings, faceStatus, "var(--background)"));
 
+  const hasImage = $derived(backgroundImageUrl(config?.settings) !== undefined);
   const overlayOpacity = $derived(
-    config?.settings?.backgroundImage
-      ? (100 - (config.settings.backgroundOpacity ?? 100)) / 100
-      : 0
+    hasImage ? (100 - (config.settings?.backgroundOpacity ?? 100)) / 100 : 0
   );
 
   // Screensaver bouncing state
@@ -145,9 +165,10 @@
   function emitPulse(x: number, y: number) {
     const id = ++pulseSeq;
     pulses = [...pulses, { id, x, y }];
-    setTimeout(() => {
-      pulses = pulses.filter((p) => p.id !== id);
-    }, PULSE_DURATION_MS + 100);
+  }
+
+  function removePulse(id: number) {
+    pulses = pulses.filter((p) => p.id !== id);
   }
 
   function pickCorner(): Vec2 {
@@ -257,196 +278,164 @@
     return () => {
       cancelAnimationFrame(raf);
       window.removeEventListener("resize", updateViewport);
+      pulses = [];
     };
   });
 </script>
 
-{#snippet body()}
-  <!-- Background overlay for image opacity -->
-  {#if config?.settings?.backgroundImage}
+{#snippet placeholder(element: ClockElement)}
+  {@const info = elementInfo(element.type)}
+  <span
+    class="leading-none italic"
+    style={buildStyleString(element, faceStatus, scale, filled, true)}
+  >
+    {info ? shortElementName(info.type) : element.type}
+  </span>
+{/snippet}
+
+{#snippet elementBody(element: ClockElement)}
+  {#if element.type === "chart"}
     <div
-      class="absolute inset-0 bg-black"
-      style="opacity: {overlayOpacity}"
-    ></div>
+      class="overflow-hidden rounded {showCharts ? '' : 'border border-current/10'}"
+      style="width: {(element.width || 400) * scale}px; height: {(element.height || 200) *
+      scale}px;"
+    >
+      {#if showCharts && defaults}
+        <ClockChart
+          chartConfig={element.chartConfig}
+          hours={element.hours}
+          glucoseUnits={faceUnits(config?.settings)}
+          {defaults}
+        />
+      {/if}
+    </div>
+  {:else if isStale && (element.type === "arrow" || element.type === "delta")}
+    <!-- A trend describes the reading as it was, so an old one has none. -->
+    {#if editor}
+      {@render placeholder(element)}
+    {/if}
+  {:else if element.type === "arrow"}
+    {@const size = elementSize(element) * scale}
+    {@const customCss = buildCustomCssString(element)}
+    <div
+      class="flex items-center"
+      style="color: {getElementColor(element, faceStatus, filled)}; opacity: {element.style
+        ?.opacity ?? 1.0};{customCss ? ` ${customCss}` : ''}"
+    >
+      {#if arrowDirection !== null}
+        <TrendArrow direction={arrowDirection} {size} />
+      {/if}
+    </div>
+  {:else if element.type === "tracker" || element.type === "trackers"}
+    {@const trackers = visibleTrackers(element, faceData.data, clock.current)}
+    {@const customCss = buildCustomCssString(element)}
+    {#if editor && trackers.length === 0}
+      {@render placeholder(element)}
+    {:else}
+      <ClockTrackers
+        {trackers}
+        show={element.show}
+        size={elementSize(element) * scale}
+        class="{getFontClass(element.style?.font)} {getFontWeightClass(element.style?.fontWeight)}"
+        style="color: {getElementColor(element, faceStatus, filled)}; opacity: {element.style
+          ?.opacity ?? 1.0};{customCss ? ` ${customCss}` : ''}"
+      />
+    {/if}
+  {:else}
+    {@const value = renderClockElementValue(
+      element,
+      config.settings,
+      glucose,
+      currentTime,
+      faceData.data,
+      defaults
+    )}
+    {#if editor && !value}
+      {@render placeholder(element)}
+    {:else}
+      <span
+        class="leading-none tabular-nums {getFontClass(element.style?.font)} {getFontWeightClass(
+          element.style?.fontWeight
+        )} {isStale && element.type === 'sg' ? 'line-through' : ''}"
+        style={buildStyleString(
+          element,
+          faceStatus,
+          scale,
+          filled,
+          isStale && element.type === "sg"
+        )}
+      >
+        {value}
+      </span>
+    {/if}
+  {/if}
+{/snippet}
+
+{#snippet body()}
+  {#if announce}
+    <span role="status" aria-live="polite" aria-atomic="true" class="sr-only">
+      {readingText.announcement}
+    </span>
+  {/if}
+  <!-- Background overlay for image opacity -->
+  {#if hasImage}
+    <div class="absolute inset-0 bg-black" style="opacity: {overlayOpacity}"></div>
   {/if}
 
-  <!-- Background chart -->
   {#if backgroundChart}
-    {#if showCharts}
-      {@const bgChartEngine = createChartDataEngine({
-        focusHours: backgroundChart.hours || 3,
-        enablePredictions: backgroundChart.chartConfig?.showPredictions ?? false,
-        dataWindow: "display",
-      })}
-      <div class="absolute inset-0 z-0">
-        <GlucoseChartShell
-          engine={bgChartEngine}
-          heightClass="h-full"
+    <div class="absolute inset-0 z-0">
+      {#if showCharts && defaults}
+        <ClockChart
+          chartConfig={backgroundChart.element.chartConfig}
+          hours={backgroundChart.element.hours}
           glucoseUnits={faceUnits(config?.settings)}
-        >
-          {#snippet tracks()}
-            {#if backgroundChart.chartConfig?.showBasal ?? false}
-              <BasalTrack />
-            {/if}
-            <ThresholdRules />
-            <GlucoseTrack
-              showPoints={false}
-              lineColorMode={chartLineColorMode.current}
-              lineColor={chartLineColor.current}
-            />
-            {#if backgroundChart.chartConfig?.showPredictions ?? false}
-              <PredictionTrack displayMode={predictionDisplayMode.current} enabled={predictionEnabled.current} />
-            {/if}
-            {#if (backgroundChart.chartConfig?.showBolus ?? true) || (backgroundChart.chartConfig?.showCarbs ?? true) || (backgroundChart.chartConfig?.showIob ?? false) || (backgroundChart.chartConfig?.showCob ?? false)}
-              <IobCobTrack />
-            {/if}
-            {#if backgroundChart.chartConfig?.showDeviceEvents ?? false}
-              <DeviceEventMarkers />
-            {/if}
-            {#if backgroundChart.chartConfig?.showTrackers ?? false}
-              <TrackerMarkers />
-            {/if}
-          {/snippet}
-          {#snippet overlays()}
-            <ChartTooltip onTimeClick={openDayInReview} />
-          {/snippet}
-        </GlucoseChartShell>
-      </div>
-    {:else}
-      <!-- Background chart placeholder -->
-      <div class="absolute inset-0 z-0 flex items-center justify-center">
-        <svg class="h-1/2 w-4/5 opacity-30" viewBox="0 0 100 40" preserveAspectRatio="none">
-          <polyline
-            fill="none"
-            stroke="var(--glucose-in-range)"
-            stroke-width="1.5"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            points="0,25 10,23 20,20 30,22 40,18 50,15 60,17 70,14 80,16 90,12 100,15"
-          />
-        </svg>
+          {defaults}
+        />
+      {/if}
+    </div>
+    {#if editor}
+      <div class="absolute left-2 top-2 z-20">
+        {@render editor.backgroundChart(backgroundChart.rowIndex, backgroundChart.elementIndex)}
       </div>
     {/if}
   {/if}
 
-  <!-- Rows -->
   <div
     data-testid="clock-face-rows"
     class="relative z-10 flex flex-col items-center p-2"
-    style="gap: {3 * scale}px;"
+    style="gap: min({12 * scale}px, 2vmin);"
   >
+    {@render editor?.above()}
     {#each config?.rows ?? [] as row, rowIndex (rowIndex)}
-      <div class="flex items-center" style="gap: {2 * scale}px;">
-        {#each row.elements ?? [] as element, elementIndex (elementIndex)}
-          {#if !(element.type === "chart" && element.chartConfig?.asBackground) && !isUnwiredElementType(element.type)}
-            {#if element.type === "chart"}
-              {#if showCharts}
-                {@const inlineEngine = createChartDataEngine({
-                  focusHours: element.hours || 3,
-                  enablePredictions: element.chartConfig?.showPredictions ?? false,
-                  dataWindow: "display",
-                })}
-                <div
-                  class="overflow-hidden rounded"
-                  style="width: {(element.width || 400) * scale}px; height: {(element.height || 200) * scale}px;"
-                >
-                  <GlucoseChartShell
-                    engine={inlineEngine}
-                    heightClass="h-full"
-                    glucoseUnits={faceUnits(config?.settings)}
-                  >
-                    {#snippet tracks()}
-                      {#if element.chartConfig?.showBasal ?? false}
-                        <BasalTrack />
-                      {/if}
-                      <ThresholdRules />
-                      <GlucoseTrack
-                        showPoints={false}
-                        lineColorMode={chartLineColorMode.current}
-                        lineColor={chartLineColor.current}
-                      />
-                      {#if element.chartConfig?.showPredictions ?? false}
-                        <PredictionTrack displayMode={predictionDisplayMode.current} enabled={predictionEnabled.current} />
-                      {/if}
-                      {#if (element.chartConfig?.showBolus ?? true) || (element.chartConfig?.showCarbs ?? true) || (element.chartConfig?.showIob ?? false) || (element.chartConfig?.showCob ?? false)}
-                        <IobCobTrack />
-                      {/if}
-                      {#if element.chartConfig?.showDeviceEvents ?? false}
-                        <DeviceEventMarkers />
-                      {/if}
-                      {#if element.chartConfig?.showTrackers ?? false}
-                        <TrackerMarkers />
-                      {/if}
-                    {/snippet}
-                    {#snippet overlays()}
-                      <ChartTooltip onTimeClick={openDayInReview} />
-                    {/snippet}
-                  </GlucoseChartShell>
-                </div>
+      {#snippet rowContent()}
+        <div class="flex items-center" style="gap: min({8 * scale}px, 2vmin);">
+          {#each row.elements ?? [] as element, elementIndex (elementIndex)}
+            {#if !isBackgroundChart(element)}
+              {#snippet content()}
+                {@render elementBody(element)}
+              {/snippet}
+              {#if editor}
+                {@render editor.element(rowIndex, elementIndex, content)}
               {:else}
-                <!-- Inline chart placeholder -->
-                <div
-                  class="flex items-center justify-center overflow-hidden rounded border border-white/10 bg-white/5"
-                  style="width: {(element.width || 400) * scale}px; height: {(element.height || 200) * scale}px;"
-                >
-                  <svg class="h-3/4 w-4/5 opacity-40" viewBox="0 0 100 40" preserveAspectRatio="none">
-                    <polyline
-                      fill="none"
-                      stroke="var(--glucose-in-range)"
-                      stroke-width="1.5"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      points="0,25 10,23 20,20 30,22 40,18 50,15 60,17 70,14 80,16 90,12 100,15"
-                    />
-                  </svg>
-                </div>
+                {@render content()}
               {/if}
-            {:else if element.type === "arrow"}
-              {@const size = elementSize(element) * scale}
-              {@const customCss = buildCustomCssString(element)}
-              <div
-                class="flex items-center"
-                style="color: {getElementColor(element, currentBG, glucose.thresholds)}; opacity: {element.style?.opacity ?? 1.0};{customCss ? ` ${customCss}` : ''}"
-              >
-                <TrendArrow {direction} {size} />
-              </div>
-            {:else if element.type === "tracker"}
-              {@const def = getTrackerDefinition(element.definitionId, trackerDefinitions)}
-              {@const size = elementSize(element) * scale}
-              {@const showOptions = element.show ?? ["name"]}
-              {@const customCss = buildCustomCssString(element)}
-              <div
-                class="flex items-center gap-1 {getFontClass(element.style?.font)} {getFontWeightClass(element.style?.fontWeight)}"
-                style="color: {getElementColor(element, currentBG, glucose.thresholds)}; opacity: {element.style?.opacity ?? 1.0}; font-size: {size}px;{customCss ? ` ${customCss}` : ''}"
-              >
-                {#if showOptions.includes("icon") && def?.category}
-                  <TrackerCategoryIcon
-                    category={def.category}
-                    class="shrink-0"
-                    style="width: {size * 1.2}px; height: {size * 1.2}px;"
-                  />
-                {/if}
-                {#if showOptions.includes("name")}
-                  <span class="leading-none">{def?.name ?? "Tracker"}</span>
-                {/if}
-              </div>
-            {:else if element.type !== "chart"}
-              <span
-                class="leading-none tabular-nums {getFontClass(element.style?.font)} {getFontWeightClass(element.style?.fontWeight)} {isStale && element.type === 'sg' ? 'line-through opacity-60' : ''}"
-                style={buildStyleString(element, currentBG, scale, glucose.thresholds)}
-              >
-                {renderClockElementValue(element, config.settings, glucose, currentTime)}
-              </span>
             {/if}
-          {/if}
-        {/each}
-      </div>
+          {/each}
+        </div>
+      {/snippet}
+      {#if editor}
+        {@render editor.row(rowIndex, rowContent)}
+      {:else}
+        {@render rowContent()}
+      {/if}
     {/each}
+    {@render editor?.below()}
   </div>
 {/snippet}
 
+<!-- `dark`: a clock is a dark screen whatever theme the app is in. -->
 {#if screensaver}
-  <div class="{className} fixed inset-0 overflow-hidden bg-black">
+  <div class="{className} dark fixed inset-0 overflow-hidden bg-black text-foreground">
     <div
       bind:this={bouncerRef}
       class="absolute"
@@ -460,12 +449,16 @@
       </div>
     </div>
     {#each pulses as p (p.id)}
-      <ScreensaverPulse x={p.x} y={p.y} />
+      <ScreensaverPulse x={p.x} y={p.y} ondone={() => removePulse(p.id)} />
     {/each}
   </div>
 {:else}
+  <!-- In the editor the face grows to its widest row and leaves the scrolling to the canvas, so a
+       row wider than the canvas is scrolled to rather than clipped at both edges. -->
   <div
-    class="{className} relative flex flex-col items-center justify-center overflow-hidden"
+    class="{className} dark relative flex flex-col items-center justify-center text-foreground {editor
+      ? 'min-h-full w-max min-w-full'
+      : 'overflow-hidden'}"
     style={bgStyle}
   >
     {@render body()}

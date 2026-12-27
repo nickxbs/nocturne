@@ -30,7 +30,7 @@ public class ApsSnapshotCurvesJobTests
         var outcome = await RunAsync(null, (tenant, after) =>
         {
             calls.Add((tenant, after));
-            return new ApsSnapshotCurvesRewriter.Pass(3, (lastAt, lastId));
+            return new ApsSnapshotWalk.Pass(3, (lastAt, lastId));
         });
 
         calls.Should().Equal([(Tenant.TenantId, ((DateTime, Guid)?)null)]);
@@ -47,15 +47,22 @@ public class ApsSnapshotCurvesJobTests
         var outcome = await RunAsync(new JobCursor(At: at, Id: id), (_, after) =>
         {
             seen = after;
-            return new ApsSnapshotCurvesRewriter.Pass(0, null);
+            return new ApsSnapshotWalk.Pass(0, null);
         });
 
         seen.Should().Be((at.UtcDateTime, id));
         outcome.Should().Be(JobOutcome.Done);
     }
 
+    [Fact]
+    public void Its_name_differs_from_the_name_every_tenant_already_finished()
+    {
+        new ApsSnapshotCurvesJob(NullLogger<ApsSnapshotCurvesJob>.Instance).Name
+            .Should().NotBe("aps-snapshot-curves");
+    }
+
     private static async Task<JobOutcome> RunAsync(
-        JobCursor? cursor, Func<Guid, (DateTime, Guid)?, ApsSnapshotCurvesRewriter.Pass> rewrite)
+        JobCursor? cursor, Func<Guid, (DateTime, Guid)?, ApsSnapshotWalk.Pass> rewrite)
     {
         var database = $"aps_curves_job_{Guid.NewGuid()}";
         var factory = new Mock<INocturneDbContextFactory>();

@@ -14,7 +14,7 @@ internal static class LegacyTreatmentRepositoryMockExtensions
 {
     /// <summary>
     /// <see cref="ILegacyKeyedRepository{TRecord}.GetByServedIdsAsync"/> through the legacy id, uuid range
-    /// and uuid-prefix lookups of each id.
+    /// and uuid-prefix lookups of each id, and no tombstone under any id until a test sets one up.
     /// </summary>
     public static Mock<TRepository> AnswersServedIdsPerKey<TRepository, TRecord>(this Mock<TRepository> mock)
         where TRepository : class, ILegacyKeyedRepository<TRecord>
@@ -35,6 +35,17 @@ internal static class LegacyTreatmentRepositoryMockExtensions
                 }
                 return (IReadOnlyList<TRecord>)[.. found.OfType<TRecord>().DistinctBy(r => r.Id)];
             });
+        return mock.HasNoTombstones<TRepository, TRecord>();
+    }
+
+    /// <summary>No tombstone under any id until a test sets one up.</summary>
+    public static Mock<TRepository> HasNoTombstones<TRepository, TRecord>(this Mock<TRepository> mock)
+        where TRepository : class, ILegacyKeyedRepository<TRecord>
+        where TRecord : class, IV4Record
+    {
+        mock.As<ILegacyKeyedRepository<TRecord>>()
+            .Setup(r => r.GetTombstonesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
         return mock;
     }
 
@@ -65,6 +76,9 @@ internal static class LegacyTreatmentRepositoryMockExtensions
                     found.AddRange(await boluses.Object.GetByCorrelationIdAsync(id, ct) ?? []);
                 return found.AsEnumerable();
             });
+        boluses.Setup(r => r.GetCorrelatedAsync(It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()))
+            .Returns(async (IEnumerable<Guid> ids, CancellationToken ct) =>
+                (await boluses.Object.GetByCorrelationIdsAsync(ids, ct)).Select(r => new CorrelatedRecord<Bolus>(r, IsCopy: false)));
         carbs.Setup(r => r.GetByCorrelationIdsAsync(It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()))
             .Returns(async (IEnumerable<Guid> ids, CancellationToken ct) =>
             {
@@ -73,6 +87,18 @@ internal static class LegacyTreatmentRepositoryMockExtensions
                     found.AddRange(await carbs.Object.GetByCorrelationIdAsync(id, ct) ?? []);
                 return found.AsEnumerable();
             });
+        carbs.Setup(r => r.GetCorrelatedAsync(It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>()))
+            .Returns(async (IEnumerable<Guid> ids, CancellationToken ct) =>
+                (await carbs.Object.GetByCorrelationIdsAsync(ids, ct)).Select(r => new CorrelatedRecord<CarbIntake>(r, IsCopy: false)));
+    }
+
+    /// <summary>No record a client names is served for a duplicate group (<see cref="IV4ToLegacyProjectionService.GetServedGroupsAsync"/>).</summary>
+    public static Mock<IV4ToLegacyProjectionService> AnswersNoDuplicateGroups(this Mock<IV4ToLegacyProjectionService> mock)
+    {
+        mock.Setup(p => p.GetServedGroupsAsync(It.IsAny<IReadOnlyCollection<IV4Record>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Dictionary<Guid, ServedGroup>());
+        mock.Setup(p => p.GetUploadsAtAsync(It.IsAny<long>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        return mock;
     }
 
     /// <summary><see cref="IV4ToLegacyProjectionService.GetStateSpanTreatmentIdsAsync"/> through the per-id form.</summary>

@@ -73,8 +73,6 @@ internal sealed class AlertTrackerStateEntityConfiguration : IEntityTypeConfigur
         entity.HasKey(e => e.AlertRuleId);
         entity.Property(e => e.AlertRuleId).ValueGeneratedNever();
         entity.Property(e => e.State).HasDefaultValue("idle");
-        // Kept one release so a rollback to the image that still writes it works; a later release drops it (#3798).
-        entity.Property<int>("ConfirmationCount").HasColumnName("confirmation_count").HasDefaultValue(0);
 
         entity.HasOne(e => e.AlertRule)
             .WithOne(r => r.TrackerState)
@@ -127,6 +125,29 @@ internal sealed class AlertExcursionEntityConfiguration : IEntityTypeConfigurati
     }
 }
 
+internal sealed class AlertHoldBackEntityConfiguration : IEntityTypeConfiguration<AlertHoldBackEntity>
+{
+    public void Configure(EntityTypeBuilder<AlertHoldBackEntity> entity)
+    {
+        entity.HasOne(e => e.AlertRule)
+            .WithMany()
+            .HasForeignKey(e => e.AlertRuleId)
+            .OnDelete(DeleteBehavior.Cascade);
+
+        entity.HasIndex(e => new { e.TenantId, e.StartedAt })
+            .HasDatabaseName("ix_alert_hold_backs_tenant_started_at");
+        entity.HasIndex(e => new { e.AlertRuleId, e.StartedAt })
+            .HasDatabaseName("ix_alert_hold_backs_rule_started_at");
+        entity.HasIndex(e => new { e.AlertRuleId, e.HeldBackById })
+            .IsUnique()
+            .HasFilter("ended_at IS NULL")
+            .HasDatabaseName("ux_alert_hold_backs_open");
+        entity.HasIndex(e => e.TenantId)
+            .HasFilter("ended_at IS NULL")
+            .HasDatabaseName("ix_alert_hold_backs_tenant_open");
+    }
+}
+
 internal sealed class AlertExcursionMuteEntityConfiguration : IEntityTypeConfiguration<AlertExcursionMuteEntity>
 {
     public void Configure(EntityTypeBuilder<AlertExcursionMuteEntity> entity)
@@ -145,6 +166,38 @@ internal sealed class AlertExcursionMuteEntityConfiguration : IEntityTypeConfigu
             .IsUnique()
             .HasDatabaseName("ix_alert_excursion_mutes_tenant_subject_excursion");
         entity.HasIndex(e => e.AlertExcursionId);
+    }
+}
+
+internal sealed class AlertExcursionEventEntityConfiguration : IEntityTypeConfiguration<AlertExcursionEventEntity>
+{
+    public void Configure(EntityTypeBuilder<AlertExcursionEventEntity> entity)
+    {
+        entity.Property(e => e.Kind).HasConversion<string>();
+        entity.Property(e => e.ActorKind).HasConversion<string>();
+
+        entity.HasOne(e => e.AlertExcursion)
+            .WithMany()
+            .HasForeignKey(e => e.AlertExcursionId)
+            .OnDelete(DeleteBehavior.Cascade);
+
+        entity.HasOne(e => e.AlertInstance)
+            .WithMany()
+            .HasForeignKey(e => e.AlertInstanceId)
+            .OnDelete(DeleteBehavior.Cascade);
+
+        // Leads with the excursion so it also serves the cascade from alert_excursions, which the
+        // partial unique index below cannot.
+        entity.HasIndex(e => new { e.AlertExcursionId, e.OccurredAt })
+            .HasDatabaseName("ix_alert_excursion_events_excursion_occurred");
+        entity.HasIndex(e => e.AlertInstanceId);
+
+        // An excursion holds one standing acknowledgement, so of two concurrent acknowledgements the
+        // second save fails here and rolls back its own columns with it.
+        entity.HasIndex(e => e.AlertExcursionId)
+            .IsUnique()
+            .HasFilter("kind = 'Acknowledged' AND ended_at IS NULL")
+            .HasDatabaseName("ux_alert_excursion_events_standing_acknowledgement");
     }
 }
 
@@ -187,6 +240,17 @@ internal sealed class AlertDeliveryEntityConfiguration : IEntityTypeConfiguratio
         entity
             .HasIndex(e => new { e.Status, e.CreatedAt })
             .HasDatabaseName("ix_alert_deliveries_status_created_at");
+
+        // Named, since the partial index below also starts with the tenant and would replace it by convention
+        entity
+            .HasIndex(e => e.TenantId)
+            .HasDatabaseName("IX_alert_deliveries_tenant_id");
+
+        // Due retries, which every sweep of a tenant asks for
+        entity
+            .HasIndex(e => new { e.TenantId, e.RetryAt })
+            .HasDatabaseName("ix_alert_deliveries_tenant_retry_at")
+            .HasFilter("retry_at IS NOT NULL");
 
         entity.ToTable("alert_deliveries");
         entity.Property(e => e.Payload).HasColumnType("jsonb").HasDefaultValue("{}");
@@ -250,6 +314,17 @@ internal sealed class AlertRuleChannelEntityConfiguration : IEntityTypeConfigura
     }
 }
 
+internal sealed class RelayNoticeDeliveryEntityConfiguration : IEntityTypeConfiguration<RelayNoticeDeliveryEntity>
+{
+    public void Configure(EntityTypeBuilder<RelayNoticeDeliveryEntity> entity)
+    {
+        entity.HasIndex(e => e.TenantId).HasDatabaseName("ix_relay_notice_deliveries_tenant_id");
+        entity.Property(e => e.Status).HasDefaultValue("pending");
+        entity.Property(e => e.Kind).HasConversion(new Converters.EnumMemberValueConverter<Core.Models.Alerts.RelayNoticeKind>());
+        entity.Property(e => e.ChannelType).HasConversion(new Converters.EnumMemberValueConverter<Core.Models.Alerts.ChannelType>());
+    }
+}
+
 internal sealed class TenantAlertSettingsEntityConfiguration : IEntityTypeConfiguration<TenantAlertSettingsEntity>
 {
     public void Configure(EntityTypeBuilder<TenantAlertSettingsEntity> entity)
@@ -260,6 +335,8 @@ internal sealed class TenantAlertSettingsEntityConfiguration : IEntityTypeConfig
         entity.HasIndex(e => e.TenantId)
             .IsUnique()
             .HasDatabaseName("IX_tenant_alert_settings_tenant_id_unique");
+
+        entity.Property(e => e.FallbackChannels).HasDefaultValue("[]");
     }
 }
 

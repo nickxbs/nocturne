@@ -1,6 +1,7 @@
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 
+using Nocturne.Core.Constants;
 using Nocturne.Infrastructure.Data.Entities;
 
 namespace Nocturne.Infrastructure.Data.Entities.V4;
@@ -10,7 +11,7 @@ namespace Nocturne.Infrastructure.Data.Entities.V4;
 /// Maps to Nocturne.Core.Models.V4.PatientInsulin
 /// </summary>
 [Table("patient_insulins")]
-public class PatientInsulinEntity : ITenantScoped, IAuditable, ISoftDeletable, ISystemTimestamped
+public class PatientInsulinEntity : ITenantScoped, IAuditable, ISoftDeletable, ISystemTimestamped, IIdentified
 {
     /// <summary>
     /// The unique identifier of the tenant this record belongs to.
@@ -35,7 +36,7 @@ public class PatientInsulinEntity : ITenantScoped, IAuditable, ISoftDeletable, I
     /// Insulin name (e.g. "Humalog", "Lantus")
     /// </summary>
     [Column("name")]
-    [MaxLength(256)]
+    [MaxLength(ColumnLengths.PatientInsulin.Name)]
     public string Name { get; set; } = string.Empty;
 
     /// <summary>
@@ -60,40 +61,46 @@ public class PatientInsulinEntity : ITenantScoped, IAuditable, ISoftDeletable, I
     /// Free-text notes about the insulin
     /// </summary>
     [Column("notes")]
-    [MaxLength(4096)]
+    [MaxLength(ColumnLengths.PatientInsulin.Notes)]
     public string? Notes { get; set; }
 
     /// <summary>
     /// Reference to a specific insulin formulation definition
     /// </summary>
     [Column("formulation_id")]
-    [MaxLength(64)]
+    [MaxLength(ColumnLengths.PatientInsulin.FormulationId)]
     public string? FormulationId { get; set; }
+
+    /// <summary>
+    /// Whether this is the person's own insulin, not a catalogue one; name matching skips it
+    /// </summary>
+    [Column("is_own_insulin")]
+    public bool IsOwnInsulin { get; set; }
 
     /// <summary>
     /// Duration of insulin action in hours
     /// </summary>
     [Column("dia")]
-    public double Dia { get; set; } = 4.0;
+    public double Dia { get; set; }
 
     /// <summary>
     /// Peak activity time in minutes
     /// </summary>
     [Column("peak")]
-    public int Peak { get; set; } = 75;
+    public int Peak { get; set; }
 
     /// <summary>
     /// Insulin activity curve type (e.g. "rapid-acting", "ultra-rapid")
     /// </summary>
     [Column("curve")]
-    [MaxLength(32)]
+    [MaxLength(ColumnLengths.PatientInsulin.Curve)]
     public string Curve { get; set; } = "rapid-acting";
 
     /// <summary>
-    /// Insulin concentration in units/mL (e.g. 100 for U-100)
+    /// Insulin concentration in units/mL (e.g. 100 for U-100); null when nobody set it
     /// </summary>
     [Column("concentration")]
-    public int Concentration { get; set; } = 100;
+    public int? Concentration { get; set; }
 
     /// <summary>
     /// Role of the insulin: Bolus, Basal, or Both

@@ -9,6 +9,7 @@ using Nocturne.API.Models.Responses;
 using Nocturne.API.Tests.Integration.Infrastructure;
 using Nocturne.Connectors.Core.Utilities;
 using Nocturne.Core.Constants;
+using Nocturne.Core.Models.Alerts;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Tests.Shared.Infrastructure;
 using Npgsql;
@@ -23,7 +24,7 @@ namespace Nocturne.API.Tests.Integration.Hubs;
 /// recorded is set on it (<see cref="Nocturne.API.Hubs.HubConnectionReader"/>). <c>LoadRetro</c> reads
 /// through that scope.
 /// </summary>
-[Collection(ApiIntegrationShards.Four)]
+[Collection(ApiIntegrationShards.Eight)]
 [Trait("Category", "Integration")]
 public class LongPollingReaderIntegrationTests(ApiIntegrationTestFixture fixture, ITestOutputHelper output)
     : ApiIntegrationTestBase(fixture, output)
@@ -147,5 +148,10 @@ public class LongPollingReaderIntegrationTests(ApiIntegrationTestFixture fixture
 
         subjects.Should().NotBeEmpty().And.OnlyContain(s => s == subjectId,
             "the long-polling copy of the request never ran AuditContextMiddleware");
+
+        var seenBy = await conn.QueryAsync(
+            "SELECT actor_kind, actor_id FROM alert_excursion_receipts WHERE alert_excursion_id = @excursion;",
+            reader => (reader.GetString(0), reader.GetGuid(1)), ("excursion", excursionId));
+        seenBy.Should().Equal((nameof(AlertActorKind.Member), subjectId));
     }
 }

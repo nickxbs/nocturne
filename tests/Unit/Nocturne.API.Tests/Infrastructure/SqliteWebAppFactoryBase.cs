@@ -57,20 +57,26 @@ public abstract class SqliteWebAppFactoryBase<TEntryPoint> : WebApplicationFacto
         _connection = new SqliteConnection(connectionString);
         _connection.Open();
 
+        var configuration = new Dictionary<string, string?>
+        {
+            ["Environment"] = "Testing",
+            ["Features:EnableExternalConnectors"] = "false",
+            ["Features:EnableRealTimeNotifications"] = "false",
+            ["ConnectionStrings:DefaultConnection"] = "Data Source=:memory:",
+            ["Logging:LogLevel:Default"] = "Error",
+            ["Logging:LogLevel:Microsoft"] = "Error",
+            ["Logging:LogLevel:System"] = "Error",
+            ["INSTANCE_KEY"] = InstanceKey,
+        };
+        // App configuration applies when the host is built, after Program.cs read
+        // builder.Configuration to register its services. A setting is there from the start, but
+        // clearing the sources drops it, so each value is given both ways.
+        foreach (var (key, value) in configuration)
+            builder.UseSetting(key, value);
         builder.ConfigureAppConfiguration((_, config) =>
         {
             config.Sources.Clear();
-            config.AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["Environment"] = "Testing",
-                ["Features:EnableExternalConnectors"] = "false",
-                ["Features:EnableRealTimeNotifications"] = "false",
-                ["ConnectionStrings:DefaultConnection"] = "Data Source=:memory:",
-                ["Logging:LogLevel:Default"] = "Error",
-                ["Logging:LogLevel:Microsoft"] = "Error",
-                ["Logging:LogLevel:System"] = "Error",
-                ["INSTANCE_KEY"] = InstanceKey,
-            });
+            config.AddInMemoryCollection(configuration);
         });
 
         builder.ConfigureServices(services =>
@@ -78,9 +84,10 @@ public abstract class SqliteWebAppFactoryBase<TEntryPoint> : WebApplicationFacto
             RemoveDbContextRegistrations(services);
             RemoveService<ICacheService>(services);
 
-            var options = new DbContextOptionsBuilder<NocturneDbContext>()
-                .UseSqlite(connectionString)
-                .ConfigureWarnings(w => w.Ignore(RelationalEventId.PendingModelChangesWarning))
+            var options = SqliteNpgsqlCompat.Apply(
+                    new DbContextOptionsBuilder<NocturneDbContext>()
+                        .UseSqlite(connectionString)
+                        .ConfigureWarnings(w => w.Ignore(RelationalEventId.PendingModelChangesWarning)))
                 .Options;
             var mockFactory = new Mock<IDbContextFactory<NocturneDbContext>>();
             mockFactory.Setup(f => f.CreateDbContext()).Returns(() => new NocturneDbContext(options));
@@ -88,7 +95,7 @@ public abstract class SqliteWebAppFactoryBase<TEntryPoint> : WebApplicationFacto
                 .ReturnsAsync(() => mockFactory.Object.CreateDbContext());
             services.AddSingleton(mockFactory.Object);
             services.AddScoped<INocturneDbContextFactory>(sp =>
-                new TestNocturneDbContextFactory(mockFactory.Object, sp.GetService<ITenantAccessor>()));
+                new AccessorPinnedContextFactory(mockFactory.Object, sp.GetService<ITenantAccessor>()));
 
             ConfigureTestServices(services);
 
@@ -164,7 +171,7 @@ public abstract class SqliteWebAppFactoryBase<TEntryPoint> : WebApplicationFacto
 /// Test-only <see cref="INocturneDbContextFactory"/> that creates tenant-scoped contexts
 /// from the shared <see cref="IDbContextFactory{NocturneDbContext}"/> mock.
 /// </summary>
-file sealed class TestNocturneDbContextFactory(
+file sealed class AccessorPinnedContextFactory(
     IDbContextFactory<NocturneDbContext> pool,
     ITenantAccessor? tenantAccessor) : SingleReaderDbContextFactory
 {

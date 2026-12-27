@@ -3,9 +3,11 @@ using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Nocturne.Connectors.Core.Interfaces;
 using Nocturne.Connectors.Core.Services;
+using Nocturne.Connectors.Core.Utilities;
 using Nocturne.Connectors.MyFitnessPal.Configurations;
 using Nocturne.Connectors.MyFitnessPal.Models;
 using Nocturne.Core.Contracts.Multitenancy;
+using Nocturne.Core.Models.Connectors;
 
 namespace Nocturne.Connectors.MyFitnessPal.Services;
 
@@ -25,14 +27,14 @@ public class MyFitnessPalAuthTokenProvider(
     ITenantAccessor tenantAccessor,
     ILogger<MyFitnessPalAuthTokenProvider> logger,
     IRetryDelayStrategy retryDelayStrategy,
-    TimeProvider? timeProvider = null)
+    TimeProvider timeProvider)
     : AuthTokenProviderBase<MyFitnessPalConnectorConfiguration>(
         httpClient, tokenCache, serverResolver, tenantAccessor, logger, retryDelayStrategy)
 {
     public const string RefreshTokenMetadataKey = "RefreshToken";
     public const string UserIdMetadataKey = "UserId";
 
-    private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
+    private readonly TimeProvider _timeProvider = timeProvider;
 
     protected override async Task<(string? Token, DateTime ExpiresAt, IReadOnlyDictionary<string, string>? Metadata)> AcquireTokenAsync(
         MyFitnessPalConnectorConfiguration config, CancellationToken cancellationToken)
@@ -60,7 +62,7 @@ public class MyFitnessPalAuthTokenProvider(
 
         // The token endpoint only returns the user id on a fresh login, so fall back to the
         // previously persisted value on a refresh.
-        var userId = token.UserId ?? config.UserId;
+        var userId = ConnectorHeaderValue.Trim(token.UserId) ?? config.UserId;
         if (!string.IsNullOrEmpty(userId))
             metadata[UserIdMetadataKey] = userId;
 
@@ -105,6 +107,8 @@ public class MyFitnessPalAuthTokenProvider(
         if (string.IsNullOrWhiteSpace(config.Password))
         {
             _logger.LogError("MyFitnessPal refresh token is unusable and no password is configured");
+            if (AttemptRefusedCredentials)
+                RecordLoginAnswer(ConnectorSyncReason.SignInReconnectRequired);
             return (null, false);
         }
 
@@ -125,6 +129,12 @@ public class MyFitnessPalAuthTokenProvider(
             cancellationToken);
     }
 
+    /// <remarks>
+    ///     No recorded answer to a wrong password is known. MyFitnessPal's API documentation
+    ///     (<c>access-token-errors</c>, <c>refresh-token-errors</c>) gives every client error of the token
+    ///     endpoint as 400 with an <c>error</c> such as <c>invalid_grant</c>, for the grants it offers
+    ///     partners, which the password grant is not one of.
+    /// </remarks>
     private async Task<(MfpTokenResponse? Result, bool ShouldRetry)> PostTokenRequestAsync(
         Dictionary<string, string> body,
         string operationName,

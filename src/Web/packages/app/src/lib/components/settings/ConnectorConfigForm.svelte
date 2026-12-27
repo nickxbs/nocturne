@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ConnectorConfigCategory } from "#lib/constants/connector-config-categories.js";
+  import { untrack } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import { Label } from "#lib/components/ui/label/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
@@ -34,50 +35,75 @@
     type JsonSchema,
     type JsonSchemaProperty,
   } from "#lib/utils/connector-json-schema.js";
+  import type { PropertyCategory } from "#lib/config/connectorPropertyMeta.js";
   import {
     getPropertyMeta,
-    type PropertyCategory,
     type PropertyMeta,
-  } from "#lib/config/connectorPropertyMeta.js";
+  } from "#lib/config/connector-property-labels.svelte.js";
+  import { plural } from "#lib/utils/plural.js";
+  import type { ConnectorConfigurationResponse } from "@nocturne/api-client";
 
   interface Props {
+    /** The connector the form is for, so its fields can use the words that only it needs. */
+    connectorId?: string;
     schema: JsonSchema;
+    /**
+     * The form takes the configuration it mounts with as the saved one, so mount it once that has
+     * loaded.
+     */
     configuration: Record<string, unknown>;
     secrets?: Record<string, string>;
     /** Effective configuration from the running connector (env var values) */
     effectiveConfig?: Record<string, unknown> | null;
     /** Whether secrets are configured (from API) */
     hasSecrets?: boolean;
+    /** The names of the secrets that hold a stored value (from API) */
+    storedSecrets?: readonly string[];
     /** Whether to show the .env variable name hints. False for non-platform-admin users. */
     showEnvVarHints?: boolean;
-    /** Names the save, for a form whose save also starts something. The save is then the form's one large action. */
+    /**
+     * Names the save, for a form whose save also starts something. The save is then the form's one
+     * large action.
+     */
     saveLabel?: string;
     /** The keys the viewer may not change, as the API reports them (`lockedKeys`). */
     lockedKeys?: readonly string[];
+    /**
+     * The addresses the API cannot read, as it reports them. Each starts blank, and the save leaves
+     * it out until the viewer types an address or presses "Clear address".
+     */
+    unreadableAddresses?: ConnectorConfigurationResponse["unreadableAddresses"];
     /**
      * The stored configuration as the API returns it, each address masked. An address is shown from
      * here, and the save leaves it out until the viewer presses "Change address", so the API keeps
      * the stored one.
      */
     storedConfiguration: Record<string, unknown>;
+    /** What the API refused in the last save, as the messages for each field it names. */
+    fieldErrors?: Record<string, string[]>;
     /**
      * `setup` shows only what connecting needs (the General and Credentials categories and any
      * required field) as one flat list, for a form that sits inside a setup or migration step.
      */
     variant?: "settings" | "setup";
-    onSave: (config: Record<string, unknown>, secrets: Record<string, string>) => Promise<void>;
+    /** Resolves true when the configuration was saved. False keeps what was typed. */
+    onSave: (config: Record<string, unknown>, secrets: Record<string, string>) => Promise<boolean>;
   }
 
   let {
+    connectorId,
     schema,
     configuration = $bindable(),
     secrets = $bindable({}),
     effectiveConfig = null,
     hasSecrets = false,
+    storedSecrets = [],
     showEnvVarHints = true,
     saveLabel,
     lockedKeys = [],
+    unreadableAddresses = [],
     storedConfiguration,
+    fieldErrors = {},
     variant = "settings",
     onSave,
   }: Props = $props();
@@ -104,12 +130,32 @@
     return typeof shown === "string" ? shown : "";
   }
 
+  function isUnreadable(propName: string): boolean {
+    return unreadableAddresses.includes(propName);
+  }
+
   /** With no stored address there is nothing to keep, so the field is an input from the start. */
   function isChangingAddress(propName: string): boolean {
     return (
       changingAddresses.has(propName) ||
-      (shownAddress(propName) === "" && !lockedKeys.includes(propName))
+      (shownAddress(propName) === "" && !lockedKeys.includes(propName) && !isUnreadable(propName))
     );
+  }
+
+  function isAddressInput(propName: string): boolean {
+    return (
+      isChangingAddress(propName) || (isUnreadable(propName) && !lockedKeys.includes(propName))
+    );
+  }
+
+  /** An unreadable address emptied again is left out of the save: only "Clear address" clears it. */
+  function typeAddress(propName: string, value: string) {
+    if (isUnreadable(propName) && value.trim() === "") {
+      changingAddresses.delete(propName);
+    } else {
+      changingAddresses.add(propName);
+    }
+    setPropertyValue(propName, value);
   }
 
   function changeAddress(propName: string) {
@@ -130,26 +176,15 @@
     );
   }
 
-  // Track initial configuration for unsaved change detection
-  let initialConfiguration = $state<Record<string, unknown>>({});
-  let hasInitialized = $state(false);
+  let initialConfiguration = $state<Record<string, unknown>>(untrack(() => ({ ...configuration })));
 
-  // Local saving state
   let isSaving = $state(false);
 
-  // Initialize initial config when configuration changes (on load/save)
-  $effect(() => {
-    if (!hasInitialized && Object.keys(configuration).length > 0) {
-      initialConfiguration = { ...configuration };
-      hasInitialized = true;
-    }
-  });
-
   const hasAnyUnsavedChanges = $derived.by(() => {
-    const allKeys = new Set([
-      ...Object.keys(configuration),
-      ...Object.keys(initialConfiguration),
-    ]);
+    for (const key of changingAddresses) {
+      if (isUnreadable(key)) return true;
+    }
+    const allKeys = new Set([...Object.keys(configuration), ...Object.keys(initialConfiguration)]);
     for (const key of allKeys) {
       if (String(configuration[key] ?? "") !== String(initialConfiguration[key] ?? "")) {
         return true;
@@ -277,6 +312,7 @@
 
   function hasUnsavedChanges(propName: string): boolean {
     // Check if the current value differs from the initial loaded value
+    if (isUnreadable(propName) && changingAddresses.has(propName)) return true;
     const currentValue = configuration[propName];
     const initialValue = initialConfiguration[propName];
 
@@ -330,6 +366,18 @@
     return propSchema.enum?.find((option) => String(option) === selected) ?? selected;
   }
 
+  /** Whether a property that is on needs a secret that is neither stored nor typed. */
+  function lacksNeededSecret(propName: string, propSchema: JsonSchemaProperty): boolean {
+    const needed = propSchema["x-needsSecret"];
+    return (
+      needed !== undefined &&
+      needed in schema.properties &&
+      Boolean(getPropertyValue(propName)) &&
+      !getSecretValue(needed) &&
+      !storedSecrets.some((stored) => stored.toLowerCase() === needed.toLowerCase())
+    );
+  }
+
   function getSecretValue(propName: string): string {
     return secrets[propName] ?? "";
   }
@@ -353,12 +401,11 @@
       for (const [key, value] of Object.entries(secrets)) {
         if (value && value.trim()) nonEmptySecrets[key] = value;
       }
-      await onSave(sentConfiguration(), nonEmptySecrets);
-      // onSave resolves after loadConnectorData runs in the parent,
-      // so configuration now has the latest backend values
-      initialConfiguration = { ...configuration };
-      secrets = {};
-      changingAddresses.clear();
+      if (await onSave(sentConfiguration(), nonEmptySecrets)) {
+        initialConfiguration = { ...configuration };
+        secrets = {};
+        changingAddresses.clear();
+      }
     } catch {
       // The parent has shown the failure; the form stays dirty for a retry.
     } finally {
@@ -372,7 +419,6 @@
     visibleSecrets.clear();
     changingAddresses.clear();
   }
-
 </script>
 
 {#snippet envVarHint(envVar: string | undefined)}
@@ -381,6 +427,14 @@
       <code class="bg-muted px-1 rounded break-all">{envVar}</code>
     </p>
   {/if}
+{/snippet}
+
+{#snippet fieldMessages(propName: string)}
+  {#each fieldErrors[propName] ?? [] as message (message)}
+    <p class="text-sm text-destructive" role="alert" data-testid="field-error-{propName}">
+      {message}
+    </p>
+  {/each}
 {/snippet}
 
 {#snippet changeStatus(propName: string)}
@@ -404,9 +458,9 @@
 {/snippet}
 
 {#snippet secretField(name: string)}
-  {@const secretMeta = getPropertyMeta(name)}
+  {@const secretMeta = getPropertyMeta(name, connectorId)}
   {@const propSchema = schema.properties[name]}
-  <div class="space-y-2">
+  <div class="space-y-2" data-connector-field={name}>
     <Label>
       {secretMeta.label}
       {#if !(schema.required ?? []).includes(name)}
@@ -417,11 +471,12 @@
       <Input
         type={visibleSecrets.has(name) ? "text" : "password"}
         value={getSecretValue(name)}
-        placeholder={setup && !hasSecrets
-          ? undefined
-          : "Enter to update (leave blank to keep current)"}
+        placeholder={
+          setup && !hasSecrets ? undefined : "Enter to update (leave blank to keep current)"
+        }
         oninput={(e: Event & { currentTarget: HTMLInputElement }) =>
-          setSecretValue(name, e.currentTarget.value)}
+          setSecretValue(name, e.currentTarget.value)
+        }
         class="flex-1"
       />
       <Button
@@ -444,25 +499,30 @@
     {/if}
     {#if propSchema["x-envVar"] && envHints}
       <p class="text-xs text-muted-foreground/70">
-        Environment variable: <code class="bg-muted px-1 rounded break-all">
+        Environment variable:
+        <code class="bg-muted px-1 rounded break-all">
           {propSchema["x-envVar"]}
         </code>
       </p>
     {/if}
+    {@render fieldMessages(name)}
   </div>
 {/snippet}
 
 {#snippet addressField(propName: string, propSchema: JsonSchemaProperty)}
-  {@const meta = getPropertyMeta(propName)}
+  {@const meta = getPropertyMeta(propName, connectorId)}
   {@const shown = shownAddress(propName)}
   {@const locked = lockedKeys.includes(propName)}
+  {@const unread = isUnreadable(propName) && !changingAddresses.has(propName) && !locked}
   <div class="flex flex-wrap items-center gap-2">
-    <Label for={isChangingAddress(propName) ? `address-${propName}` : undefined}>{meta.label}</Label>
+    <Label for={isAddressInput(propName) ? `address-${propName}` : undefined}>
+      {meta.label}
+    </Label>
     {#if !setup && hasUnsavedChanges(propName)}
       <Badge variant="default">Unsaved</Badge>
     {/if}
   </div>
-  {#if isChangingAddress(propName)}
+  {#if isAddressInput(propName)}
     <div class="flex flex-wrap items-center gap-2">
       <Input
         id="address-{propName}"
@@ -470,19 +530,31 @@
         value={String(configuration[propName] ?? "")}
         placeholder="https://..."
         class="min-w-0 flex-1"
+        aria-describedby={unread ? `${propName}-unreadable` : undefined}
         oninput={(e: Event & { currentTarget: HTMLInputElement }) =>
-          setPropertyValue(propName, e.currentTarget.value)}
+          typeAddress(propName, e.currentTarget.value)
+        }
       />
       {#if shown}
         <Button variant="ghost" size="sm" onclick={() => keepAddress(propName)}>
           Keep current address
+        </Button>
+      {:else if unread && !(schema.required ?? []).includes(propName)}
+        <Button variant="ghost" size="sm" onclick={() => changeAddress(propName)}>
+          Clear address
         </Button>
       {/if}
     </div>
   {:else}
     <div class="flex flex-wrap items-center justify-between gap-2">
       <span class="min-w-0 break-all text-sm" data-testid="address-{propName}">
-        {shown || "No address"}
+        {#if shown}
+          {shown}
+        {:else if isUnreadable(propName)}
+          Nocturne cannot read the stored address.
+        {:else}
+          No address
+        {/if}
       </span>
       {#if !locked}
         <Button variant="outline" size="sm" onclick={() => changeAddress(propName)}>
@@ -491,9 +563,19 @@
       {/if}
     </div>
   {/if}
+  {#if unread}
+    <p
+      id="{propName}-unreadable"
+      class="text-sm text-destructive"
+      data-testid="unreadable-{propName}"
+    >
+      Nocturne cannot read the stored address. Enter it again or clear it.
+    </p>
+  {/if}
   {#if locked}
     <p id="{propName}-locked" class="text-sm text-muted-foreground" data-testid="locked-{propName}">
-      Only members who can manage this site's settings can change this address while a secret is saved or data is sent to it.
+      Only members who can manage this site's settings can change this address while a secret is
+      saved or data is sent to it.
     </p>
   {/if}
   {#if meta.description}
@@ -503,8 +585,8 @@
 {/snippet}
 
 {#snippet propertyField(propName: string, propSchema: JsonSchemaProperty)}
-  {@const meta = getPropertyMeta(propName)}
-  <div class="space-y-2">
+  {@const meta = getPropertyMeta(propName, connectorId)}
+  <div class="space-y-2" data-connector-field={propName}>
     {#if isAddress(propSchema)}
       {@render addressField(propName, propSchema)}
     {:else if propSchema.type === "boolean"}
@@ -521,18 +603,27 @@
             </p>
           {/if}
           {@render envVarHint(propSchema["x-envVar"])}
+          {#if lacksNeededSecret(propName, propSchema)}
+            <p class="text-sm text-warning" data-testid="needs-secret-{propName}">
+              Write-back needs an API secret. Enter one in the
+              {getPropertyMeta(propSchema["x-needsSecret"] ?? "", connectorId).label} field.
+            </p>
+          {/if}
         </div>
         <Switch
           class="shrink-0"
           checked={Boolean(getPropertyValue(propName))}
           disabled={lockedKeys.includes(propName)}
           aria-describedby={lockedKeys.includes(propName) ? `${propName}-locked` : undefined}
-          onCheckedChange={(checked: boolean) =>
-            setPropertyValue(propName, checked)}
+          onCheckedChange={(checked: boolean) => setPropertyValue(propName, checked)}
         />
       </div>
       {#if lockedKeys.includes(propName)}
-        <p id="{propName}-locked" class="text-sm text-muted-foreground" data-testid="locked-{propName}">
+        <p
+          id="{propName}-locked"
+          class="text-sm text-muted-foreground"
+          data-testid="locked-{propName}"
+        >
           Only members who can manage this site's settings can turn this on.
         </p>
       {/if}
@@ -550,7 +641,9 @@
         onValueChange={(value) => setPropertyValue(propName, optionValue(propSchema, value))}
       >
         <SelectTrigger>
-          <span>{chosen === undefined || chosen === null ? "Select..." : optionLabel(meta, chosen)}</span>
+          <span>
+            {chosen === undefined || chosen === null ? "Select..." : optionLabel(meta, chosen)}
+          </span>
         </SelectTrigger>
         <SelectContent>
           {#each propSchema.enum as option (option)}
@@ -576,9 +669,7 @@
         oninput={(e: Event & { currentTarget: HTMLInputElement }) => {
           const target = e.currentTarget;
           const value =
-            propSchema.type === "integer"
-              ? parseInt(target.value)
-              : parseFloat(target.value);
+            propSchema.type === "integer" ? parseInt(target.value) : parseFloat(target.value);
           if (!isNaN(value)) {
             setPropertyValue(propName, value);
           }
@@ -612,13 +703,15 @@
         maxlength={propSchema.maxLength}
         pattern={propSchema.pattern}
         oninput={(e: Event & { currentTarget: HTMLInputElement }) =>
-          setPropertyValue(propName, e.currentTarget.value)}
+          setPropertyValue(propName, e.currentTarget.value)
+        }
       />
       {#if meta.description}
         <p class="text-sm text-muted-foreground">{meta.description}</p>
       {/if}
       {@render envVarHint(propSchema["x-envVar"])}
     {/if}
+    {@render fieldMessages(propName)}
   </div>
 {/snippet}
 
@@ -677,7 +770,7 @@
                 <CardTitle class="flex items-center gap-2">
                   {advancedGroup.name}
                   <Badge variant="secondary">
-                    {advancedGroup.properties.length} settings
+                    {plural(advancedGroup.properties.length, ["# setting", "# settings"])}
                   </Badge>
                 </CardTitle>
                 {#if advancedExpanded}
@@ -713,14 +806,11 @@
             Credentials
           </CardTitle>
           <CardDescription>
-            Sensitive credentials are stored encrypted and never displayed after
-            saving.
+            Sensitive credentials are stored encrypted and never displayed after saving.
             {#if hasSecrets}
               <Badge variant="outline" class="ml-2">Configured</Badge>
             {:else}
-              <Badge variant="destructive" class="ml-2">
-                Not configured
-              </Badge>
+              <Badge variant="destructive" class="ml-2">Not configured</Badge>
             {/if}
           </CardDescription>
         </CardHeader>
@@ -739,29 +829,28 @@
           {/each}
         </CardContent>
       </Card>
-
     {/if}
 
     <!-- Sticky Save Bar -->
     {#if hasAnyUnsavedChanges && saveLabel}
-      <div class="sticky bottom-0 -mx-3 @md:-mx-6 border-t bg-background px-3 @md:px-6 py-4 flex flex-col gap-2">
+      <div
+        class="sticky bottom-0 -mx-3 @md:-mx-6 border-t bg-background px-3 @md:px-6 py-4 flex flex-col gap-2"
+      >
         <Button size="xl" class="w-full" onclick={handleSave} disabled={isSaving}>
           {#if isSaving}
             <Loader2 class="animate-spin" />
           {/if}
           {saveLabel}
         </Button>
-        <Button variant="ghost" onclick={handleCancel} disabled={isSaving}>
-          Cancel
-        </Button>
+        <Button variant="ghost" onclick={handleCancel} disabled={isSaving}>Cancel</Button>
       </div>
     {:else if hasAnyUnsavedChanges}
-      <div class="sticky bottom-0 -mx-3 @md:-mx-6 border-t bg-background px-3 @md:px-6 py-4 flex items-center justify-between gap-4">
+      <div
+        class="sticky bottom-0 -mx-3 @md:-mx-6 border-t bg-background px-3 @md:px-6 py-4 flex items-center justify-between gap-4"
+      >
         <p class="text-sm text-muted-foreground">You have unsaved changes</p>
         <div class="flex gap-2">
-          <Button variant="outline" onclick={handleCancel} disabled={isSaving}>
-            Cancel
-          </Button>
+          <Button variant="outline" onclick={handleCancel} disabled={isSaving}>Cancel</Button>
           <Button onclick={handleSave} disabled={isSaving}>
             {#if isSaving}
               <Loader2 class="mr-2 h-4 w-4 animate-spin" />

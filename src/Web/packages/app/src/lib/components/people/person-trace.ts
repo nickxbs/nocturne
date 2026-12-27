@@ -1,38 +1,25 @@
-import type {
-  TenantOverviewPoint,
-  TenantOverviewThresholds,
-} from "@nocturne/api-client";
-import { FALLBACK_GLUCOSE_Y_MAX } from "@nocturne/charts/core";
+import type { TenantOverviewPoint, TenantOverviewThresholds } from "@nocturne/api-client";
+import type { SparklineEntry } from "#lib/components/calendar/sparkline-entry.js";
 
-const Y_HEADROOM = 1.05;
-
-export interface TracePoint {
-  mills: number;
-  mgdl: number;
-}
-
-export function tracePoints(points: TenantOverviewPoint[] | undefined): TracePoint[] {
+export function tracePoints(points: TenantOverviewPoint[] | undefined): SparklineEntry[] {
   return (points ?? []).flatMap((point) =>
     point.timestamp && point.mgdl != null
-      ? [{ mills: new Date(point.timestamp).getTime(), mgdl: point.mgdl }]
+      ? [
+          {
+            mills: new Date(point.timestamp).getTime(),
+            mgdl: point.mgdl,
+            startsRun: point.startsRun,
+          },
+        ]
       : []
   );
 }
 
-/** A reading above the shared ceiling would be clipped flat, so the range grows to hold the highest one. */
-export function traceThresholds(
-  thresholds: TenantOverviewThresholds | undefined,
-  points: TracePoint[]
-) {
+export function traceThresholds(thresholds: TenantOverviewThresholds | undefined) {
   return {
     veryLow: thresholds?.urgentLow,
     low: thresholds?.low,
     high: thresholds?.high,
     veryHigh: thresholds?.urgentHigh,
-    glucoseYMax: Math.max(
-      FALLBACK_GLUCOSE_Y_MAX,
-      thresholds?.urgentHigh ?? 0,
-      ...points.map((point) => point.mgdl * Y_HEADROOM)
-    ),
   };
 }

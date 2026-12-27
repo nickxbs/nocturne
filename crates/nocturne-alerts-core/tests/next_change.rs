@@ -20,6 +20,7 @@ use uuid::Uuid;
 use nocturne_alerts_core::context::SensorContext;
 use nocturne_alerts_core::engine::{EngineState, Evaluation, Rule, WireRule};
 use nocturne_alerts_core::excursion::{HOLD_BOUND, TrackerState, TrackerStateKind};
+use nocturne_alerts_core::model::{CURRENT_SCHEMA, SCHEMA_VERSION};
 use nocturne_alerts_core::next_change::RESOLUTION;
 use nocturne_alerts_core::sustained::TimerState;
 
@@ -47,17 +48,22 @@ fn min(m: i64) -> TimeDelta {
 }
 
 fn rule(kind: &str, params: Value) -> Rule {
-    rule_with(kind, params, None, 0)
+    rule_with(kind, params, None)
 }
 
-fn rule_with(kind: &str, params: Value, auto_resolve: Option<Value>, hysteresis: i32) -> Rule {
+/// `doc` as a stored tree's root, naming schema 2 (engine-semantics.md §1.2).
+fn rooted(mut doc: Value) -> Value {
+    doc[SCHEMA_VERSION] = json!(CURRENT_SCHEMA);
+    doc
+}
+
+fn rule_with(kind: &str, params: Value, auto_resolve: Option<Value>) -> Rule {
     let wire: WireRule = serde_json::from_value(json!({
         "id": RULE,
         "condition_type": kind,
-        "condition_params": params,
-        "hysteresis_minutes": hysteresis,
+        "condition_params": rooted(params),
         "auto_resolve_enabled": auto_resolve.is_some(),
-        "auto_resolve_params": auto_resolve,
+        "auto_resolve_params": auto_resolve.map(rooted),
     }))
     .unwrap();
     Rule::try_from(wire).unwrap()
@@ -96,6 +102,7 @@ fn tracker(kind: TrackerStateKind, hysteresis_started_at: Option<DateTime<Utc>>)
         hysteresis_started_at,
         awaiting_rearm: false,
         held_since: None,
+        lifecycle: Default::default(),
     }
 }
 
@@ -175,13 +182,17 @@ fn assert_next_change(case: &Case, expected: DateTime<Utc>) {
 
 const OPS: [&str; 5] = [">", ">=", "<", "<=", "=="];
 
-/// `>` and `<=` change once the elapsed time passes the bound, a tick after
-/// the others.
-fn flip(op: &str, due: DateTime<Utc>) -> DateTime<Utc> {
+/// The elapsed time reaches the bound at `due`, where `<` and `>=` change,
+/// and passes it a nanosecond later, where `>` and `<=` do. The tick grid
+/// reports both at `due` (engine-semantics.md §5.3), and an evaluation at
+/// `due` sees only the first.
+fn assert_flips_at(case: &Case, op: &str, due: DateTime<Utc>) {
+    assert_next_change(case, due);
+    let at_bound = case.quiet_at(due);
     if matches!(op, ">" | "<=") {
-        due + RESOLUTION
+        at_bound.unwrap_or_else(|e| panic!("{op}: {e}"));
     } else {
-        due
+        assert!(at_bound.is_err(), "{op}: nothing changed at {due}");
     }
 }
 
@@ -212,17 +223,17 @@ fn signal_loss_already_lost_or_cold_has_none() {
 fn staleness_flips_at_the_bound_for_each_operator() {
     for op in OPS {
         let case = Case::new(
-            rule("staleness", json!({ "operator": op, "value": 15 })),
+            rule("staleness", json!({ "operator": op, "minutes": 15 })),
             ctx(json!({ "last_reading_at": ago(min(5)) })),
         );
-        assert_next_change(&case, flip(op, now() + min(10)));
+        assert_flips_at(&case, op, now() + min(10));
     }
 }
 
 #[test]
 fn equality_changes_again_just_after_the_bound() {
     let case = Case::new(
-        rule("staleness", json!({ "operator": "==", "value": 15 })),
+        rule("staleness", json!({ "operator": "==", "minutes": 15 })),
         ctx(json!({ "last_reading_at": ago(min(15)) })),
     );
     assert_next_change(&case, now() + TimeDelta::nanoseconds(100));
@@ -233,13 +244,13 @@ fn every_elapsed_kind_and_operator_flips_at_its_next_change() {
     let kinds: Vec<(&str, Value, Value, TimeDelta)> = vec![
         (
             "site_age",
-            json!({ "value": 24 }),
+            json!({ "minutes": 1440 }),
             json!({ "last_site_change_at": ago(TimeDelta::hours(20)) }),
             TimeDelta::hours(4),
         ),
         (
             "sensor_age",
-            json!({ "value": 10 }),
+            json!({ "minutes": 14400 }),
             json!({ "last_sensor_start_at": ago(TimeDelta::days(9)) }),
             TimeDelta::days(1),
         ),
@@ -253,6 +264,12 @@ fn every_elapsed_kind_and_operator_flips_at_its_next_change() {
             "loop_enaction_stale",
             json!({ "minutes": 20 }),
             json!({ "last_aps_enacted_at": ago(min(5)), "has_ever_aps_cycled": true }),
+            min(15),
+        ),
+        (
+            "loop_enaction_stale",
+            json!({ "minutes": 20 }),
+            json!({ "last_aps_enacted_at": ago(min(5)), "has_ever_aps_cycled": false }),
             min(15),
         ),
         (
@@ -282,14 +299,7 @@ fn every_elapsed_kind_and_operator_flips_at_its_next_change() {
         for op in OPS {
             params["operator"] = json!(op);
             let case = Case::new(rule(kind, params.clone()), ctx(context.clone()));
-            // A negative elapsed time truncates toward zero, so it flips
-            // within the tick before, reported at the start of that tick.
-            let expected = if kind == "tracker_age" {
-                flip(op, now() + due) - RESOLUTION
-            } else {
-                flip(op, now() + due)
-            };
-            assert_next_change(&case, expected);
+            assert_flips_at(&case, op, now() + due);
         }
     }
 }
@@ -400,7 +410,7 @@ fn a_guard_that_holds_the_leaf_constant_contributes_nothing() {
         ),
         (
             "threshold",
-            json!({ "direction": "below", "value": 70 }),
+            json!({ "operator": "<", "value": 70 }),
             json!({ "latest_value": 60 }),
         ),
     ];
@@ -427,25 +437,31 @@ fn tracker_age_recorded_before_due_changes_when_due() {
     assert_next_change(&case, now() + min(30));
 }
 
-/// The decimal conversion keeps 15 significant digits, a step of 60 ticks at
-/// 100 million minutes, so an elapsed time just short of the bound rounds up
-/// to it and holds before the exact instant.
+/// Elapsed time is compared exactly (engine-semantics.md §1.3), so a bound of
+/// a hundred million minutes is reached at exactly its instant, and one a
+/// nanosecond past a tick is reported at that tick, where it has not yet
+/// changed.
 #[test]
-fn decimal_rounding_moves_the_flip_before_the_exact_bound() {
-    let case = Case::new(
-        rule(
-            "tracker_age",
-            json!({ "tracker_definition_id": TRACKER, "operator": ">=", "minutes": 100_000_000 }),
-        ),
-        ctx(json!({ "active_trackers": [{
-            "tracker_definition_id": TRACKER,
-            "reference_at": ago(min(99_999_999)),
-        }] })),
-    );
-    let exact = now() + min(1);
-    let next = case.next_change().unwrap();
-    assert!(next < exact, "{next} is not before {exact}");
-    assert_next_change(&case, next);
+fn a_large_bound_flips_at_the_exact_instant() {
+    let tracker = |reference_at: DateTime<Utc>, op: &str| {
+        Case::new(
+            rule(
+                "tracker_age",
+                json!({ "tracker_definition_id": TRACKER, "operator": op, "minutes": 100_000_000 }),
+            ),
+            ctx(json!({ "active_trackers": [{
+                "tracker_definition_id": TRACKER,
+                "reference_at": reference_at.to_rfc3339(),
+            }] })),
+        )
+    };
+    for op in OPS {
+        assert_flips_at(&tracker(now() - min(99_999_999), op), op, now() + min(1));
+    }
+    let off_tick = now() - min(99_999_999) + TimeDelta::nanoseconds(1);
+    let case = tracker(off_tick, ">=");
+    assert_next_change(&case, now() + min(1));
+    case.quiet_at(now() + min(1)).unwrap();
 }
 
 #[test]
@@ -453,7 +469,7 @@ fn sustained_over_a_reading_driven_child_changes_when_its_window_ends() {
     let case = Case::new(
         rule(
             "sustained",
-            json!({ "minutes": 15, "child": { "type": "threshold", "threshold": { "direction": "below", "value": 70 } } }),
+            json!({ "minutes": 15, "child": { "type": "threshold", "threshold": { "operator": "<", "value": 70 } } }),
         ),
         ctx(json!({ "latest_value": 60 })),
     );
@@ -496,7 +512,7 @@ fn sustained_over_a_false_child_has_only_its_childs() {
     let case = Case::new(
         rule(
             "sustained",
-            json!({ "minutes": 15, "child": { "type": "threshold", "threshold": { "direction": "below", "value": 70 } } }),
+            json!({ "minutes": 15, "child": { "type": "threshold", "threshold": { "operator": "<", "value": 70 } } }),
         ),
         ctx(json!({ "latest_value": 120 })),
     );
@@ -507,38 +523,23 @@ fn sustained_over_a_false_child_has_only_its_childs() {
 /// host can represent, so it reads as none.
 #[test]
 fn a_change_past_the_host_calendar_is_none() {
+    let late = at("9000-01-01T00:00:00Z");
     let case = Case::new(
-        rule("sensor_age", json!({ "operator": ">", "value": 3_000_000 })),
-        ctx(json!({ "last_sensor_start_at": ago(TimeDelta::days(1)) })),
-    );
+        rule(
+            "sensor_age",
+            json!({ "operator": ">", "minutes": 2_000_000_000 }),
+        ),
+        ctx(json!({ "last_sensor_start_at": (late - TimeDelta::days(1)).to_rfc3339() })),
+    )
+    .at(late);
     assert_eq!(case.next_change(), None);
 }
 
 #[test]
 fn hysteresis_changes_when_its_window_closes() {
-    let condition = json!({ "direction": "below", "value": 70 });
-    let entering = Case::new(
-        rule_with("threshold", condition.clone(), None, 5),
-        ctx(json!({ "latest_value": 120 })),
-    )
-    .seeded(Seed {
-        timers: vec![],
-        tracker: Some(tracker(TrackerStateKind::Active, None)),
-    });
-    assert_next_change(&entering, now() + min(5));
-
-    let held = Case::new(
-        rule_with("threshold", condition.clone(), None, 5),
-        ctx(json!({ "latest_value": 120 })),
-    )
-    .seeded(Seed {
-        timers: vec![],
-        tracker: Some(tracker(TrackerStateKind::Hysteresis, Some(now() - min(2)))),
-    });
-    assert_next_change(&held, now() + min(3));
-
+    let condition = json!({ "operator": "<", "value": 70 });
     let closes_at_once = Case::new(
-        rule_with("threshold", condition, None, 0),
+        rule("threshold", condition.clone()),
         ctx(json!({ "latest_value": 120 })),
     )
     .seeded(Seed {
@@ -546,6 +547,36 @@ fn hysteresis_changes_when_its_window_closes() {
         tracker: Some(tracker(TrackerStateKind::Active, None)),
     });
     assert_next_change(&closes_at_once, now() + RESOLUTION);
+
+    let ahead = Case::new(
+        rule("threshold", condition),
+        ctx(json!({ "latest_value": 120 })),
+    )
+    .seeded(Seed {
+        timers: vec![],
+        tracker: Some(tracker(TrackerStateKind::Hysteresis, Some(now() + min(8)))),
+    });
+    assert_next_change(&ahead, now() + min(3));
+}
+
+/// While the excursion is open every limit may be read widened, so an
+/// evaluation that closes it changes again at once, even where only one of
+/// the leaves takes a margin.
+#[test]
+fn a_close_beside_a_leaf_that_takes_no_margin_changes_at_once() {
+    let body = json!({ "operator": "and", "conditions": [
+        { "type": "threshold", "threshold": { "operator": "<", "value": 70, "clear_margin": 10 } },
+        { "type": "iob", "iob": { "operator": ">", "value": 1 } }
+    ] });
+    let closing = Case::new(
+        rule("composite", body),
+        ctx(json!({ "latest_value": 75, "iob_units": 0 })),
+    )
+    .seeded(Seed {
+        timers: vec![],
+        tracker: Some(tracker(TrackerStateKind::Hysteresis, Some(now() - min(1)))),
+    });
+    assert_eq!(closing.next_change(), Some(now() + RESOLUTION));
 }
 
 #[test]
@@ -564,6 +595,74 @@ fn time_of_day_in_the_tenant_zone() {
     )
     .at(at("2026-06-10T12:00:00Z"));
     assert_next_change(&case, at("2026-06-10T23:00:00Z"));
+}
+
+/// Each leaf that reads the target range, with the facts it is known by.
+fn target_leaves() -> Vec<(&'static str, Value, Value)> {
+    vec![
+        (
+            "threshold",
+            json!({ "operator": "<", "value_from": { "fact": "target_low" } }),
+            json!({ "latest_value": 75, "target_low": 70 }),
+        ),
+        (
+            "threshold",
+            json!({ "operator": ">", "value_from": { "fact": "target_high", "offset": 20 } }),
+            json!({ "latest_value": 75, "target_high": 180 }),
+        ),
+        (
+            "predicted",
+            json!({ "operator": "<", "within_minutes": 30, "value_from": { "fact": "target_low" } }),
+            json!({ "predictions": [{ "offset_minutes": 5, "mgdl": 75 }], "target_low": 70 }),
+        ),
+        (
+            "eventual_glucose",
+            json!({ "operator": "<", "value_from": { "fact": "target_low" } }),
+            json!({ "aps_determination": { "at": ago(min(1)), "eventual_mgdl": 75 }, "target_low": 70 }),
+        ),
+        (
+            "glucose_bucket",
+            json!({ "buckets": ["low"] }),
+            json!({ "glucose_bucket": "in_range" }),
+        ),
+    ]
+}
+
+#[test]
+fn a_leaf_over_the_target_range_changes_where_the_range_can_move() {
+    for (kind, params, mut fact) in target_leaves() {
+        fact["target_range_holds_until"] = json!(now() + min(2));
+        let case = Case::new(rule(kind, params), with_reading(fact, min(5)));
+        assert_eq!(case.next_change(), Some(now() + min(2)), "{kind}");
+    }
+}
+
+#[test]
+fn a_range_already_past_its_word_contributes_nothing() {
+    for (kind, params, fact) in target_leaves() {
+        let without = with_reading(fact.clone(), min(5));
+        for until in [now(), now() - min(1)] {
+            let mut lapsed = fact.clone();
+            lapsed["target_range_holds_until"] = json!(until);
+            assert_eq!(
+                Case::new(rule(kind, params.clone()), with_reading(lapsed, min(5))).next_change(),
+                Case::new(rule(kind, params.clone()), without.clone()).next_change(),
+                "{kind}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_leaf_that_reads_no_target_does_not_change_where_the_range_moves() {
+    for (kind, params, mut fact) in reading_driven_leaves() {
+        if kind == "glucose_bucket" {
+            continue;
+        }
+        fact["target_range_holds_until"] = json!(now() + min(2));
+        let case = Case::new(rule(kind, params), with_reading(fact, min(5)));
+        assert_next_change(&case, now() + min(7));
+    }
 }
 
 /// Sydney skips 02:00 to 03:00 on 2026-10-04: an edge at 02:30 is the instant
@@ -596,6 +695,30 @@ fn a_fold_back_over_an_edge_changes_at_the_fold() {
     assert_next_change(&case, at("2026-04-04T16:00:00Z"));
 }
 
+/// Sydney reads 02:30 twice on 2026-04-05, at 15:30 UTC and at 16:30 UTC: the
+/// window that opens there opens both times.
+#[test]
+fn an_edge_the_clock_reads_twice_changes_at_both() {
+    let from_half_past_two = |now| {
+        Case::new(
+            rule(
+                "time_of_day",
+                json!({ "from": "02:30", "to": "05:00", "timezone": "Australia/Sydney" }),
+            ),
+            ctx(json!({})),
+        )
+        .at(at(now))
+    };
+    assert_next_change(
+        &from_half_past_two("2026-04-04T15:10:00Z"),
+        at("2026-04-04T15:30:00Z"),
+    );
+    assert_next_change(
+        &from_half_past_two("2026-04-04T16:10:00Z"),
+        at("2026-04-04T16:30:00Z"),
+    );
+}
+
 #[test]
 fn day_of_week_changes_at_the_next_local_midnight() {
     let case = Case::new(
@@ -608,11 +731,11 @@ fn day_of_week_changes_at_the_next_local_midnight() {
 
 #[test]
 fn the_auto_resolve_tree_counts_while_auto_resolve_is_enabled() {
-    let condition = json!({ "direction": "below", "value": 70 });
-    let resolve = json!({ "type": "staleness", "staleness": { "operator": ">=", "value": 15 } });
+    let condition = json!({ "operator": "<", "value": 70 });
+    let resolve = json!({ "type": "staleness", "staleness": { "operator": ">=", "minutes": 15 } });
     let context = ctx(json!({ "latest_value": 60, "last_reading_at": ago(min(5)) }));
     let enabled = Case::new(
-        rule_with("threshold", condition.clone(), Some(resolve), 0),
+        rule_with("threshold", condition.clone(), Some(resolve)),
         context.clone(),
     );
     assert_eq!(enabled.next_change(), Some(now() + min(10)));
@@ -623,9 +746,9 @@ fn the_auto_resolve_tree_counts_while_auto_resolve_is_enabled() {
 #[test]
 fn every_part_of_a_tree_counts_whatever_its_siblings_hold() {
     let tree = json!({ "operator": "and", "conditions": [
-        { "type": "threshold", "threshold": { "direction": "below", "value": 70 } },
+        { "type": "threshold", "threshold": { "operator": "<", "value": 70 } },
         { "type": "sustained", "sustained": { "minutes": 30, "child":
-            { "type": "staleness", "staleness": { "operator": "<", "value": 60 } } } },
+            { "type": "staleness", "staleness": { "operator": "<", "minutes": 60 } } } },
         { "type": "time_since_last_bolus", "time_since_last_bolus": { "operator": ">", "minutes": 20 } }
     ] });
     let case = Case::new(
@@ -634,7 +757,7 @@ fn every_part_of_a_tree_counts_whatever_its_siblings_hold() {
             json!({ "latest_value": 120, "last_reading_at": ago(min(1)), "last_bolus_at": ago(min(5)) }),
         ),
     );
-    assert_eq!(case.next_change(), Some(now() + min(15) + RESOLUTION));
+    assert_eq!(case.next_change(), Some(now() + min(15)));
     assert_quiet_until_next_change(&case, "composite");
 }
 
@@ -642,12 +765,12 @@ fn reading_driven_leaves() -> Vec<(&'static str, Value, Value)> {
     vec![
         (
             "threshold",
-            json!({ "direction": "below", "value": 70 }),
+            json!({ "operator": "<", "value": 70 }),
             json!({ "latest_value": 60 }),
         ),
         (
             "rate_of_change",
-            json!({ "direction": "falling", "rate": 2 }),
+            json!({ "operator": "<=", "value": -2 }),
             json!({ "trend_rate": -3 }),
         ),
         (
@@ -673,7 +796,7 @@ fn fresh_for(kind: &str, params: Value, minutes: i64) -> Rule {
     let wire: WireRule = serde_json::from_value(json!({
         "id": RULE,
         "condition_type": kind,
-        "condition_params": params,
+        "condition_params": rooted(params),
         "glucose_freshness_minutes": minutes,
     }))
     .unwrap();
@@ -684,7 +807,7 @@ fn fresh_for(kind: &str, params: Value, minutes: i64) -> Rule {
 fn a_reading_driven_leaf_changes_when_its_reading_goes_stale() {
     for (kind, params, fact) in reading_driven_leaves() {
         let case = Case::new(rule(kind, params), with_reading(fact, min(5)));
-        assert_next_change(&case, now() + min(6));
+        assert_next_change(&case, now() + min(7));
     }
 }
 
@@ -702,14 +825,14 @@ fn a_late_reading_changes_one_bound_after_it_arrived() {
         let mut late = fact;
         late["latest_received_at"] = ago(min(2)).into();
         let case = Case::new(rule(kind, params), with_reading(late, min(20)));
-        assert_next_change(&case, now() + min(9));
+        assert_next_change(&case, now() + min(10));
     }
 }
 
 #[test]
 fn a_reading_exactly_the_bound_old_changes_at_the_next_tick() {
     for (kind, params, fact) in reading_driven_leaves() {
-        let case = Case::new(rule(kind, params), with_reading(fact, min(11)));
+        let case = Case::new(rule(kind, params), with_reading(fact, min(12)));
         assert_next_change(&case, now() + RESOLUTION);
     }
 }
@@ -717,7 +840,7 @@ fn a_reading_exactly_the_bound_old_changes_at_the_next_tick() {
 #[test]
 fn a_stale_or_absent_glucose_fact_contributes_nothing() {
     for (kind, params, fact) in reading_driven_leaves() {
-        Case::new(rule(kind, params.clone()), with_reading(fact, min(12)))
+        Case::new(rule(kind, params.clone()), with_reading(fact, min(13)))
             .assert_contributes_nothing(&format!("{kind} stale"));
         Case::new(rule(kind, params), with_reading(json!({}), min(5)))
             .assert_contributes_nothing(&format!("{kind} absent"));
@@ -738,9 +861,9 @@ fn a_determination_leaf_changes_where_its_determination_goes_stale() {
         };
         assert_next_change(
             &Case::new(leaf.clone(), determination(min(4))),
-            now() - min(4) + min(11),
+            now() - min(4) + min(12),
         );
-        Case::new(leaf.clone(), determination(min(12))).assert_contributes_nothing(kind);
+        Case::new(leaf.clone(), determination(min(13))).assert_contributes_nothing(kind);
         Case::new(
             leaf.clone(),
             ctx(json!({ "aps_determination": { "at": ago(min(4)) } })),

@@ -43,7 +43,11 @@
     "transmitter_battery",
     "sensor_state",
     "eventual_glucose",
-    "carbs_required"
+    "carbs_required",
+    "glucose_change",
+    "glucose_count",
+    "glucose_extreme",
+    "time_since_last_fluid"
   ],
   "AlertWeekday": [
     "sunday",
@@ -84,7 +88,8 @@
     "Travel",
     "DataExclusion",
     "TemporaryTarget",
-    "Motion"
+    "Motion",
+    "LoopSuspension"
   ],
   "TempBasalMetric": [
     "rate",
@@ -124,6 +129,10 @@
     "target_low",
     "target_high"
   ],
+  "AlertWindowExtreme": [
+    "min",
+    "max"
+  ],
   "PayloadFields": {
     "alert_state": [
       "alert_id",
@@ -159,6 +168,25 @@
     ],
     "glucose_bucket": [
       "buckets"
+    ],
+    "glucose_change": [
+      "clear_margin",
+      "operator",
+      "value",
+      "window_minutes"
+    ],
+    "glucose_count": [
+      "count",
+      "percent",
+      "reading",
+      "window_minutes"
+    ],
+    "glucose_extreme": [
+      "clear_margin",
+      "of",
+      "operator",
+      "value",
+      "window_minutes"
     ],
     "iob": [
       "clear_margin",
@@ -206,8 +234,8 @@
     ],
     "rate_of_change": [
       "clear_margin",
-      "direction",
-      "rate"
+      "operator",
+      "value"
     ],
     "reservoir": [
       "clear_margin",
@@ -220,8 +248,8 @@
       "value"
     ],
     "sensor_age": [
-      "operator",
-      "value"
+      "minutes",
+      "operator"
     ],
     "sensor_state": [
       "for_minutes",
@@ -231,15 +259,15 @@
       "timeout_minutes"
     ],
     "site_age": [
-      "operator",
-      "value"
+      "minutes",
+      "operator"
     ],
     "sleep_session_active": [
       "is_active"
     ],
     "staleness": [
-      "operator",
-      "value"
+      "minutes",
+      "operator"
     ],
     "state_span_active": [
       "category",
@@ -259,7 +287,7 @@
     ],
     "threshold": [
       "clear_margin",
-      "direction",
+      "operator",
       "value",
       "value_from"
     ],
@@ -273,6 +301,10 @@
       "operator"
     ],
     "time_since_last_carb": [
+      "minutes",
+      "operator"
+    ],
+    "time_since_last_fluid": [
       "minutes",
       "operator"
     ],

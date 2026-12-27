@@ -17,6 +17,7 @@ namespace Nocturne.API.Validators.Alerts;
 /// <item><description>OnUnknown, when provided, is one of <see cref="AlertRuleOnUnknown"/>.</description></item>
 /// <item><description>GlucoseFreshnessMinutes, when provided, is in <see cref="AlertRuleGlucoseFreshness"/>'s range.</description></item>
 /// <item><description>ClearGlucoseFreshness is not sent with a GlucoseFreshnessMinutes.</description></item>
+/// <item><description>ClearRenotify is not sent with a Renotify.</description></item>
 /// </list>
 /// </remarks>
 /// <seealso cref="UpdateAlertRuleRequest"/>
@@ -29,6 +30,7 @@ public class UpdateAlertRuleRequestValidator : AbstractValidator<UpdateAlertRule
         RuleFor(x => x.Description).MaximumLength(2000).When(x => x.Description is not null);
         RuleFor(x => x.ConditionType).IsInEnum();
         RuleFor(x => x.Severity).IsInEnum().When(x => x.Severity is not null);
+        RuleForEach(x => x.Channels).NotNull();
         RuleFor(x => x.AutoResolveParams).NotNull()
             .When(x => x.AutoResolveEnabled)
             .WithMessage("AutoResolveParams is required when AutoResolveEnabled is true");
@@ -40,5 +42,8 @@ public class UpdateAlertRuleRequestValidator : AbstractValidator<UpdateAlertRule
         RuleFor(x => x.ClearGlucoseFreshness).Equal(false)
             .When(x => x.GlucoseFreshnessMinutes is not null)
             .WithMessage("ClearGlucoseFreshness cannot be sent with a GlucoseFreshnessMinutes");
+        RuleFor(x => x.ClearRenotify).Equal(false)
+            .When(x => x.Renotify is not null)
+            .WithMessage("ClearRenotify cannot be sent with a Renotify");
     }
 }

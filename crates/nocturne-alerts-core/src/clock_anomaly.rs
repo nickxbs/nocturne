@@ -41,6 +41,7 @@ wire_enum! {
         ActiveTrackers = "active_trackers",
         LastCarbAt = "last_carb_at",
         LastBolusAt = "last_bolus_at",
+        LastFluidAt = "last_fluid_at",
         ActiveAlerts = "active_alerts",
         ActivePumpSuspension = "active_pump_suspension",
         ActiveOverride = "active_override",
@@ -52,6 +53,8 @@ wire_enum! {
         Sustained = "sustained",
         HysteresisStartedAt = "hysteresis_started_at",
         HeldSince = "held_since",
+        UpdatedAt = "updated_at",
+        WatchedUntil = "watched_until",
     }
 }
 
@@ -70,6 +73,7 @@ impl ClockAnchor {
             ClockAnchor::ActiveTrackers => Some(F::Trackers),
             ClockAnchor::LastCarbAt => Some(F::Carbs),
             ClockAnchor::LastBolusAt => Some(F::Insulin),
+            ClockAnchor::LastFluidAt => Some(F::Fluid),
             ClockAnchor::ActiveAlerts => Some(F::ActiveAlerts),
             ClockAnchor::ActivePumpSuspension
             | ClockAnchor::ActiveOverride
@@ -78,9 +82,11 @@ impl ClockAnchor {
             ClockAnchor::ActiveDoNotDisturb => Some(F::DoNotDisturb),
             ClockAnchor::SensorState => Some(F::SensorState),
             ClockAnchor::ApsDetermination => Some(F::ApsDetermination),
-            ClockAnchor::Sustained | ClockAnchor::HysteresisStartedAt | ClockAnchor::HeldSince => {
-                None
-            }
+            ClockAnchor::Sustained
+            | ClockAnchor::HysteresisStartedAt
+            | ClockAnchor::HeldSince
+            | ClockAnchor::UpdatedAt
+            | ClockAnchor::WatchedUntil => None,
         }
     }
 }

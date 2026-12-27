@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Reflection;
 using System.Text.Json;
+using Nocturne.API.Helpers;
 using Nocturne.Core.Clinical.Schedules;
 using Nocturne.Core.Constants;
 using Nocturne.Core.Contracts.Entries;
@@ -27,6 +28,12 @@ public class DDataService : IDDataService
     private const long DayMills = 24L * 60 * 60 * 1000;
     private const long DeviceStatusWindowMills = DayMills;
     private const long FrameEntriesWindowMills = 2 * DayMills;
+
+    /// <summary>
+    /// Two readings a minute over <see cref="FrameEntriesWindowMills"/>. A shorter read would leave the start of the
+    /// window empty, and place the treatments there at a later glucose (<see cref="GlucoseCurve"/>).
+    /// </summary>
+    private const int FrameEntriesLimit = 2 * 2 * 24 * 60;
     private const long FrameTreatmentsWindowMills = 5 * DayMills / 2;
     private const long LiveFrameWindowMills = 5L * 60 * 1000;
 
@@ -111,8 +118,21 @@ public class DDataService : IDDataService
             },
             DDataCollections.All,
             cancellationToken);
-        frame.Sgvs = frame.Sgvs.OrderBy(e => e.Mills).ToList();
+        frame.Sgvs = [.. frame.Sgvs.OrderBy(e => e.Mills)];
+        frame.Mbgs = [.. frame.Mbgs.OrderBy(e => e.Mills)];
+        frame.Cals = [.. frame.Cals.OrderBy(e => e.Mills)];
+        frame.Activity = [.. frame.Activity.OrderBy(a => a.Mills)];
+        frame.DeviceStatus = [.. frame.DeviceStatus.OrderBy(status => status.Mills)];
+        frame.Treatments = OldestFirst(frame.Treatments);
+        frame.ProfileTreatments = OldestFirst(frame.ProfileTreatments);
+        frame.TempBasalTreatments = OldestFirst(frame.TempBasalTreatments);
+        // Nightscout's profile.updateTreatments moves the end of a cut temp basal, and of no other treatment.
+        foreach (var temp in frame.TempBasalTreatments)
+            temp.EndMills = temp.Mills + temp.LengthInMilliseconds;
+        frame.TempTargetTreatments = OldestFirst(frame.TempTargetTreatments);
         return frame;
+
+        static List<Treatment> OldestFirst(List<Treatment> treatments) => [.. treatments.OrderBy(t => t.Mills)];
     }
 
     private async Task<T> LoadDDataAsync<T>(
@@ -123,16 +143,17 @@ public class DDataService : IDDataService
         where T : DData
     {
         var timestamp = ddata.LastUpdated;
+        var entries = EntriesQuery(ddata, timestamp);
 
         // Sequential: see INocturneDbContextFactory.
         if (collections.HasFlag(DDataCollections.Sgvs))
-            await LoadSgvsAsync(ddata, timestamp, cancellationToken);
+            await LoadSgvsAsync(ddata, entries, cancellationToken);
         if (collections.HasFlag(DDataCollections.Treatments))
             await LoadTreatmentsAsync(ddata, timestamp, cancellationToken);
         if (collections.HasFlag(DDataCollections.Mbgs))
-            await LoadMbgsAsync(ddata, timestamp, cancellationToken);
+            await LoadMbgsAsync(ddata, entries, cancellationToken);
         if (collections.HasFlag(DDataCollections.Cals))
-            await LoadCalsAsync(ddata, timestamp, cancellationToken);
+            await LoadCalsAsync(ddata, entries, cancellationToken);
         if (collections.HasFlag(DDataCollections.Profiles))
             await LoadProfilesAsync(ddata, cancellationToken);
         if (collections.HasFlag(DDataCollections.DeviceStatus))
@@ -144,8 +165,13 @@ public class DDataService : IDDataService
         if (collections.HasFlag(DDataCollections.DbStats))
             await LoadDbStatsAsync(ddata, cancellationToken);
 
-        // Process treatments to create filtered lists
-        var processedTreatments = ProcessTreatments(ddata.Treatments, false);
+        if (ddata is DDataFrame)
+            ddata.Treatments = AsLoadedByNightscout(ddata.Treatments, ddata.Sgvs);
+        ddata.Treatments = OfflineMarkers.CutAtRunningModes(ddata.Treatments, t => t.ShallowCopy());
+
+        // A frame serves the treatments as they were sent beside the lists that cut one at the next. The other readers
+        // take the lengths of ddata.Treatments as delivered.
+        var processedTreatments = ProcessTreatments(ddata.Treatments, preserveOriginalTreatments: ddata is DDataFrame);
 
         // Assign the filtered treatment lists to the main ddata object
         ddata.SiteChangeTreatments = processedTreatments.SiteChangeTreatments;
@@ -171,6 +197,26 @@ public class DDataService : IDDataService
         }
 
         return ddata;
+    }
+
+    /// <summary>
+    /// Copies of <paramref name="treatments"/> with the fields Nightscout's data loader adds: <c>endmills</c> to one
+    /// with a <c>duration</c>, which Nocturne always serves, unless it has a <c>durationInMilliseconds</c> that is no
+    /// length (<c>processRawDataForRuntime</c>), and <c>mgdl</c> to one without a glucose
+    /// (<see cref="GlucoseCurve"/>).
+    /// </summary>
+    private static List<Treatment> AsLoadedByNightscout(List<Treatment> treatments, List<Entry> sgvs)
+    {
+        var curve = new GlucoseCurve(sgvs);
+        return [.. treatments.Select(treatment =>
+        {
+            var loaded = treatment.ShallowCopy();
+            if (treatment.DurationInMilliseconds is null or > 0)
+                loaded.EndMills ??= treatment.Mills + treatment.LengthInMilliseconds;
+            if (treatment.Glucose is null)
+                loaded.Mgdl ??= curve.MgdlAt(treatment.Mills);
+            return loaded;
+        })];
     }
 
     /// <inheritdoc />
@@ -250,7 +296,7 @@ public class DDataService : IDDataService
             .ToList();
         if (preserveOriginalTreatments)
         {
-            profileTreatments = DeepClone(profileTreatments);
+            profileTreatments = ShallowCopies(profileTreatments);
         }
         ddata.ProfileTreatments = ProcessDurations(profileTreatments, true);
 
@@ -260,7 +306,7 @@ public class DDataService : IDDataService
             .ToList();
         if (preserveOriginalTreatments)
         {
-            tempBasalTreatments = DeepClone(tempBasalTreatments);
+            tempBasalTreatments = ShallowCopies(tempBasalTreatments);
         }
         ddata.TempBasalTreatments = ProcessDurations(tempBasalTreatments, false);
 
@@ -270,10 +316,6 @@ public class DDataService : IDDataService
                 !string.IsNullOrEmpty(t.EventType) && t.EventType.Contains(TreatmentTypes.TemporaryTarget)
             )
             .ToList();
-        if (preserveOriginalTreatments)
-        {
-            tempTargetTreatments = DeepClone(tempTargetTreatments);
-        }
         tempTargetTreatments = ConvertTempTargetUnits(tempTargetTreatments);
         ddata.TempTargetTreatments = ProcessDurations(tempTargetTreatments, false);
 
@@ -354,12 +396,14 @@ public class DDataService : IDDataService
                 baseT.Duration.HasValue
                 && baseT.Duration > 0
                 && baseT.Mills < endT.Mills
-                && baseT.Mills + (baseT.Duration * 60000) > endT.Mills
-            ) // Duration in minutes, convert to ms
+                && baseT.LengthInMilliseconds > endT.Mills - baseT.Mills
+            )
             {
                 var newDurationMs = endT.Mills - baseT.Mills;
                 var newDurationMins = newDurationMs / 60000.0; // Convert back to minutes
                 baseT.Duration = newDurationMins;
+                if (baseT.DurationInMilliseconds is not null)
+                    baseT.DurationInMilliseconds = newDurationMs;
 
                 if (!string.IsNullOrEmpty(endT.Profile))
                 {
@@ -407,8 +451,7 @@ public class DDataService : IDDataService
     /// <inheritdoc />    /// <inheritdoc />
     public List<Treatment> ConvertTempTargetUnits(List<Treatment> treatments)
     {
-        // Deep clone to avoid modifying originals
-        var convertedTreatments = DeepClone(treatments);
+        var convertedTreatments = ShallowCopies(treatments);
 
         for (int i = 0; i < convertedTreatments.Count; i++)
         {
@@ -416,8 +459,8 @@ public class DDataService : IDDataService
             if (!TemporaryTargetUnits.IsMmol(treatment.TargetTop, treatment.TargetBottom, treatment.Units))
                 continue;
 
-            (treatment.TargetTop, treatment.TargetBottom) =
-                TemporaryTargetUnits.ToMgdl(treatment.TargetTop, treatment.TargetBottom, treatment.Units);
+            treatment.TargetTop *= LegacyMmol.MgdlPerMmol;
+            treatment.TargetBottom *= LegacyMmol.MgdlPerMmol;
             treatment.Units = "mg/dl";
         }
 
@@ -611,9 +654,14 @@ public class DDataService : IDDataService
         return merged;
     }
 
+    private static List<Treatment> ShallowCopies(IEnumerable<Treatment> treatments) =>
+        [.. treatments.Select(t => t.ShallowCopy())];
+
     /// <summary>
     /// A JSON deep clone that keeps each document's <see cref="IProcessableDocument.Id"/>, which the
-    /// serialized form carries only in its lossy wire spelling (<see cref="Nocturne.Core.Models.Serializers.ObjectIdJsonConverter"/>).
+    /// serialized form carries only in its lossy wire spelling (<see cref="Nocturne.Core.Models.Serializers.ObjectIdJsonConverter"/>),
+    /// and a treatment's <see cref="Treatment.DurationIsUploaded"/>, so the clone serves its duration as
+    /// the record does.
     /// </summary>
     private static List<T> DeepClone<T>(List<T> source)
     {
@@ -622,6 +670,8 @@ public class DDataService : IDDataService
         {
             if (clone[i] is IProcessableDocument copy && source[i] is IProcessableDocument original)
                 copy.Id = original.Id;
+            if (clone[i] is Treatment treatment && source[i] is Treatment stored)
+                treatment.DurationIsUploaded = stored.DurationIsUploaded;
         }
 
         return clone;
@@ -643,13 +693,21 @@ public class DDataService : IDDataService
                 ) != null;
     }
 
-    private static EntryQuery FrameEntryQuery(DData ddata, string type, long timestamp) =>
+    /// <summary>The window the sgv, mbg and cal reads share, each adding its type.</summary>
+    /// <remarks>
+    /// NIGHTSCOUT-COMPAT: Nightscout 15.0.9 lists the newest entries of an unframed read with no upper bound, and its
+    /// bgnow skips sgvs dated after the request. Here an unframed read ends at
+    /// <see cref="DeviceClockSkew.LatestCredible"/>, so a reading or calibration stamped hours ahead is neither listed
+    /// nor current. A frame reads its own window.
+    /// </remarks>
+    private EntryQuery EntriesQuery(DData ddata, long timestamp) =>
         new()
         {
-            Type = type,
-            Count = 1000,
+            Count = ddata is DDataFrame ? FrameEntriesLimit : 1000,
             FromMills = ddata is DDataFrame ? timestamp - FrameEntriesWindowMills : null,
-            ToMills = ddata is DDataFrame ? timestamp : null,
+            ToMills = ddata is DDataFrame
+                ? timestamp
+                : DeviceClockSkew.LatestCredible(_time.GetUtcNow().UtcDateTime).ToMills(),
         };
 
     private static string CreatedAtWindow(long fromMills, long toMills) =>
@@ -664,16 +722,14 @@ public class DDataService : IDDataService
 
     private async Task LoadSgvsAsync(
         DData ddata,
-        long timestamp,
+        EntryQuery entries,
         CancellationToken cancellationToken
     )
     {
         try
         {
             // Load SGV entries with type filter - reduced count to prevent memory issues
-            var sgvs = await _entries.QueryEntriesAsync(
-                FrameEntryQuery(ddata, "sgv", timestamp),
-                cancellationToken);
+            var sgvs = await _entries.QueryEntriesAsync(entries with { Type = "sgv" }, cancellationToken);
             ddata.Sgvs = sgvs.ToList();
         }
         catch (Exception ex)
@@ -743,7 +799,7 @@ public class DDataService : IDDataService
 
     private async Task LoadMbgsAsync(
         DData ddata,
-        long timestamp,
+        EntryQuery entries,
         CancellationToken cancellationToken
     )
     {
@@ -751,7 +807,7 @@ public class DDataService : IDDataService
         {
             // Load MBG entries with type filter - reduced count to prevent memory issues
             var mbgs = await _entries.QueryEntriesAsync(
-                FrameEntryQuery(ddata, "mbg", timestamp),
+                entries with { Type = "mbg" },
                 cancellationToken);
             ddata.Mbgs = mbgs.ToList();
         }
@@ -764,7 +820,7 @@ public class DDataService : IDDataService
 
     private async Task LoadCalsAsync(
         DData ddata,
-        long timestamp,
+        EntryQuery entries,
         CancellationToken cancellationToken
     )
     {
@@ -772,7 +828,7 @@ public class DDataService : IDDataService
         {
             // Load calibration entries with type filter - reduced count to prevent memory issues
             var cals = await _entries.QueryEntriesAsync(
-                FrameEntryQuery(ddata, "cal", timestamp),
+                entries with { Type = "cal" },
                 cancellationToken);
             ddata.Cals = cals.ToList();
         }
@@ -823,6 +879,8 @@ public class DDataService : IDDataService
                 skip: 0,
                 cancellationToken: cancellationToken
             );
+            foreach (var status in deviceStatuses)
+                status.LoadUploaderBattery();
             ddata.DeviceStatus = deviceStatuses.ToList();
         }
         catch (Exception ex)

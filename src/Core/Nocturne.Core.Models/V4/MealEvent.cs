@@ -43,10 +43,24 @@ public class MealEvent
     public TreatmentFood[] Foods { get; set; } = [];
 
     /// <summary>
+    /// The connector food entries matched to this meal's carb intakes, oldest first: each logged food as its
+    /// source recorded it, with every nutrient it sent.
+    /// </summary>
+    [JsonPropertyName("connectorEntries")]
+    public ConnectorFoodEntry[] ConnectorEntries { get; set; } = [];
+
+    /// <summary>
     /// Sum of all <see cref="CarbIntake.Carbs"/> in this meal event (grams).
     /// </summary>
     [JsonPropertyName("totalCarbs")]
     public double TotalCarbs { get; set; }
+
+    /// <summary>
+    /// Whether <see cref="TotalCarbs"/> can be too low, because a food of the meal has
+    /// <see cref="TreatmentFood.CarbsUnknown"/>.
+    /// </summary>
+    [JsonPropertyName("totalCarbsIsMinimum")]
+    public bool TotalCarbsIsMinimum { get; set; }
 
     /// <summary>
     /// Portion of <see cref="TotalCarbs"/> attributed to specific <see cref="TreatmentFood"/> items.
@@ -64,7 +78,7 @@ public class MealEvent
     public double UnspecifiedCarbs { get; set; }
 
     /// <summary>
-    /// Sum of all <see cref="Bolus.Insulin"/> in this meal event (units).
+    /// Insulin in units that the boluses of this meal event have given by now.
     /// </summary>
     [JsonPropertyName("totalInsulin")]
     public double TotalInsulin { get; set; }

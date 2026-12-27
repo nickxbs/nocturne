@@ -37,7 +37,7 @@ public class TeamAccessServiceTests
     private TeamAccessService Service() => new(
         _teams.Object, _members.Object, _roles.Object, new FakeTimeProvider(new DateTimeOffset(Now)),
         new Mock<INocturneDbContextFactory>(MockBehavior.Strict).Object,
-        new GrantRevocationService(new GuestSessionCacheService(new MemoryCache(new MemoryCacheOptions()))),
+        new GrantRevocationService(new GuestSessionCacheService(new MemoryCache(new MemoryCacheOptions())), new MemoryCache(new MemoryCacheOptions())),
         new TeamStaffAnnouncer(
             _teams.Object, _members.Object, new SiteNotices(Mock.Of<ITenantRepository>(), new ServiceCollection().BuildServiceProvider()),
             TimeProvider.System, NullLogger<TeamStaffAnnouncer>.Instance));
@@ -69,7 +69,7 @@ public class TeamAccessServiceTests
             new TenantRecord(tenantId, $"s-{tenantId:N}", name, active, false, false, false, null, null, null, null, null,
                 null, null, null, null, null, null, Now, Now, null),
             new TenantMemberRecord(
-                Guid.CreateVersion7(), tenantId, Caller, "Sam", null, true, false, false, false, false,
+                Guid.CreateVersion7(), tenantId, Caller, "Sam", null, true, false, false, Nocturne.Core.Models.Authorization.SubjectKind.Local, null, false, false,
                 [new TenantMemberRoleRecord(OwnerRoleId, roleSlug, roleSlug, RoleSeeds.Permissions[roleSlug])],
                 null, null, null, limited, end, null, null, Now, []));
 
@@ -81,7 +81,7 @@ public class TeamAccessServiceTests
             .ReturnsAsync(RoleGrantValidation.Valid);
 
     private static TeamAccessGrant Grant(bool limit = false, DateTime? end = null) =>
-        new(SiteId, [Guid.CreateVersion7()], limit, end, true);
+        new(SiteId, [Guid.CreateVersion7()], limit, end, TeamStaffRule.TeamDecides);
 
     public static TheoryData<TeamAccessSuggestion, bool, DateTime?, TeamAccessGrant, TeamAccessRefusal?> Narrowings => new()
     {
@@ -171,7 +171,7 @@ public class TeamAccessServiceTests
         _roles.Setup(r => r.ValidateRoleGrantAsync(
                 SiteId, It.IsAny<IReadOnlyCollection<Guid>>(),
                 It.Is<IReadOnlyCollection<string>>(s => s.Contains(Scope.FullAccess)), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new RoleGrantValidation(false, code, "no"));
+            .ReturnsAsync(RoleGrantValidation.Refused(code, "no"));
 
         (await Service().ApproveAsync(Token, Session(), Grant(), default)).Refusal.Should().Be(refusal);
     }

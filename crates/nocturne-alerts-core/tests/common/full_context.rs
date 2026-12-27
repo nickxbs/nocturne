@@ -63,7 +63,7 @@ pub(crate) fn age_in(unit: i64) -> BoxedStrategy<i64> {
         6 => (0..=10i64).prop_map(move |n| n * half),
         3 => ((1..=5i64), select(vec![-1i64, 1])).prop_map(move |(n, d)| n * unit + d),
         3 => (0..=50i64).prop_map(move |n| n * unit / 10),
-        1 => select(vec![-1i64, -299, -300, -301, -3600]),
+        2 => select(vec![-1i64, -299, -300, -301, -3600, -7200]),
     ]
     .boxed()
 }
@@ -79,11 +79,11 @@ fn at(unit: i64) -> BoxedStrategy<Value> {
 }
 
 /// A reading's age: every half minute across the default freshness bound of
-/// 11 minutes, exactly at it and a second either side, and a little ahead.
+/// 12 minutes, exactly at it and a second either side, and a little ahead.
 fn reading_at() -> BoxedStrategy<Value> {
     prop_oneof![
         6 => (0..=50i64).prop_map(|n| n * 30),
-        3 => select(vec![659i64, 660, 661]),
+        3 => select(vec![719i64, 720, 721]),
         1 => select(vec![-1i64, -299, -300, -301]),
     ]
     .prop_map(instant)
@@ -101,6 +101,17 @@ fn predictions() -> BoxedStrategy<Value> {
         (-2..=12i32, quantity())
             .prop_map(|(offset, mgdl)| json!({ "offset_minutes": offset, "mgdl": mgdl })),
         0..=3,
+    )
+    .prop_map(Value::from)
+    .boxed()
+}
+
+/// Recent readings at reading ages, so one is now and then the newest
+/// reading itself.
+pub(crate) fn glucose_series() -> BoxedStrategy<Value> {
+    vec(
+        (reading_at(), quantity()).prop_map(|(at, mgdl)| json!({ "at": at, "mgdl": mgdl })),
+        0..=4,
     )
     .prop_map(Value::from)
     .boxed()
@@ -196,20 +207,31 @@ pub(crate) fn pump_modes(min: usize) -> BoxedStrategy<Value> {
     .boxed()
 }
 
-fn state_spans() -> BoxedStrategy<Value> {
+fn span_key() -> impl Strategy<Value = (&'static str, Option<&'static str>)> + Clone {
     let categories: Vec<&'static str> = StateSpanCategory::ALL
         .iter()
         .filter(|c| **c != StateSpanCategory::PumpMode)
         .map(|c| c.name())
         .chain([UNRECOGNISED_CATEGORY])
         .collect();
+    (select(categories), option::of(select(vec!["a", "b"])))
+}
+
+/// Keys the host has no answer for, some of which a span of `state_spans` can
+/// also have.
+fn state_span_keys() -> BoxedStrategy<Value> {
     vec(
-        (
-            select(categories),
-            option::of(select(vec!["a", "b"])),
-            age_in(60),
-        )
-            .prop_map(|(category, state, started)| {
+        span_key().prop_map(|(category, state)| json!({ "category": category, "state": state })),
+        0..=3,
+    )
+    .prop_map(Value::from)
+    .boxed()
+}
+
+fn state_spans() -> BoxedStrategy<Value> {
+    vec(
+        (span_key(), age_in(60))
+            .prop_map(|((category, state), started)| {
                 json!({ "category": category, "state": state, "started_at": instant(started) })
             }),
         0..=3,
@@ -220,18 +242,29 @@ fn state_spans() -> BoxedStrategy<Value> {
 
 /// The sensor's state, a name the crate has no member for one time in four,
 /// with its start half the time, and half the time an `until` within ten
-/// minutes either side of now, exactly now now and then.
+/// minutes either side of now, exactly now now and then. Half the time a state
+/// carries the state it falls back to, named and started as the state is; the
+/// engine reads it only once an `until` has passed.
 pub(crate) fn sensor_state() -> BoxedStrategy<Value> {
+    let lapsed = (
+        named::<SensorState>(UNRECOGNISED_SENSOR_STATE),
+        option::weighted(0.5, age_in(60)),
+    )
+        .prop_map(|(state, since)| {
+            object(vec![("state", Some(state)), ("since", since.map(instant))])
+        });
     (
         named::<SensorState>(UNRECOGNISED_SENSOR_STATE),
         option::weighted(0.5, age_in(60)),
         option::weighted(0.5, (-20..=20i64).prop_map(|n| n * 30)),
+        option::weighted(0.5, lapsed),
     )
-        .prop_map(|(state, since, until)| {
+        .prop_map(|(state, since, until, once_lapsed)| {
             object(vec![
                 ("state", Some(state)),
                 ("since", since.map(instant)),
                 ("until", until.map(instant)),
+                ("once_lapsed", once_lapsed),
             ])
         })
         .boxed()
@@ -281,13 +314,16 @@ pub(crate) fn full_context() -> BoxedStrategy<Value> {
         half_present(quantity()),
         half_present(quantity()),
         any::<bool>(),
+        any::<bool>(),
+        half_present(quantity()),
         half_present(temp_basal()),
+        half_present(at(60)),
         half_present(at(60)),
         half_present(at(60)),
     );
     let devices = (
-        half_present(at(3600)),
-        half_present(at(86_400)),
+        half_present(at(60)),
+        half_present(at(60)),
         half_present(at(60)),
         half_present(at(60)),
         half_present(quantity()),
@@ -306,6 +342,7 @@ pub(crate) fn full_context() -> BoxedStrategy<Value> {
         half_present(started_at()),
         half_present(pump_modes(0)),
         half_present(state_spans()),
+        half_present(state_span_keys()),
         half_present(alerts()),
         half_present(trackers()),
     );
@@ -315,6 +352,17 @@ pub(crate) fn full_context() -> BoxedStrategy<Value> {
         any::<bool>(),
         any::<bool>(),
         any::<bool>(),
+        any::<bool>(),
+    );
+    let unread = (
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        any::<bool>(),
+        option::weighted(0.7, state_span_keys()),
+        any::<bool>(),
+        any::<bool>(),
     );
     (
         readings,
@@ -322,26 +370,60 @@ pub(crate) fn full_context() -> BoxedStrategy<Value> {
         devices,
         transmitter,
         spans,
-        flags,
+        (flags, unread),
         half_present(select(TENANT_ZONES.to_vec())),
         half_present(sensor_state()),
         half_present(prediction_curves()),
         half_present(aps_determination()),
-        (half_present(quantity()), half_present(quantity())),
+        (
+            half_present(quantity()),
+            half_present(quantity()),
+            half_present(at(60)),
+        ),
+        half_present(glucose_series()),
     )
         .prop_map(
             |(
                 (value, timestamp, received, rate, last_reading, trend, bucket, predictions),
-                (iob, cob, reservoir, lower_bound, temp, carb, bolus),
+                (iob, cob, reservoir, lower_bound, upper_bound, floor, temp, carb, bolus, fluid),
                 (site, sensor, cycle, enacted, pump_battery, uploader_battery, sensitivity),
                 (voltage_a, voltage_b, resistance, days),
-                (suspension, override_, dnd, pump_modes, state_spans, alerts, trackers),
-                (aps_cycled, pump_snapshot, uploader_snapshot, aps_sensitivity, asleep),
+                (
+                    suspension,
+                    override_,
+                    dnd,
+                    pump_modes,
+                    state_spans,
+                    spans_overrun,
+                    alerts,
+                    trackers,
+                ),
+                (
+                    (
+                        aps_cycled,
+                        pump_snapshot,
+                        uploader_snapshot,
+                        aps_sensitivity,
+                        asleep,
+                        temp_unknown,
+                    ),
+                    (
+                        suspension_unread,
+                        override_unread,
+                        dnd_unread,
+                        pump_modes_unread,
+                        sleep_unread,
+                        state_spans_unread,
+                        alerts_unread,
+                        trackers_unread,
+                    ),
+                ),
                 zone,
                 sensor_state,
                 curves,
                 determination,
-                (target_low, target_high),
+                (target_low, target_high, target_range_holds_until),
+                series,
             )| {
                 object(vec![
                     ("latest_value", value),
@@ -354,25 +436,36 @@ pub(crate) fn full_context() -> BoxedStrategy<Value> {
                     ("cob_grams", cob),
                     ("reservoir_units", reservoir),
                     ("reservoir_is_lower_bound", Some(lower_bound.into())),
+                    ("reservoir_is_upper_bound", Some(upper_bound.into())),
+                    ("reservoir_floor", floor),
                     ("last_site_change_at", site),
                     ("last_sensor_start_at", sensor),
                     ("predictions", predictions),
                     ("prediction_curves", curves),
                     ("aps_determination", determination),
+                    ("glucose_series", series),
                     ("active_alerts", alerts),
+                    ("active_alerts_unknown", Some(alerts_unread.into())),
                     ("last_aps_cycle_at", cycle),
                     ("last_aps_enacted_at", enacted),
                     ("pump_battery_percent", pump_battery),
                     ("active_temp_basal", temp),
+                    ("active_temp_basal_unknown", Some(temp_unknown.into())),
                     ("uploader_battery_percent", uploader_battery),
                     ("transmitter_voltage_a", voltage_a),
                     ("transmitter_voltage_b", voltage_b),
                     ("transmitter_resistance", resistance),
                     ("transmitter_days", days),
                     ("active_override", override_),
+                    ("active_override_unknown", Some(override_unread.into())),
                     ("active_pump_suspension", suspension),
+                    (
+                        "active_pump_suspension_unknown",
+                        Some(suspension_unread.into()),
+                    ),
                     ("sensitivity_ratio", sensitivity),
                     ("active_do_not_disturb", dnd),
+                    ("active_do_not_disturb_unknown", Some(dnd_unread.into())),
                     ("has_ever_aps_cycled", Some(aps_cycled.into())),
                     ("has_ever_pump_snapshot", Some(pump_snapshot.into())),
                     ("has_ever_uploader_snapshot", Some(uploader_snapshot.into())),
@@ -380,13 +473,20 @@ pub(crate) fn full_context() -> BoxedStrategy<Value> {
                     ("glucose_bucket", bucket),
                     ("target_low", target_low),
                     ("target_high", target_high),
+                    ("target_range_holds_until", target_range_holds_until),
                     ("last_carb_at", carb),
                     ("last_bolus_at", bolus),
+                    ("last_fluid_at", fluid),
                     ("tenant_time_zone_id", zone.map(Value::from)),
                     ("active_pump_modes", pump_modes),
+                    ("active_pump_modes_unknown", Some(pump_modes_unread.into())),
                     ("active_state_spans", state_spans),
+                    ("active_state_spans_unknown", state_spans_unread),
+                    ("overrun_state_spans", spans_overrun),
                     ("active_trackers", trackers),
+                    ("active_trackers_unknown", Some(trackers_unread.into())),
                     ("sleep_session_active", Some(asleep.into())),
+                    ("sleep_session_unknown", Some(sleep_unread.into())),
                     ("sensor_state", sensor_state),
                 ])
             },

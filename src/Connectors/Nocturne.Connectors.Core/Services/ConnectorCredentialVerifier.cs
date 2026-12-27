@@ -1,7 +1,9 @@
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using Nocturne.Connectors.Core.Interfaces;
 using Nocturne.Connectors.Core.Models;
 using Nocturne.Core.Contracts.Connectors;
+using Nocturne.Core.Models.Connectors;
 
 namespace Nocturne.Connectors.Core.Services;
 
@@ -13,7 +15,7 @@ namespace Nocturne.Connectors.Core.Services;
 /// </summary>
 public abstract class ConnectorCredentialVerifier<TConfig>(
     IConnectorRegistration<TConfig> registration,
-    IConnectorConfigurationService configService)
+    [FromKeyedServices(ConnectorServiceKeys.Configuration)] IConnectorConfigurationService configService)
     : IConnectorCredentialVerifier
     where TConfig : BaseConnectorConfiguration, new()
 {
@@ -38,7 +40,7 @@ public abstract class ConnectorCredentialVerifier<TConfig>(
             foreach (var key in storedSecrets)
             {
                 if (!secretKeys.Contains(key))
-                    throw new InvalidVerificationRequestException($"'{key}' is not a secret of this connector.");
+                    throw new InvalidVerificationRequestException("A stored secret the request names is not a secret of this connector.");
                 if (secrets.ContainsKey(key))
                     throw new InvalidVerificationRequestException($"'{key}' is both submitted and stored.");
             }
@@ -56,9 +58,9 @@ public abstract class ConnectorCredentialVerifier<TConfig>(
 
                 await _reader.ApplySecretsAsync(config, storedSecrets, ct);
             }
-            catch (Exception ex) when (ex is InvalidOperationException or JsonException)
+            catch (JsonException)
             {
-                return ConnectorCredentialVerificationResult.Failed("The stored configuration could not be read.");
+                return ConnectorCredentialVerificationResult.Failed(ConnectorSyncReason.UnreadableSettings);
             }
         }
 
@@ -67,8 +69,7 @@ public abstract class ConnectorCredentialVerifier<TConfig>(
         var missing = config.MissingRequiredProperties();
         if (missing.Count > 0)
         {
-            return ConnectorCredentialVerificationResult.Failed(
-                $"Missing required fields: {string.Join(", ", missing)}");
+            return ConnectorCredentialVerificationResult.Failed(ConnectorSyncReason.NotSetUp);
         }
 
         // One attempt, whatever the submitted budget says. A sync retries a provider that is

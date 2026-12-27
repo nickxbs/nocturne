@@ -5,6 +5,7 @@ using Fido2NetLib;
 using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using Nocturne.API.Services.Auth;
 using Nocturne.API.Tests.Integration.Infrastructure;
 using Nocturne.Core.Constants;
 using Nocturne.Core.Contracts.Auth;
@@ -20,7 +21,7 @@ namespace Nocturne.API.Tests.Integration.Auth;
 /// first set, once, when the caller shows them (<see cref="IRecoveryCodeService.GenerateFirstCodesAsync"/>).
 /// A member whose codes were used up or reset, or who holds no passkey, gets none.
 /// </summary>
-[Collection(ApiIntegrationShards.Three)]
+[Collection(ApiIntegrationShards.Five)]
 [Trait("Category", "Integration")]
 public class PasskeyFirstRecoveryCodesIntegrationTests : ApiIntegrationTestBase
 {

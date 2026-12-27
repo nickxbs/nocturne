@@ -6,57 +6,55 @@
 </script>
 
 <script lang="ts">
+  import { syncReasonText } from "#lib/connectors/connector-sync-reason.svelte.js";
   import {
     ConnectionDirection,
     ConnectionKind,
     ConnectionStatus,
     type Connection,
+    type ConnectorUnreadRecordsDto,
   } from "@nocturne/api-client";
   import { Item } from "#lib/components/ui/item/index.js";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import { formatNumber } from "#lib/utils/formatting.js";
+  import { plural } from "#lib/utils/plural.js";
   import ConnectionLogo from "./ConnectionLogo.svelte";
   import ConnectionStatusLabel from "./ConnectionStatusLabel.svelte";
   import ConnectionTime from "./ConnectionTime.svelte";
+  import TypesNotPermittedNote from "./TypesNotPermittedNote.svelte";
 
   let {
     connection,
     windowDays,
     syncing = false,
+    unread,
     onclick,
   }: {
     connection: Connection;
     windowDays: number | undefined;
     syncing?: boolean;
+    /** What the connector could not read, when it has such a note. */
+    unread?: ConnectorUnreadRecordsDto;
     onclick: () => void;
   } = $props();
 
   const isConnector = $derived(connection.kind === ConnectionKind.Connector);
   // The API withholds when another member's credential was last used, so "Never" is a claim only
   // about the viewer's own.
-  const hasOwnCredential = $derived(
-    (connection.credentials ?? []).some((c) => c.isOwn === true)
-  );
+  const hasOwnCredential = $derived((connection.credentials ?? []).some((c) => c.isOwn === true));
 </script>
 
 <li>
-  <Item
-    variant="row"
-    id={connection.id ? connectionRowId(connection.id) : undefined}
-    {onclick}
-  >
+  <Item variant="row" id={connection.id ? connectionRowId(connection.id) : undefined} {onclick}>
     <ConnectionLogo {connection} />
 
     <span class="min-w-0 flex-1 space-y-0.5">
-      <span class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-        <span class="truncate font-medium">
-          {#if connection.name}
-            {connection.name}
-          {:else}
-            API token
-          {/if}
-        </span>
-        <ConnectionStatusLabel status={connection.status} {syncing} />
+      <span class="block truncate font-medium">
+        {#if connection.name}
+          {connection.name}
+        {:else}
+          API token
+        {/if}
       </span>
 
       <span class="block text-sm text-muted-foreground">
@@ -75,9 +73,7 @@
         {/if}
       </span>
 
-      <span
-        class="flex flex-wrap gap-x-4 gap-y-0.5 text-sm text-muted-foreground"
-      >
+      <span class="flex flex-wrap gap-x-4 gap-y-0.5 text-sm text-muted-foreground">
         {#if connection.lastRecordAt}
           <ConnectionTime label="Last record" at={connection.lastRecordAt} />
         {:else if !isConnector}
@@ -88,24 +84,39 @@
           />
         {/if}
         {#if connection.direction === ConnectionDirection.Fetches}
-          <ConnectionTime
-            label="Last sync"
-            at={connection.lastSyncAt}
-            fallback="Never"
-          />
+          <ConnectionTime label="Last sync" at={connection.lastSyncAt} fallback="Never" />
         {/if}
       </span>
 
-      {#if connection.status === ConnectionStatus.Error && connection.errorMessage}
+      {#if connection.status === ConnectionStatus.Error}
         <span class="block text-sm text-destructive">
-          {connection.errorMessage}
+          {syncReasonText(connection.errorReason, connection.sourceEnd, connection.errorRead)}
         </span>
       {/if}
+      {#if unread}
+        <span class="block text-sm text-warning">
+          {#if (unread.doses ?? 0) > 0}
+            {plural(unread.doses ?? 0, [
+              "Nocturne could not read # dose.",
+              "Nocturne could not read # doses.",
+            ])}
+          {:else if (unread.basalPrograms ?? []).length > 0}
+            Nocturne could not read a basal program.
+          {:else}
+            Nocturne could not read some records.
+          {/if}
+        </span>
+      {/if}
+      <TypesNotPermittedNote
+        types={connection.typesNotPermitted}
+        class="text-sm text-muted-foreground"
+      />
     </span>
 
-    <ChevronRight
-      class="size-4 shrink-0 text-muted-foreground"
-      aria-hidden="true"
-    />
+    <span class="max-w-1/3 shrink-0">
+      <ConnectionStatusLabel status={connection.status} {syncing} />
+    </span>
+
+    <ChevronRight class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
   </Item>
 </li>

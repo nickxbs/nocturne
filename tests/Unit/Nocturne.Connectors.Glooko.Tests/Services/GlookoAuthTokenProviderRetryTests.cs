@@ -7,6 +7,7 @@ using Nocturne.Connectors.Core.Interfaces;
 using Nocturne.Connectors.Core.Services;
 using Nocturne.Connectors.Glooko.Configurations;
 using Nocturne.Connectors.Glooko.Services;
+using Nocturne.Core.Models.Connectors;
 using Xunit;
 using Nocturne.Tests.Shared.Connectors;
 
@@ -45,7 +46,31 @@ public class GlookoAuthTokenProviderRetryTests
         var token = await AuthenticateAsync(handler);
 
         token.Should().BeNull();
-        handler.CallCount.Should().Be(1, "retrying a rejected credential cannot help and risks lockout");
+        handler.SignInCount.Should().Be(1, "retrying a rejected credential cannot help and risks lockout");
+    }
+
+    /// <summary>
+    ///     A user recorded 422 for right credentials, so the request is not sent again and the person is
+    ///     not sent to their password. The recorded body is the V2 sign-in's.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ASignInAnsweredWith422_IsSentOnce_AndDoesNotBlameTheCredentials(bool useV3Api)
+    {
+        var handler = new ScriptedHandler(
+            _ => new HttpResponseMessage(HttpStatusCode.UnprocessableEntity)
+            {
+                Content = new StringContent("The change you wanted was rejected (422)")
+            });
+        using var httpClient = new HttpClient(handler);
+        var (provider, config) = ProviderFor(httpClient, useV3Api, maxRetryAttempts: 3);
+
+        var token = await provider.GetValidTokenAsync(config, CancellationToken.None);
+
+        token.Should().BeNull();
+        handler.SignInCount.Should().Be(1);
+        provider.SignInFailureReason.Should().Be(ConnectorSyncReason.SignInUnavailable);
     }
 
     /// <summary>
@@ -111,7 +136,14 @@ public class GlookoAuthTokenProviderRetryTests
         ScriptedHandler handler, bool useV3Api = false, int maxRetryAttempts = 3)
     {
         using var httpClient = new HttpClient(handler);
+        var (provider, config) = ProviderFor(httpClient, useV3Api, maxRetryAttempts);
 
+        return await provider.GetValidTokenAsync(config, CancellationToken.None);
+    }
+
+    private static (GlookoAuthTokenProvider Provider, GlookoConnectorConfiguration Config) ProviderFor(
+        HttpClient httpClient, bool useV3Api, int maxRetryAttempts)
+    {
         var tenantAccessor = ResolvedTenant.Accessor();
 
         var retryDelay = new Mock<IRetryDelayStrategy>();
@@ -119,22 +151,23 @@ public class GlookoAuthTokenProviderRetryTests
 
         var provider = new GlookoAuthTokenProvider(
             httpClient,
-            new ConnectorTokenCache(),
+            new ConnectorTokenCache(TimeProvider.System),
             new ConnectorServerResolver<GlookoConnectorConfiguration>(null, null, null),
             tenantAccessor,
             NullLogger<GlookoAuthTokenProvider>.Instance,
-            retryDelay.Object);
+            retryDelay.Object, timeProvider: TimeProvider.System);
 
         // V2 sign-in returns the user data inline, so one request is a whole login attempt.
         var config = new GlookoConnectorConfiguration
         {
             Email = "someone@example.com",
             Password = "hunter2",
+            Server = GlookoConstants.RegionUS,
             UseV3Api = useV3Api,
             MaxRetryAttempts = maxRetryAttempts
         };
 
-        return await provider.GetValidTokenAsync(config, CancellationToken.None);
+        return (provider, config);
     }
 
     private static HttpResponseMessage SignInSuccess()
@@ -153,11 +186,15 @@ public class GlookoAuthTokenProviderRetryTests
         : HttpMessageHandler
     {
         private int _callCount;
+        private int _signInCount;
         public int CallCount => _callCount;
+        public int SignInCount => _signInCount;
 
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            if (request.RequestUri!.AbsolutePath.Contains("sign_in", StringComparison.Ordinal))
+                Interlocked.Increment(ref _signInCount);
             var index = Interlocked.Increment(ref _callCount) - 1;
             var step = steps[Math.Min(index, steps.Length - 1)];
             return Task.FromResult(step(request));

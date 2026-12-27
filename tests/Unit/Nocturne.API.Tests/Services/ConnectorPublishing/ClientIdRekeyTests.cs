@@ -1,14 +1,15 @@
-using Nocturne.Core.Contracts.Multitenancy;
-using Nocturne.API.Tests.TestDoubles;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
+using Nocturne.API.Services.Audit;
 using Nocturne.API.Services.ConnectorPublishing;
 using Nocturne.API.Tests.Services.Treatments;
 using Nocturne.API.Tests.Services.V4;
+using Nocturne.API.Tests.TestDoubles;
 using Nocturne.Connectors.Core.Models;
 using Nocturne.Core.Contracts.Audit;
 using Nocturne.Core.Contracts.Devices;
 using Nocturne.Core.Contracts.Infrastructure;
+using Nocturne.Core.Contracts.Legacy;
 using Nocturne.Core.Contracts.Profiles.Resolvers;
 using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Contracts.V4.Repositories;
@@ -31,6 +32,7 @@ public class ClientIdRekeyTests : IDisposable
 {
     private const string Source = "nightscout-connector";
     private const string TrioId = "B5E5A1C2-0000-4000-8000-000000000001";
+    private const string StoredTrioId = "b5e5a1c2-0000-4000-8000-000000000001";
     private const string ObjectIdA = "6ab400000000000000000001";
     private const string ObjectIdB = "6ab400000000000000000002";
     private const string ObjectIdC = "6ab400000000000000000003";
@@ -109,7 +111,7 @@ public class ClientIdRekeyTests : IDisposable
 
         _context.CarbIntakes.Should().BeEmpty();
         var tombstones = await _context.CarbIntakes.IgnoreQueryFilters().AsNoTracking().ToListAsync();
-        tombstones.Select(c => c.LegacyId).Should().BeEquivalentTo([TrioId, ObjectIdA, ObjectIdB, ObjectIdC]);
+        tombstones.Select(c => c.LegacyId).Should().BeEquivalentTo([StoredTrioId, ObjectIdA, ObjectIdB, ObjectIdC]);
     }
 
     [Fact]
@@ -129,7 +131,7 @@ public class ClientIdRekeyTests : IDisposable
 
         _context.CarbIntakes.Should().BeEmpty();
         var tombstones = await _context.CarbIntakes.IgnoreQueryFilters().AsNoTracking().ToListAsync();
-        tombstones.Select(c => c.LegacyId).Should().BeEquivalentTo([TrioId, ObjectIdA, ObjectIdB, ObjectIdC],
+        tombstones.Select(c => c.LegacyId).Should().BeEquivalentTo([StoredTrioId, ObjectIdA, ObjectIdB, ObjectIdC],
             "a copy already held is not copied again");
     }
 
@@ -156,7 +158,7 @@ public class ClientIdRekeyTests : IDisposable
 
         var spans = await _context.StateSpans.IgnoreQueryFilters().AsNoTracking().ToListAsync();
         spans.Should().OnlyContain(s => s.DeletedAt != null);
-        spans.Select(s => s.LegacyId).Should().BeEquivalentTo([TrioId, ObjectIdA, ObjectIdB, ObjectIdC]);
+        spans.Select(s => s.LegacyId).Should().BeEquivalentTo([StoredTrioId, ObjectIdA, ObjectIdB, ObjectIdC]);
     }
 
     [Fact]
@@ -168,7 +170,7 @@ public class ClientIdRekeyTests : IDisposable
 
         _context.CarbIntakes.Should().BeEmpty();
         var tombstones = await _context.CarbIntakes.IgnoreQueryFilters().AsNoTracking().ToListAsync();
-        tombstones.Select(c => c.LegacyId).Should().BeEquivalentTo([TrioId, ObjectIdA]);
+        tombstones.Select(c => c.LegacyId).Should().BeEquivalentTo([StoredTrioId, ObjectIdA]);
     }
 
     [Fact]
@@ -180,7 +182,7 @@ public class ClientIdRekeyTests : IDisposable
 
         var live = await _context.CarbIntakes.AsNoTracking().ToListAsync();
         live.Select(c => (c.LegacyId, c.DataSource)).Should().BeEquivalentTo(
-            [(TrioId, "other-uploader"), (ObjectIdA, Source)]);
+            [(StoredTrioId, "other-uploader"), (ObjectIdA, Source)]);
     }
 
     [Fact]
@@ -192,7 +194,7 @@ public class ClientIdRekeyTests : IDisposable
         await _publisher.PublishTreatmentsAsync([Equivalent(ObjectIdA, 10, MealAt)], Source, WriteOrigin.Live);
 
         var live = await _context.CarbIntakes.AsNoTracking().ToListAsync();
-        live.Select(c => c.LegacyId).Should().BeEquivalentTo([TrioId, ObjectIdA]);
+        live.Select(c => c.LegacyId).Should().BeEquivalentTo([StoredTrioId, ObjectIdA]);
     }
 
     private static Treatment Equivalent(string objectId, double carbs, DateTime at) => new()
@@ -221,7 +223,7 @@ public class ClientIdRekeyTests : IDisposable
     private TreatmentPublisher NewPublisher()
     {
         var ctxFactory = new TestNocturneDbContextFactory(_context);
-        var audit = Mock.Of<IAuditContext>();
+        var audit = new AuditContext();
         var dedup = Mock.Of<IDuplicateLinker>();
         var bolus = new BolusRepository(ctxFactory, dedup, audit, NullLogger<BolusRepository>.Instance);
         var carbs = new CarbIntakeRepository(ctxFactory, dedup, audit, NullLogger<CarbIntakeRepository>.Instance);
@@ -241,9 +243,22 @@ public class ClientIdRekeyTests : IDisposable
 
         return new TreatmentPublisher(
             service,
-            bolus, carbs, bgChecks, calculations, Mock.Of<ITempBasalRepository>(),
-            Mock.Of<IBasalInjectionRepository>(), notes, deviceEvents,
-            Mock.Of<IPatientInsulinRepository>(), Mock.Of<IBasalRateResolver>(), Mock.Of<ITherapySettingsResolver>(),
-            Mock.Of<IPatientDeviceStamper>(), audit, new PublishSkipTally(), Mock.Of<ITenantAccessor>(), NullLogger<TreatmentPublisher>.Instance);
+            TestLegacyRepositories.Of(
+                boluses: bolus,
+                carbIntakes: carbs,
+                bgChecks: bgChecks,
+                bolusCalculations: calculations,
+                notes: notes,
+                deviceEvents: deviceEvents),
+            Mock.Of<IBasalInjectionRepository>(),
+            Mock.Of<IPatientInsulinRepository>(),
+            Mock.Of<IBasalRateResolver>(),
+            Mock.Of<IPatientDeviceStamper>(),
+            TestAuditHorizon.NeverPurged(),
+            audit,
+            new PublishSkipTally(),
+            new SettableTenantAccessor(),
+            Mock.Of<IDocumentProcessingService>(),
+            NullLogger<TreatmentPublisher>.Instance);
     }
 }

@@ -2,6 +2,7 @@ using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using Nocturne.API.Services.Audit;
 using Nocturne.API.Services.V4;
 using Nocturne.API.Tests.TestDoubles;
 using Nocturne.Core.Contracts.Audit;
@@ -40,9 +41,9 @@ public class EntryDecomposerBulkDeleteBoundsTests : IDisposable
     private EntryDecomposer CreateDecomposer()
     {
         var factory = new TestNocturneDbContextFactory(_context);
-        var audit = Mock.Of<IAuditContext>();
+        var audit = new AuditContext();
         return EntryDecomposerDoubles.Build(
-            sensorGlucose: new SensorGlucoseRepository(factory, Mock.Of<IDuplicateLinker>(), audit, NullLogger<SensorGlucoseRepository>.Instance),
+            sensorGlucose: new SensorGlucoseRepository(factory, Mock.Of<IDuplicateLinker>(), audit, NullLogger<SensorGlucoseRepository>.Instance, TimeProvider.System),
             meterGlucose: new MeterGlucoseRepository(factory, audit, NullLogger<MeterGlucoseRepository>.Instance),
             calibration: new CalibrationRepository(factory, audit, NullLogger<CalibrationRepository>.Instance),
             audit: audit);
@@ -71,6 +72,19 @@ public class EntryDecomposerBulkDeleteBoundsTests : IDisposable
             .Select(t => new DateTimeOffset(t, TimeSpan.Zero).ToUnixTimeMilliseconds() - mills)
             .Order()
             .ToArray();
+    }
+
+    [Theory]
+    [InlineData("find[date][$gte]=-99999999999999")]
+    [InlineData("find[date][$gte]=99999999999999999")]
+    public async Task BulkDeleteAsync_WhenTheOnlyBoundIsOutOfRange_DeletesNothing(string find)
+    {
+        SeedAround(Bound);
+
+        var deleted = await CreateDecomposer().BulkDeleteAsync(find, WriteOrigin.Live);
+
+        deleted.Should().Be(0);
+        (await RemainingOffsetsAsync(Bound)).Should().HaveCount(9);
     }
 
     [Theory]

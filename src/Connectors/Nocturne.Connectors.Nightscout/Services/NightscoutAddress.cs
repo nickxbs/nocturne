@@ -4,87 +4,68 @@ using Nocturne.Connectors.Core.Utilities;
 namespace Nocturne.Connectors.Nightscout.Services;
 
 /// <summary>
-///     Where a tenant's Nightscout answers, read from the URL they gave. A site may be served under a
-///     sub-path behind a reverse proxy, and that path can itself be the credential (a proxy that
-///     admits only requests under a secret prefix). The URL's query can be one too: a Nightscout
-///     <c>?token=</c>, or a key the proxy checks. Every request repeats both. Every request to a site
-///     is built through this one model.
+///     Where a tenant's Nightscout answers: a <see cref="ConnectorAddress"/> with the routes a
+///     Nightscout serves under it. Every request to a site is built through this one model.
 /// </summary>
 /// <remarks>
-///     User info and fragment are dropped. Everything after the origin may be the credential, so only
-///     <see cref="Origin"/> and <see cref="Shown"/> are free of credentials and may be logged, stored
-///     or shown. <see cref="Masked"/> is the form a telemetry span carries. <see cref="Base"/>,
-///     <see cref="SocketIoPath"/>, <see cref="Query"/>, <see cref="Token"/> and <see cref="BaseUri"/>
-///     may each carry one: the path, the query, or both.
+///     <see cref="Origin"/> and <see cref="ShownRequest"/> are free of credentials.
+///     <see cref="Base"/>, <see cref="SocketIoPath"/>, <see cref="Query"/>,
+///     <see cref="Token"/> and <see cref="BaseUri"/> may each carry one: the path, the query, or both.
 /// </remarks>
 public sealed class NightscoutAddress
 {
     public const string InvalidUrlMessage = "The Nightscout URL must be an http or https address.";
 
-    public const string OutsideBaseMessage = "The path must stay under the Nightscout URL.";
+    private const string SocketIoRoot = "socket.io";
 
-    /// <summary>A path segment at least this long is cut in a span.</summary>
-    private const int LongSegment = 16;
+    private const string ConnectorName = "Nightscout";
 
-    private static readonly char[] PathStarts = ['/', '\\'];
+    /// <summary>The versions Nocturne sends under <c>api</c>.</summary>
+    private static readonly string[] ApiVersions = ["v1", "v2", "v3"];
 
-    private NightscoutAddress(Uri uri)
+    private readonly ConnectorAddress _address;
+
+    private NightscoutAddress(ConnectorAddress address)
     {
-        var path = uri.AbsolutePath.TrimEnd('/');
-        var site = new UriBuilder(uri.Scheme, uri.Host, uri.Port) { Path = path + "/" }.Uri;
-        var query = uri.Query.TrimStart('?');
-
-        Base = site.AbsoluteUri.TrimEnd('/');
-        Origin = site.GetLeftPart(UriPartial.Authority);
-        SocketIoPath = path + "/socket.io";
-        Query = query.Length == 0 ? null : query;
-        Token = ReadToken(Query);
-        BaseUri = Query is null ? site : new Uri($"{site.AbsoluteUri}?{Query}");
+        _address = address;
+        SocketIoPath = $"{address.Path}/{SocketIoRoot}";
+        Token = ReadToken(address.Query);
     }
 
-    /// <summary>Scheme, host, port and path, with no trailing slash and no query.</summary>
-    public string Base { get; }
+    /// <inheritdoc cref="ConnectorAddress.Base"/>
+    public string Base => _address.Base;
 
     /// <summary>
     ///     <see cref="Base"/> with one trailing slash and the URL's query: what an
     ///     <see cref="HttpClient.BaseAddress"/> holds when every request is built through
     ///     <see cref="Of"/> and <see cref="For"/>.
     /// </summary>
-    public Uri BaseUri { get; }
+    public Uri BaseUri => _address.BaseUri;
 
-    /// <summary>Scheme, host and port.</summary>
-    public string Origin { get; }
+    /// <inheritdoc cref="ConnectorAddress.Origin"/>
+    public string Origin => _address.Origin;
+
+    /// <inheritdoc cref="ConnectorAddress.Query"/>
+    public string? Query => _address.Query;
 
     /// <summary>The Socket.IO endpoint path, under the site's own path.</summary>
     public string SocketIoPath { get; }
 
-    /// <summary>The URL's query without its <c>?</c>, or null when it has none.</summary>
-    public string? Query { get; }
-
     /// <summary>The Nightscout access token the URL's query carries, or null.</summary>
     public string? Token { get; }
 
-    /// <summary>The address <paramref name="url"/> names, read as <see cref="ConnectorUrl.ResolveBase"/> reads it.</summary>
-    /// <exception cref="InvalidOperationException"><paramref name="url"/> is blank or not an http(s) address.</exception>
-    public static NightscoutAddress Resolve(string? url) =>
-        new(new Uri(ConnectorUrl.ResolveBase(url?.Trim(), "Nightscout")));
+    /// <inheritdoc cref="ConnectorAddress.Resolve"/>
+    public static NightscoutAddress Resolve(string? url) => new(ConnectorAddress.Resolve(url, ConnectorName));
 
     /// <summary>The address <paramref name="url"/> names, or false when it is blank or not an http(s) address.</summary>
     public static bool TryResolve(string? url, [NotNullWhen(true)] out NightscoutAddress? address)
     {
-        address = ConnectorUrl.TryResolveBase(url?.Trim(), out var resolved)
-                  && Uri.TryCreate(resolved, UriKind.Absolute, out var uri)
-            ? new NightscoutAddress(uri)
-            : null;
+        address = ConnectorAddress.TryResolve(url, out var resolved) ? new NightscoutAddress(resolved) : null;
         return address is not null;
     }
 
-    /// <summary>The address an absolute <paramref name="baseUri"/> names, such as a client's <see cref="BaseUri"/>.</summary>
-    /// <exception cref="ArgumentException"><paramref name="baseUri"/> is not absolute.</exception>
-    public static NightscoutAddress Of(Uri baseUri) =>
-        baseUri.IsAbsoluteUri
-            ? new NightscoutAddress(baseUri)
-            : throw new ArgumentException("The base address must be absolute.", nameof(baseUri));
+    /// <inheritdoc cref="ConnectorAddress.Of"/>
+    public static NightscoutAddress Of(Uri baseUri) => new(ConnectorAddress.Of(baseUri));
 
     /// <summary>
     ///     <paramref name="pathAndQuery"/> under <see cref="Base"/>, whether or not it starts with a
@@ -93,83 +74,43 @@ public sealed class NightscoutAddress
     public string For(string pathAndQuery) => WithQuery($"{Base}/{pathAndQuery.TrimStart('/')}");
 
     /// <summary>
-    ///     <see cref="For"/> for a path a caller supplied. False when <paramref name="pathAndQuery"/>
-    ///     resolves anywhere but under <see cref="Base"/>: an absolute URL, or one climbing out with
-    ///     <c>..</c>.
+    ///     A request to a Nightscout as a telemetry span carries it: <see cref="Origin"/>, then
+    ///     <c>/…</c> when a path precedes the route, then the route. The route starts at the last
+    ///     <c>api</c> segment followed by a version, or at a final <c>socket.io</c> or <c>pebble</c>
+    ///     segment, so a base path that holds one of those words is left out unless it is itself
+    ///     shaped like a route, such as a base <c>/api/v1/secret</c> with nothing after it. A path
+    ///     with no route shows <c>/…</c> alone, and the query, user info and fragment are never shown.
     /// </summary>
-    public bool TryFor(string pathAndQuery, [NotNullWhen(true)] out Uri? resolved)
+    public static string ShownRequest(Uri uri)
     {
-        var site = new Uri(Base + "/");
-        if (Uri.TryCreate(site, pathAndQuery.TrimStart('/'), out var candidate) && site.IsBaseOf(candidate))
+        var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var route = RouteStart(segments);
+        var origin = ConnectorAddress.OriginOf(uri);
+
+        return route switch
         {
-            resolved = new Uri(WithQuery(candidate.GetLeftPart(UriPartial.Query)));
-            return true;
+            < 0 when segments.Length == 0 => origin,
+            < 0 => origin + ConnectorAddress.PathMark,
+            0 => $"{origin}/{string.Join('/', segments)}",
+            _ => $"{origin}{ConnectorAddress.PathMark}/{string.Join('/', segments[route..])}",
+        };
+    }
+
+    private static int RouteStart(string[] segments)
+    {
+        for (var i = segments.Length - 1; i >= 0; i--)
+        {
+            var last = i == segments.Length - 1;
+            if (segments[i].Equals("api", StringComparison.OrdinalIgnoreCase)
+                    ? !last && ApiVersions.Contains(segments[i + 1], StringComparer.OrdinalIgnoreCase)
+                    : last && (segments[i].Equals(SocketIoRoot, StringComparison.OrdinalIgnoreCase)
+                               || segments[i].Equals("pebble", StringComparison.OrdinalIgnoreCase)))
+            {
+                return i;
+            }
         }
 
-        resolved = null;
-        return false;
-    }
-
-    /// <summary>
-    ///     The base of <paramref name="nightscoutUrl"/> with no trailing slash, query, fragment or user
-    ///     info. A value that does not read as an address is cut at its query or fragment, and loses
-    ///     any user info before its host, which ends at a <c>/</c> or, as <see cref="Uri"/> reads an
-    ///     http(s) address, a <c>\</c>. It still carries the path, so it is neither stored nor
-    ///     shown: it is what <see cref="Shown"/> and <see cref="Masked"/> shorten and what a migration
-    ///     source's digest is taken over.
-    /// </summary>
-    public static string Display(string nightscoutUrl)
-    {
-        if (TryResolve(nightscoutUrl, out var address))
-            return address.Base;
-
-        var end = nightscoutUrl.IndexOfAny(['?', '#']);
-        var kept = end < 0 ? nightscoutUrl : nightscoutUrl[..end];
-
-        var schemeEnd = kept.IndexOf("://", StringComparison.Ordinal);
-        var authorityStart = schemeEnd < 0 ? 0 : schemeEnd + 3;
-        var pathStart = kept.IndexOfAny(PathStarts, authorityStart);
-        var authorityEnd = pathStart < 0 ? kept.Length : pathStart;
-        var at = authorityEnd > authorityStart
-            ? kept.LastIndexOf('@', authorityEnd - 1, authorityEnd - authorityStart)
-            : -1;
-        return at < 0 ? kept : kept[..authorityStart] + kept[(at + 1)..];
-    }
-
-    /// <summary>
-    ///     <paramref name="nightscoutUrl"/> as it may be stored, shown or logged: the host and port of
-    ///     <see cref="Display"/>, followed by <c>/…</c> when a path follows them.
-    /// </summary>
-    public static string Shown(string nightscoutUrl)
-    {
-        var hostAndPath = HostAndPath(nightscoutUrl).TrimEnd(PathStarts);
-        var pathStart = hostAndPath.IndexOfAny(PathStarts);
-        return pathStart < 0 ? hostAndPath : hostAndPath[..pathStart] + "/…";
-    }
-
-    /// <summary>
-    ///     <paramref name="nightscoutUrl"/> as a telemetry span carries it: the host, port and path of
-    ///     <see cref="Display"/> with no scheme, each path segment of <see cref="LongSegment"/> or
-    ///     more characters cut to its first four followed by <c>…</c>.
-    /// </summary>
-    public static string Masked(string nightscoutUrl)
-    {
-        var hostAndPath = HostAndPath(nightscoutUrl);
-        var pathStart = hostAndPath.IndexOf('/');
-        if (pathStart < 0)
-            return hostAndPath;
-
-        var segments = hostAndPath[pathStart..]
-            .Split('/')
-            .Select(segment => segment.Length >= LongSegment ? $"{segment[..4]}…" : segment);
-        return hostAndPath[..pathStart] + string.Join('/', segments).TrimEnd('/');
-    }
-
-    private static string HostAndPath(string nightscoutUrl)
-    {
-        var display = Display(nightscoutUrl);
-        var schemeEnd = display.IndexOf("://", StringComparison.Ordinal);
-        return schemeEnd < 0 ? display : display[(schemeEnd + 3)..];
+        return -1;
     }
 
     private string WithQuery(string url) =>

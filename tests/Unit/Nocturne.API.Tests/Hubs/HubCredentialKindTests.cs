@@ -13,6 +13,7 @@ using Nocturne.API.Services.Realtime;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models.ClientDevices;
 using Nocturne.Core.Models.Authorization;
+using Nocturne.Tests.Shared.Infrastructure;
 
 namespace Nocturne.API.Tests.Hubs;
 
@@ -49,6 +50,7 @@ public class HubCredentialKindTests
         { AuthType.LegacyJwt, HubCredentialKind.Subject },
         { AuthType.ApiKey, HubCredentialKind.Subject },
         { AuthType.SessionCookie, HubCredentialKind.Subject },
+        { AuthType.RemoteSession, HubCredentialKind.Subject },
         { AuthType.OAuthAccessToken, HubCredentialKind.Subject },
         { AuthType.DirectGrant, HubCredentialKind.Subject },
         { AuthType.PlatformAccess, HubCredentialKind.Subject },
@@ -346,6 +348,22 @@ public class HubCredentialKindTests
         HubAuthorizationState.FromRequest(httpContext)!.Source!.SessionId.Should().Be("laptop");
     }
 
+    [Fact]
+    public void A_public_shares_request_proves_no_hub_credential()
+    {
+        var httpContext = new DefaultHttpContext();
+        httpContext.Items[AuthContextKeys.AuthContext] = new AuthContext
+        {
+            IsAuthenticated = false,
+            AuthType = AuthType.None,
+            SubjectId = Subject,
+            Scopes = [.. Scope.PublicShareScopes],
+        };
+        httpContext.SetTenantContext(new TenantContext(Tenant, "default", "Default", IsActive: true, IsDemo: false));
+
+        HubAuthorizationState.FromRequest(httpContext).Should().BeNull("no group of the hub is joined without one");
+    }
+
     /// <summary>A broadcast service recording the group name of every send.</summary>
     private static (ISignalRBroadcastService Service, List<string> Sends) CreateBroadcastService()
     {
@@ -362,9 +380,7 @@ public class HubCredentialKindTests
         var dataHub = new Mock<IHubContext<DataHub>>();
         dataHub.SetupGet(h => h.Clients).Returns(clients.Object);
 
-        var tenantAccessor = new Mock<ITenantAccessor>();
-        tenantAccessor.SetupGet(a => a.Context)
-            .Returns(new TenantContext(Tenant, "default", "Default", IsActive: true, IsDemo: false));
+        var tenantAccessor = SettableTenantAccessor.Resolved(Tenant, "default", "Default");
 
         var service = new SignalRBroadcastService(
             dataHub.Object,
@@ -373,7 +389,7 @@ public class HubCredentialKindTests
             Mock.Of<IHubContext<AlertHub>>(),
             Mock.Of<IHubContext<HomeAssistantHub>>(),
             Mock.Of<IHubContext<OverviewHub>>(),
-            tenantAccessor.Object,
+            tenantAccessor,
             Options.Create(new JsonHubProtocolOptions()),
             Mock.Of<ILogger<SignalRBroadcastService>>());
 

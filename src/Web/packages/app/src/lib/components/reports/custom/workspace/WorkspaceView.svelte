@@ -5,6 +5,7 @@
   On a narrow block the signals are one disclosure above the chart, closed once the chart has a signal.
 -->
 <script lang="ts">
+  import { formatList } from "#lib/utils/formatting.js";
   import { lensLabel, lensDescription, eventShowLabel } from "./vocabulary-words.svelte.js";
   import { tick, untrack, type Snippet } from "svelte";
   import { readReport, type ReportPanel } from "@nocturne/charts/core";
@@ -28,7 +29,6 @@
   import SignalRail from "./SignalRail.svelte";
   import SignalChartAdvanced from "./SignalChartAdvanced.svelte";
   import EventViewRail from "./EventViewRail.svelte";
-  import { captionJoin, lowerFirst } from "./workspace.svelte.js";
   import { describe } from "./describe.js";
   import type { ChartBlock, Report } from "./report.svelte.js";
   import type { CaptionKind } from "./workspace.svelte.js";
@@ -61,9 +61,7 @@
 
   const preview = $derived(report.previewSpec(block));
   const run = $derived(runner.run);
-  const result = $derived(
-    run && (run.errors ?? []).length === 0 ? readReport(run.result) : null
-  );
+  const result = $derived(run && (run.errors ?? []).length === 0 ? readReport(run.result) : null);
   const perGroup = $derived(
     ws.groupsApart || (ws.lens === "typical_day" && ws.dayGroups.length > 1)
   );
@@ -123,11 +121,23 @@
   {#if ws.eventList}<EventViewRail {ws} />{:else}<SignalRail {report} {block} />{/if}
 {/snippet}
 
-{#snippet disclosure(label: string, open: boolean, setOpen: (v: boolean) => void, testid: string, content: Snippet)}
+{#snippet disclosure(
+  label: string,
+  open: boolean,
+  setOpen: (v: boolean) => void,
+  testid: string,
+  content: Snippet
+)}
   <Collapsible.Root {open} onOpenChange={setOpen}>
     <Collapsible.Trigger>
       {#snippet child({ props }: { props: Record<string, unknown> })}
-        <Button {...props} variant="subtle" size="xs" class="group max-w-full justify-start text-left whitespace-normal" data-testid={testid}>
+        <Button
+          {...props}
+          variant="subtle"
+          size="xs"
+          class="group max-w-full justify-start text-left whitespace-normal"
+          data-testid={testid}
+        >
           <ChevronRight
             class="transition-transform group-data-[state=open]:rotate-90 motion-reduce:transition-none"
             aria-hidden="true"
@@ -200,7 +210,9 @@
           <ToggleGroup.Item
             value={lens.id}
             disabled={lens.reason !== null}
-            aria-describedby={lens.reason ? `lens-why-${lensReasons.indexOf(lens.reason)}` : undefined}
+            aria-describedby={
+              lens.reason ? `lens-why-${lensReasons.indexOf(lens.reason)}` : undefined
+            }
           >
             <Icon aria-hidden="true" />
             {lensLabel(lens.id)}
@@ -209,7 +221,10 @@
       </ToggleGroup.Root>
       {#each lensReasons as reason, i (reason)}
         <p class="text-xs text-muted-foreground" id="lens-why-{i}" data-testid="lens-reason">
-          {lenses.filter((l) => l.reason === reason).map((l) => lensLabel(l.id)).join(", ")}: {reason}
+          {formatList(
+            lenses.filter((l) => l.reason === reason).map((l) => lensLabel(l.id)),
+            "unit"
+          )}: {reason}
         </p>
       {/each}
       {#if ws.lens === "event"}
@@ -233,10 +248,7 @@
               }
             >
               {#each shows as o (o.id)}
-                <ToggleGroup.Item
-                  value={o.id}
-                  disabled={o.reason !== null}
-                >
+                <ToggleGroup.Item value={o.id} disabled={o.reason !== null}>
                   {eventShowLabel(o.id)}
                 </ToggleGroup.Item>
               {/each}
@@ -247,9 +259,16 @@
               The earlier period was removed. This view shows the events of the range only.
             </p>
           {/if}
-          {#each shows.filter((o, i) => o.reason && shows.findIndex((x) => x.reason === o.reason) === i) as o (o.id)}
+          {#each
+            shows.filter(
+              (o, i) => o.reason && shows.findIndex((x) => x.reason === o.reason) === i
+            ) as o (o.id)
+          }
             <p class="text-xs text-muted-foreground">
-              {shows.filter((x) => x.reason === o.reason).map((x) => eventShowLabel(x.id)).join(", ")}: {o.reason}
+              {formatList(
+                shows.filter((x) => x.reason === o.reason).map((x) => eventShowLabel(x.id)),
+                "unit"
+              )}: {o.reason}
             </p>
           {/each}
         </div>
@@ -258,7 +277,7 @@
 
     {#if !ws.empty}
       <!-- prettier-ignore -->
-      <p class="text-sm text-foreground" data-testid="chart-caption">{#each ws.caption() as part, i (part.kind)}{#if i > 0}{captionJoin(part, ws.eventList)}{/if}<Button variant="prose" size="inline" data-touch-hit onclick={() => focusOwner(part.kind)}>{part.text}</Button>{/each}</p>
+      <p class="text-sm text-foreground" data-testid="chart-caption">{#each ws.caption() as part (part.kind)}{part.before}<Button variant="prose" size="inline" data-touch-hit onclick={() => focusOwner(part.kind)}>{part.text}</Button>{/each}</p>
     {/if}
     <div data-testid="chart-preview" data-lens={ws.lens}>
       <!-- The legend sits under the plot it names; around an event the group rows give each group's figures. -->
@@ -295,9 +314,21 @@
 
     <div class="space-y-1 border-t border-border pt-3">
       {#if ws.lens === "event" || ws.leaveOutApplies}
-        {@render disclosure(`Options: ${ws.optionsSummary}`, optionsOpen, (v) => (optionsOpen = v), "chart-options-toggle", options)}
+        {@render disclosure(
+          `Options: ${ws.optionsSummary}`,
+          optionsOpen,
+          (v) => (optionsOpen = v),
+          "chart-options-toggle",
+          options
+        )}
       {/if}
-      {@render disclosure(`Title and range: ${ws.title.trim() || "Untitled chart"}, ${lowerFirst(report.blockRanges(block).find((o) => o.id === report.blockRangeId(block))?.label ?? "")}`, titleOpen, (v) => (titleOpen = v), "chart-title-range", titleRange)}
+      {@render disclosure(
+        `Title and range: ${ws.title.trim() || "Untitled chart"}, ${report.blockRangePhrase(block)}`,
+        titleOpen,
+        (v) => (titleOpen = v),
+        "chart-title-range",
+        titleRange
+      )}
       <SignalChartAdvanced {report} {block} />
     </div>
   </aside>

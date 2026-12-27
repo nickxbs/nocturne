@@ -9,7 +9,6 @@ using Nocturne.Core.Contracts.Profiles.Resolvers;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.V4;
-using OpenApi.Remote.Attributes;
 
 namespace Nocturne.API.Controllers.V4.Profiles;
 
@@ -46,7 +45,6 @@ public class ProfileHistoryController : ControllerBase
 
     /// <summary>The profile versions of [<paramref name="from"/>, <paramref name="to"/>) and the changes between them.</summary>
     [HttpGet]
-    [RemoteQuery]
     [RequireScope(Scope.TherapyRead)]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     [ProducesResponseType(typeof(ProfileHistory), StatusCodes.Status200OK)]
@@ -65,7 +63,6 @@ public class ProfileHistoryController : ControllerBase
     /// who may not read the category they belong to.
     /// </summary>
     [HttpGet("lanes")]
-    [RemoteQuery]
     [RequireScope(Scope.TherapyRead)]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     [ProducesResponseType(typeof(ProfileLanes), StatusCodes.Status200OK)]
@@ -90,12 +87,11 @@ public class ProfileHistoryController : ControllerBase
     /// <param name="buckets">How many buckets to cut the window into, 1 to 2000.</param>
     /// <param name="ct">Cancels the operation.</param>
     [HttpGet("glucose")]
-    [RemoteQuery]
     [RequireScope(Scope.GlucoseRead)]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
-    [ProducesResponseType(typeof(List<GlucoseTracePoint>), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(GlucoseTrace), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    public async Task<ActionResult<List<GlucoseTracePoint>>> GetGlucoseTrace(
+    public async Task<ActionResult<GlucoseTrace>> GetGlucoseTrace(
         [FromQuery] long from, [FromQuery] long to, [FromQuery] int buckets = 288, CancellationToken ct = default)
     {
         if (RejectRange(from, to, V4ReadLimits.MaxDateSpanDays) is { } rejected)
@@ -111,7 +107,6 @@ public class ProfileHistoryController : ControllerBase
     /// <param name="days">The length of each window, 1 to 30.</param>
     /// <param name="ct">Cancels the operation.</param>
     [HttpGet("glucose-around")]
-    [RemoteQuery]
     [RequireScope(Scope.GlucoseRead)]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     [ProducesResponseType(typeof(GlucoseAroundChange), StatusCodes.Status200OK)]
@@ -119,7 +114,7 @@ public class ProfileHistoryController : ControllerBase
         [FromQuery] long at, [FromQuery] int days = 7, CancellationToken ct = default)
     {
         if (!IsInstant(at))
-            return Problem(detail: "The time is out of range.", statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem("The time is out of range.");
         return Ok(await _glucose.GetAroundAsync(
             at,
             Math.Clamp(days, 1, MaxAroundDays) * TimeSpan.MillisecondsPerDay,
@@ -131,8 +126,8 @@ public class ProfileHistoryController : ControllerBase
 
     private ObjectResult? RejectRange(long from, long to, int maxDays) =>
         !IsInstant(from) || !IsInstant(to)
-            ? Problem(detail: "The times are out of range.", statusCode: 400, title: "Bad Request")
+            ? this.BadRequestProblem("The times are out of range.")
             : to <= from
-                ? Problem(detail: "The range must end after it starts.", statusCode: 400, title: "Bad Request")
+                ? this.BadRequestProblem("The range must end after it starts.")
                 : this.RejectDateSpan(from, to, maxDays);
 }

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { syncReasonText } from "#lib/connectors/connector-sync-reason.svelte.js";
   import {
     ConnectionDirection,
     ConnectionKind,
@@ -8,6 +9,7 @@
     type Connection,
     type ConnectionCredential,
     type ConnectionStream,
+    type ConnectorUnreadRecordsDto,
   } from "@nocturne/api-client";
   import { revoke as revokeAppGrant } from "#lib/api/generated/connectedApps.generated.remote.js";
   import {
@@ -38,13 +40,20 @@
   import { toast } from "svelte-sonner";
   import { getOAuthScopeDescription } from "#lib/constants/oauth-scopes.js";
   import { describeSubmitError } from "#lib/forms/submit-error.js";
-  import { getDataTypeLabel } from "#lib/utils/data-type-labels.js";
+  import SignInGate from "#lib/components/auth/SignInGate.svelte";
+  import { confirmIdentity } from "#lib/components/auth/confirm-identity.svelte.js";
+  import { dataTypeLabel } from "#lib/utils/data-type-labels.svelte.js";
+  import { connectionStreamName } from "#lib/utils/data-source-display.svelte.js";
   import { formatMediumDate, formatNumber } from "#lib/utils/formatting.js";
   import { accessEndDate } from "#lib/components/members/access-end.js";
   import ConnectionLogo from "./ConnectionLogo.svelte";
   import ConnectionStatusLabel from "./ConnectionStatusLabel.svelte";
   import ConnectionTime from "./ConnectionTime.svelte";
+  import TypesNotPermittedNote from "./TypesNotPermittedNote.svelte";
   import DeleteRecordsConfirmDialog from "./DeleteRecordsConfirmDialog.svelte";
+  import SyncRunningNote from "./SyncRunningNote.svelte";
+  import UnreadRecordsNote from "./UnreadRecordsNote.svelte";
+  import { plural } from "#lib/utils/plural.js";
 
   let {
     open = $bindable(false),
@@ -55,7 +64,10 @@
     canSetUp,
     syncing = false,
     quickSyncing = false,
+    manualSyncRunning = false,
     supportsManualSync = true,
+    signInRequired = false,
+    unread,
     onQuickSync,
     onConnectorDetails,
     onDeleteStream,
@@ -71,7 +83,16 @@
     canSetUp: boolean;
     syncing?: boolean;
     quickSyncing?: boolean;
+    /** Whether a manual sync of any connector is running. One runs at a time. */
+    manualSyncRunning?: boolean;
     supportsManualSync?: boolean;
+    /**
+     * The session started from a sign-in link, and revoking access is the person's own sign-in's to
+     * do.
+     */
+    signInRequired?: boolean;
+    /** What the connector could not read, when it has such a note. */
+    unread?: ConnectorUnreadRecordsDto;
     onQuickSync: (connectorId: string) => void;
     /** Opens the connector's health and date-range sync. Absent while its status is not loaded. */
     onConnectorDetails?: () => void;
@@ -83,22 +104,28 @@
   const timeZoneNote = $derived.by(() => {
     switch (connection?.timeZone?.source) {
       case ConnectorTimeZoneSource.ConnectorZone:
+        // @wc-include
         return "set on this connection";
       case ConnectorTimeZoneSource.ConnectorOffset:
+        // @wc-include
         return "offset set on this connection";
       case ConnectorTimeZoneSource.TenantZone:
+        // @wc-include
         return "from your Timezone setting";
       case ConnectorTimeZoneSource.TenantTimeline:
+        // @wc-include
         return "from your Timezone history";
       case ConnectorTimeZoneSource.Utc:
+        // @wc-include
         return "no time zone is set";
       default:
         return undefined;
     }
   });
 
-  let revokingId = $state<string | null>(null);
-  let revokeError = $state<string | null>(null);
+  type CredentialWrite = "keep" | "revoke";
+  let pendingWrite = $state<{ grantId: string; write: CredentialWrite } | null>(null);
+  let writeError = $state<string | null>(null);
 
   const isConnector = $derived(connection?.kind === ConnectionKind.Connector);
   const streams = $derived(connection?.streams ?? []);
@@ -107,9 +134,7 @@
   // The API withholds when another member's credential was last used, so "Never" is a claim only
   // about the viewer's own.
   const hasOwnCredential = $derived(credentials.some((c) => c.isOwn === true));
-  const canDeleteRecords = $derived(
-    canManage && connection?.canDeleteRecords === true
-  );
+  const canDeleteRecords = $derived(canManage && connection?.canDeleteRecords === true);
 
   let showDeleteRecords = $state(false);
 
@@ -122,42 +147,55 @@
     );
   }
 
-  let keepingId = $state<string | null>(null);
+  function canKeep(credential: ConnectionCredential): boolean {
+    return !!credential.stopsAt && credential.canKeep === true && !!credential.grantId;
+  }
 
-  async function handleKeep(grantId: string) {
-    keepingId = grantId;
-    revokeError = null;
+  function isPending(grantId: string, write: CredentialWrite): boolean {
+    return pendingWrite?.grantId === grantId && pendingWrite.write === write;
+  }
+
+  async function runCredentialWrite(
+    grantId: string,
+    write: CredentialWrite,
+    send: () => Promise<unknown>,
+    done: string,
+    failed: string
+  ) {
+    pendingWrite = { grantId, write };
+    writeError = null;
     try {
-      await keepDeviceCredential(grantId);
-      toast.success("Connection kept.");
+      await send();
+      toast.success(done);
     } catch (err) {
-      revokeError = describeSubmitError(
-        err,
-        "Failed to keep the connection. Try again."
-      );
+      confirmIdentity.askAfterRefusal(err);
+      writeError = describeSubmitError(err, failed);
     } finally {
-      keepingId = null;
+      pendingWrite = null;
     }
   }
 
-  async function handleRevoke(grantId: string) {
-    revokingId = grantId;
-    revokeError = null;
-    try {
-      if (connection?.kind === ConnectionKind.App) {
-        await revokeAppGrant(grantId);
-      } else {
-        await revokeDirectGrant(grantId);
-      }
-      toast.success("Access revoked.");
-    } catch (err) {
-      revokeError = describeSubmitError(
-        err,
-        "Failed to revoke access. Try again."
-      );
-    } finally {
-      revokingId = null;
-    }
+  function handleKeep(grantId: string) {
+    return runCredentialWrite(
+      grantId,
+      "keep",
+      () => keepDeviceCredential(grantId),
+      "Connection kept.",
+      "Failed to keep the connection. Try again."
+    );
+  }
+
+  function handleRevoke(grantId: string) {
+    return runCredentialWrite(
+      grantId,
+      "revoke",
+      () =>
+        connection?.kind === ConnectionKind.App
+          ? revokeAppGrant(grantId)
+          : revokeDirectGrant(grantId),
+      "Access revoked.",
+      "Failed to revoke access. Try again."
+    );
   }
 </script>
 
@@ -174,7 +212,7 @@
       <span aria-hidden="true">&nbsp;&middot;&nbsp;</span>
     {/if}
     <span class="whitespace-nowrap">
-      {getDataTypeLabel(type)}
+      {dataTypeLabel(type)}
       <span class="tabular-nums text-foreground">{formatNumber(count)}</span>
     </span>
   {/each}
@@ -191,11 +229,7 @@
       <Collapsible.Trigger>
         {#snippet child({ props }: { props: Record<string, unknown> })}
           <Button {...props} variant="subtle" size="inline" class="group">
-            {#if scopes.length === 1}
-              1 permission
-            {:else}
-              {scopes.length} permissions
-            {/if}
+            {plural(scopes.length, ["# permission", "# permissions"])}
             {@render disclosureChevron()}
           </Button>
         {/snippet}
@@ -204,10 +238,7 @@
         <ul class="mt-2 space-y-1.5">
           {#each scopes as scope (scope)}
             <li class="flex items-start gap-2 text-sm">
-              <Check
-                class="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
-                aria-hidden="true"
-              />
+              <Check class="mt-0.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
               <span class="text-muted-foreground">
                 {getOAuthScopeDescription(scope)}
               </span>
@@ -221,7 +252,7 @@
   {/if}
 {/snippet}
 
-<Dialog.Root bind:open onOpenChange={() => (revokeError = null)}>
+<Dialog.Root bind:open onOpenChange={() => (writeError = null)}>
   <Dialog.Content class="flex max-h-[85vh] max-w-lg flex-col">
     {#if connection}
       {@const name = connection.name ?? "API token"}
@@ -253,9 +284,7 @@
             No records in the last {windowDays} days
           {/if}
         </Dialog.Description>
-        <div
-          class="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-muted-foreground"
-        >
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-muted-foreground">
           <ConnectionStatusLabel status={connection.status} {syncing} />
           {#if connection.lastRecordAt}
             <ConnectionTime label="Last record" at={connection.lastRecordAt} />
@@ -267,11 +296,10 @@
             />
           {/if}
           {#if connection.direction === ConnectionDirection.Fetches}
-            <ConnectionTime
-              label="Last sync"
-              at={connection.lastSyncAt}
-              fallback="Never"
-            />
+            <ConnectionTime label="Last sync" at={connection.lastSyncAt} fallback="Never" />
+          {/if}
+          {#if connection.lastPumpUploadAt}
+            <ConnectionTime label="Last upload from the pump" at={connection.lastPumpUploadAt} />
           {/if}
           {#if connection.timeZone}
             <span>
@@ -281,28 +309,55 @@
             </span>
           {/if}
         </div>
-        {#if connection.direction === ConnectionDirection.Sends && connection.status === ConnectionStatus.Stopped}
+        {#if
+          connection.direction === ConnectionDirection.Sends &&
+          connection.status === ConnectionStatus.Stopped
+        }
           <p class="text-sm text-muted-foreground">
-            No record arrived in the last {activeWithinMinutes} minutes. This
-            connection sends glucose or device status all the time. It is
-            possible that it stopped.
+            No record arrived in the last {activeWithinMinutes} minutes. This connection sends
+            glucose or device status all the time. It is possible that it stopped.
           </p>
-        {:else if connection.direction === ConnectionDirection.Sends && connection.status === ConnectionStatus.Quiet}
+        {:else if
+          connection.direction === ConnectionDirection.Fetches &&
+          connection.status === ConnectionStatus.Stopped
+        }
           <p class="text-sm text-muted-foreground">
-            No record arrived in the last {activeWithinMinutes} minutes. This
-            connection sends only records that come from time to time, such as
-            treatments. This is normal.
+            The sync works, but the source sends no glucose readings. Make sure that sharing is on
+            in the app for your sensor.
+          </p>
+        {:else if
+          connection.direction === ConnectionDirection.Fetches &&
+          connection.status === ConnectionStatus.Quiet
+        }
+          <p class="text-sm text-muted-foreground">
+            This connector has no records from the last 24 hours.
+          </p>
+        {:else if
+          connection.direction === ConnectionDirection.Sends &&
+          connection.status === ConnectionStatus.Quiet
+        }
+          <p class="text-sm text-muted-foreground">
+            No record arrived in the last {activeWithinMinutes} minutes. This connection sends only
+            records that come from time to time, such as treatments. This is normal.
           </p>
         {/if}
+        <TypesNotPermittedNote
+          types={connection.typesNotPermitted}
+          class="text-sm text-muted-foreground"
+        />
       </Dialog.Header>
 
       <div class="-mx-6 min-h-0 flex-1 space-y-6 overflow-y-auto px-6">
-        {#if (connection.status === ConnectionStatus.Error && connection.errorMessage) || connection.clientUri}
+        {#if unread && connection.connectorId}
+          <UnreadRecordsNote connectorId={connection.connectorId} {unread} canDismiss={canSetUp} />
+        {/if}
+
+        {#if connection.status === ConnectionStatus.Error || connection.clientUri}
           <div class="space-y-2">
-            {#if connection.status === ConnectionStatus.Error && connection.errorMessage}
+            {#if connection.status === ConnectionStatus.Error}
               <p class="flex items-start gap-2 text-sm text-destructive">
                 <CircleAlert class="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                {connection.errorMessage}
+                {syncReasonText(connection.errorReason, connection.sourceEnd, connection.errorRead)}
               </p>
             {/if}
             {#if connection.clientUri}
@@ -323,19 +378,23 @@
           <section class="space-y-2">
             <h3 class="text-sm font-semibold">Access</h3>
 
-            {#if revokeError}
-              <div
-                role="alert"
-                class="flex items-start gap-2 text-sm text-destructive"
-              >
+            {#if signInRequired && credentials.some((c) => canRevoke(c) || canKeep(c))}
+              <SignInGate
+                reason="Sign in again to change this access."
+                onrequest={() => (open = false)}
+              />
+            {/if}
+
+            {#if writeError}
+              <div role="alert" class="flex items-start gap-2 text-sm text-destructive">
                 <CircleAlert class="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                <p class="flex-1">{revokeError}</p>
+                <p class="flex-1">{writeError}</p>
                 <Button
                   variant="ghost"
                   size="icon-sm"
                   class="shrink-0"
                   aria-label="Dismiss"
-                  onclick={() => (revokeError = null)}
+                  onclick={() => (writeError = null)}
                 >
                   <X class="size-4" aria-hidden="true" />
                 </Button>
@@ -355,23 +414,17 @@
                         {/if}
                       </span>
                       {#if credential.isRevoked}
-                        <span
-                          class="inline-flex items-center gap-1 text-muted-foreground"
-                        >
+                        <span class="inline-flex items-center gap-1 text-muted-foreground">
                           <Ban class="size-3.5" aria-hidden="true" />
                           Revoked
                         </span>
                       {/if}
                       {#if credential.isMigrated}
-                        <Badge variant="warning">
-                          Legacy: rotate to per-device key
-                        </Badge>
+                        <Badge variant="warning">Legacy: rotate to per-device key</Badge>
                       {/if}
                     </p>
                     {#if credential.isOwn}
-                      <p
-                        class="flex flex-wrap gap-x-4 gap-y-0.5 text-sm text-muted-foreground"
-                      >
+                      <p class="flex flex-wrap gap-x-4 gap-y-0.5 text-sm text-muted-foreground">
                         <ConnectionTime label="Created" at={credential.createdAt} />
                         <ConnectionTime
                           label="Last used"
@@ -387,9 +440,7 @@
                       </p>
                       {@render permissions(credential.scopes ?? [])}
                     {:else}
-                      <p class="text-sm text-muted-foreground">
-                        Belongs to another member
-                      </p>
+                      <p class="text-sm text-muted-foreground">Belongs to another member</p>
                     {/if}
                     {#if credential.stopsAt}
                       {@const stopDate = formatMediumDate(accessEndDate(credential.stopsAt))}
@@ -423,16 +474,16 @@
                           </span>
                         </p>
                       {/if}
-                      {#if credential.canKeep && credential.grantId}
-                        {@const grantId = credential.grantId}
+                      {#if canKeep(credential)}
+                        {@const grantId = credential.grantId!}
                         <Button
                           type="button"
                           variant="outline"
                           size="sm"
-                          disabled={keepingId === grantId}
+                          disabled={signInRequired || isPending(grantId, "keep")}
                           onclick={() => handleKeep(grantId)}
                         >
-                          {#if keepingId === grantId}
+                          {#if isPending(grantId, "keep")}
                             <Loader2 class="size-3.5 animate-spin" aria-hidden="true" />
                           {/if}
                           Keep this connection
@@ -443,9 +494,11 @@
                   {#if canRevoke(credential)}
                     {@const grantId = credential.grantId!}
                     <ConfirmDialog
-                      title={connection.kind === ConnectionKind.App
-                        ? "Revoke access"
-                        : "Revoke API token"}
+                      title={
+                        connection.kind === ConnectionKind.App
+                          ? "Revoke access"
+                          : "Revoke API token"
+                      }
                       confirmLabel="Revoke"
                       destructive
                       onConfirm={() => handleRevoke(grantId)}
@@ -457,31 +510,27 @@
                           variant="outline-destructive"
                           size="sm"
                           class="shrink-0"
-                          disabled={revokingId === grantId}
+                          disabled={signInRequired || isPending(grantId, "revoke")}
                         >
-                          {#if revokingId === grantId}
-                            <Loader2
-                              class="size-3.5 animate-spin"
-                              aria-hidden="true"
-                            />
+                          {#if isPending(grantId, "revoke")}
+                            <Loader2 class="size-3.5 animate-spin" aria-hidden="true" />
                           {/if}
                           Revoke
                         </Button>
                       {/snippet}
                       {#snippet description()}
                         {#if connection.kind === ConnectionKind.App}
-                          Revoke the access of {name} to your data? To give access
-                          again, authorize the app again.
-                          {#if credential.deviceCount === 1}
-                            Nocturne also removes its 1 paired device, and the
-                            device stops receiving alerts.
-                          {:else if (credential.deviceCount ?? 0) > 1}
-                            Nocturne also removes its {credential.deviceCount} paired
-                            devices, and they stop receiving alerts.
+                          Revoke the access of {name} to your data? To give access again, authorize
+                          the app again.
+                          {#if (credential.deviceCount ?? 0) > 0}
+                            {plural(credential.deviceCount ?? 0, [
+                              "Nocturne also removes its # paired device, and the device stops receiving alerts.",
+                              "Nocturne also removes its # paired devices, and they stop receiving alerts.",
+                            ])}
                           {/if}
                         {:else}
-                          Revoke "{credential.label ?? name}"? Apps that use this
-                          token lose access immediately.
+                          Revoke "{credential.label ?? name}"? Apps that use this token lose access
+                          immediately.
                         {/if}
                       {/snippet}
                     </ConfirmDialog>
@@ -494,9 +543,7 @@
 
         {#if connection.direction !== ConnectionDirection.NoRecords}
           <section class="space-y-2">
-            <h3 class="text-sm font-semibold">
-              Records in the last {windowDays} days
-            </h3>
+            <h3 class="text-sm font-semibold">Records in the last {windowDays} days</h3>
             {#if recordCounts.length === 0}
               <p class="text-sm text-muted-foreground">No records</p>
             {:else}
@@ -517,21 +564,18 @@
                 </Collapsible.Trigger>
                 <Collapsible.Content>
                   <ul class="mt-2 divide-y border-y">
-                    {#each streams as stream (`${stream.key}|${stream.dataSource ?? ""}|${stream.device ?? ""}`)}
-                      {@const streamName = stream.device ?? stream.name ?? stream.key}
+                    {#each
+                      streams as stream (`${stream.key}|${stream.dataSource ?? ""}|${stream.device ?? ""}`)
+                    }
+                      {@const streamName = connectionStreamName(stream)}
                       <li class="flex items-start gap-3 py-3">
                         <div class="min-w-0 flex-1 space-y-0.5">
                           <p class="truncate text-sm font-medium">{streamName}</p>
                           <p class="text-sm text-muted-foreground">
-                            {@render typeCounts(
-                              Object.entries(stream.recordCounts ?? {})
-                            )}
+                            {@render typeCounts(Object.entries(stream.recordCounts ?? {}))}
                           </p>
                           <p class="text-sm text-muted-foreground">
-                            <ConnectionTime
-                              label="Last record"
-                              at={stream.lastRecordAt}
-                            />
+                            <ConnectionTime label="Last record" at={stream.lastRecordAt} />
                           </p>
                         </div>
                         {#if canManage && stream.canDelete}
@@ -584,11 +628,16 @@
                 Configure
               </Button>
             {/if}
-            {#if canSetUp && supportsManualSync && connection.direction === ConnectionDirection.Fetches && connection.status !== ConnectionStatus.Disabled}
+            {#if
+              canSetUp &&
+              supportsManualSync &&
+              connection.direction === ConnectionDirection.Fetches &&
+              connection.status !== ConnectionStatus.Disabled
+            }
               <Button
                 variant="outline"
                 size="sm"
-                disabled={quickSyncing || syncing}
+                disabled={quickSyncing || syncing || manualSyncRunning}
                 onclick={() => onQuickSync(connectorId)}
               >
                 {#if quickSyncing || syncing}
@@ -598,6 +647,9 @@
                 {/if}
                 Sync now
               </Button>
+              {#if manualSyncRunning && !quickSyncing && !syncing}
+                <SyncRunningNote />
+              {/if}
             {/if}
             {#if onConnectorDetails}
               <Button variant="outline" size="sm" onclick={onConnectorDetails}>
@@ -627,7 +679,6 @@
       title: "You cannot delete this data",
       message: "A credential of this connection is not yours, or it was removed.",
     }}
-    onDelete={(allowReimport) =>
-      deleteConnectionRecords({ grantIds, allowReimport })}
+    onDelete={(allowReimport) => deleteConnectionRecords({ grantIds, allowReimport })}
   />
 {/if}

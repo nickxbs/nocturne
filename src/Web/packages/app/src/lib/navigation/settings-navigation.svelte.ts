@@ -6,6 +6,7 @@
  */
 import type { Component } from "svelte";
 import Activity from "@lucide/svelte/icons/activity";
+import Bell from "@lucide/svelte/icons/bell";
 import Building from "@lucide/svelte/icons/building";
 import Building2 from "@lucide/svelte/icons/building-2";
 import MailPlus from "@lucide/svelte/icons/mail-plus";
@@ -37,8 +38,8 @@ export type SettingsLink = {
   strict?: boolean;
   /** Scopes of which the viewer must hold at least one to be offered the link. */
   anyScope?: readonly string[];
-  /** Not offered to the demo visitor, whom the API refuses on the page behind it. */
-  notForDemoSubject?: boolean;
+  /** Not offered to a viewer the API refuses the teams' reads. */
+  needsTeamReads?: boolean;
 };
 
 /**
@@ -60,8 +61,8 @@ export interface SettingsViewer {
   grantedScopes: readonly string[];
   /** Whether the viewer administers the platform. */
   isPlatformAdmin: boolean;
-  /** Whether the API refuses the viewer as the demo subject, as `page.data.refusedAsDemoSubject` carries it. */
-  refusedAsDemoSubject?: boolean;
+  /** Whether the viewer may read teams. Absent reads as they may. */
+  canReadTeams?: boolean;
 }
 
 function settingsGroups(): SettingsGroup[] {
@@ -69,7 +70,8 @@ function settingsGroups(): SettingsGroup[] {
     {
       id: "personal",
       title: "My settings",
-      description: "Your sign-in, your display, your teams, and your linked chat accounts.",
+      description:
+        "Your sign-in, your display, your notifications, your teams, and your linked chat accounts.",
       links: [
         {
           title: "Account",
@@ -84,16 +86,22 @@ function settingsGroups(): SettingsGroup[] {
           icon: Palette,
         },
         {
-          title: "Teams",
-          description: "The teams that you are a member of, and their managers.",
-          href: "/settings/teams",
-          icon: UsersRound,
-          notForDemoSubject: true,
+          title: "Notifications",
+          description: "The notifications that show in your bell.",
+          href: "/settings/notifications",
+          icon: Bell,
         },
         {
-          title: "Discord",
-          description: "Link your Discord account to get alerts and data in chat.",
-          href: "/settings/integrations/discord",
+          title: "Teams",
+          description: "The teams that you are a member of.",
+          href: "/settings/teams",
+          icon: UsersRound,
+          needsTeamReads: true,
+        },
+        {
+          title: "Chat accounts",
+          description: "Link a chat account to get alerts and data in Discord and other chat apps.",
+          href: "/settings/integrations/chat",
           icon: MessageCircle,
         },
       ],
@@ -140,14 +148,16 @@ function settingsGroups(): SettingsGroup[] {
         },
         {
           title: "Data quality",
-          description: "Sleep schedule, compression low detection, and data cleanup.",
+          description:
+            "Sleep schedule, compression low detection, the source of steps and heart rate, and data cleanup.",
           href: "/settings/data-quality",
           icon: ShieldCheck,
           anyScope: ["alerts.readwrite", "glucose.readwrite"],
         },
         {
           title: "Connectors & apps",
-          description: "Data sources, your connected apps and API keys, and the move from Nightscout.",
+          description:
+            "Data sources, your connected apps and API keys, and the move from Nightscout.",
           href: "/settings/connectors",
           icon: Plug,
         },
@@ -233,9 +243,9 @@ export function helpLinks(): SettingsLink[] {
 }
 
 /**
- * The groups and links the viewer is offered. A link shows when the viewer holds one of its
- * scopes, the platform group only to a platform administrator, and a group left with no links is
- * dropped. An offer is not a grant: each page's endpoints still answer on the server's terms.
+ * The groups and links the viewer is offered. A link shows when the viewer holds one of its scopes,
+ * the platform group only to a platform administrator, and a group left with no links is dropped.
+ * An offer is not a grant: each page's endpoints still answer on the server's terms.
  */
 export function visibleSettingsGroups(viewer: SettingsViewer): SettingsGroup[] {
   return settingsGroups()
@@ -244,7 +254,7 @@ export function visibleSettingsGroups(viewer: SettingsViewer): SettingsGroup[] {
       ...group,
       links: group.links.filter(
         (link) =>
-          !(link.notForDemoSubject && viewer.refusedAsDemoSubject) &&
+          !(link.needsTeamReads && viewer.canReadTeams === false) &&
           (!link.anyScope ||
             link.anyScope.some((scope) => satisfiesScope(viewer.grantedScopes, scope)))
       ),

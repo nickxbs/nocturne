@@ -1,3 +1,5 @@
+using Nocturne.Core.Models.Identity;
+
 namespace Nocturne.Core.Contracts.Multitenancy;
 
 /// <summary>
@@ -27,32 +29,41 @@ public interface IMemberInviteService
     /// validated against this set, so an invite cannot carry more access than its creator has.
     /// </param>
     /// <param name="roleIds">Roles the invite assigns; must belong to <paramref name="tenantId"/>.</param>
+    /// <param name="accessEndsAt">
+    /// When the membership the invite creates ends, in UTC; null when it does not.
+    /// </param>
     /// <param name="directPermissions">Direct permission atoms the invite assigns.</param>
     /// <param name="label">Optional label recorded on the invite and the resulting membership.</param>
     /// <param name="expiresInDays">Days until the invite expires.</param>
     /// <param name="maxUses">Optional cap on the number of acceptances.</param>
     /// <param name="limitTo24Hours">Whether the resulting membership is clamped to 24 hours of data.</param>
     /// <param name="baseUrl">
-    /// Origin the invite URL is built on. The join page is served per tenant, so this must be the
-    /// tenant's own host — the configured instance base URL is the apex, which serves a different
-    /// site in multi-tenant deployments.
+    /// Origin the invite URL is built on: the site origin the API's <c>PublicSiteOriginExtensions.PublicSiteOrigin</c> names for the request.
     /// </param>
+    /// <param name="maker"><paramref name="createdBySubjectId"/> as the member the request read; null for a caller held to no membership.</param>
+    /// <returns>
+    /// The invite, or with nothing stored, <see cref="MemberInviteCreationRefusal.MakerNotInForce"/> or
+    /// <see cref="MemberInviteCreationRefusal.MakerAccessFromTeam"/>.
+    /// </returns>
     /// <exception cref="ArgumentException">
-    /// Thrown when no roles or permissions are supplied, a role does not belong to the tenant, or
-    /// the grant exceeds <paramref name="granterPermissions"/>.
+    /// Thrown when no roles or permissions are supplied, a role does not belong to the tenant,
+    /// the grant exceeds <paramref name="granterPermissions"/>, or an invite that gives the owner role
+    /// would end.
     /// </exception>
-    Task<MemberInviteResult> CreateInviteAsync(
+    /// <exception cref="CallerAccessLoweredException"><paramref name="maker"/> holds less than the invite was judged on.</exception>
+    Task<MemberInviteOutcome> CreateInviteAsync(
         Guid tenantId,
         Guid createdBySubjectId,
         IEnumerable<string> granterPermissions,
         List<Guid> roleIds,
         DateTime? accessEndsAt,
+        string baseUrl,
+        CallerStanding? maker,
         List<string>? directPermissions = null,
         string? label = null,
         int expiresInDays = 7,
         int? maxUses = null,
-        bool limitTo24Hours = false,
-        string? baseUrl = null);
+        bool limitTo24Hours = false);
 
     /// <summary>
     /// Retrieves invite details by token, or null when no invite of <paramref name="tenantId"/>
@@ -76,6 +87,22 @@ public interface IMemberInviteService
     /// </param>
     Task<AcceptMemberInviteResult> AcceptInviteAsync(string token, Guid acceptingSubjectId, Guid tenantId);
 
+    /// <summary>
+    /// Accepts an invite for a subject that was created to enrol under <paramref name="username"/>, and
+    /// stores the username on the membership it makes, so the tenant's unique username index decides
+    /// between two enrolments that chose the same one.
+    /// </summary>
+    /// <param name="token">The opaque token from the invite URL.</param>
+    /// <param name="acceptingSubjectId">The subject joining the tenant.</param>
+    /// <param name="tenantId">As for <see cref="AcceptInviteAsync"/>.</param>
+    /// <param name="username">The normalized username the enrolment chose.</param>
+    /// <returns>
+    /// As <see cref="AcceptInviteAsync"/>, or the <see cref="AcceptMemberInviteResult.UsernameTakenCode"/>
+    /// refusal, with nothing stored, when a member of the tenant already holds the username.
+    /// </returns>
+    Task<AcceptMemberInviteResult> AcceptEnrolmentAsync(
+        string token, Guid acceptingSubjectId, Guid tenantId, string username);
+
     /// <summary>Returns all invites for the specified tenant, including usage history.</summary>
     Task<List<MemberInviteInfo>> GetInvitesForTenantAsync(Guid tenantId);
 
@@ -83,9 +110,13 @@ public interface IMemberInviteService
     Task<bool> RevokeInviteAsync(Guid inviteId, Guid tenantId);
 }
 
+/// <summary>What creating an invite did: the invite and its link, or why there is none.</summary>
+public record MemberInviteOutcome(MemberInviteResult? Invite, MemberInviteCreationRefusal? Refusal);
+
 /// <summary>
 /// Result returned when a new invite link is created via <see cref="IMemberInviteService.CreateInviteAsync"/>.
 /// </summary>
+/// <param name="Id">The invite's id, which revokes it.</param>
 /// <param name="Token">The opaque token embedded in the invite URL.</param>
 /// <param name="InviteUrl">The full URL that the invitee should visit to accept.</param>
 /// <param name="ExpiresAt">The UTC timestamp after which the invite is no longer valid.</param>
@@ -102,15 +133,30 @@ public record MemberInviteResult(
 /// <summary>
 /// Detailed view of an invite, including its current validity state and usage history.
 /// </summary>
+/// <param name="Id">The invite's id, which revokes it.</param>
+/// <param name="TenantId">The tenant the invite joins.</param>
+/// <param name="TenantName">The tenant's display name; empty when it is not known.</param>
 /// <param name="CreatedByName">The display name of the member who made the invite; empty when they have none.</param>
+/// <param name="RoleIds">The roles the invite was made with, including any deleted since.</param>
+/// <param name="DirectPermissions">Permissions the invite gives directly, beside its roles.</param>
+/// <param name="Label">The label the invite was given.</param>
+/// <param name="LimitTo24Hours">
+/// Whether the membership the invite creates reads only the last 24 hours.
+/// </param>
+/// <param name="ExpiresAt">The UTC time after which the invite can no longer be accepted.</param>
+/// <param name="MaxUses">How many times the invite can be accepted; null for no cap.</param>
+/// <param name="UseCount">How many times it has been accepted.</param>
 /// <param name="IsValid">
 /// Whether the invite can be accepted: unexpired, unrevoked, under its cap and made by a subject who is a
 /// member in force.
 /// </param>
+/// <param name="IsExpired">Whether <paramref name="ExpiresAt"/> has passed.</param>
 /// <param name="IsRevoked">
 /// Whether the invite was revoked, or its maker is no longer a member in force, so it reads as the
 /// revoked invite an accept refuses.
 /// </param>
+/// <param name="CreatedAt">When the invite was made, in UTC.</param>
+/// <param name="UsedBy">Who accepted the invite, and when.</param>
 /// <param name="RoleNames">Names of the invite's roles that still exist.</param>
 /// <param name="Permissions">
 /// What accepting the invite grants: the permissions of <paramref name="RoleNames"/> unioned with
@@ -161,6 +207,10 @@ public record MemberInviteInfo(
 /// </param>
 /// <param name="Viewer">Where the caller stands relative to the invite.</param>
 /// <param name="AccessEndsAt">When the membership the invite creates ends, in UTC; null when it does not.</param>
+/// <param name="AcknowledgesForEveryone">
+/// Whether an acknowledgement by the invitee, once they join, applies to everyone the alert reaches rather than
+/// muting it for them alone (<see cref="Nocturne.Core.Models.Authorization.MemberScopeResolver.AcknowledgesForEveryone"/>).
+/// </param>
 public record JoinInviteInfo(
     string TenantName,
     string CreatedByName,
@@ -171,7 +221,8 @@ public record JoinInviteInfo(
     bool GrantsAccess,
     bool IsViewOnlyForRecordsAndAccess,
     InviteViewer? Viewer,
-    DateTime? AccessEndsAt);
+    DateTime? AccessEndsAt,
+    bool AcknowledgesForEveryone);
 
 /// <summary>
 /// Where the caller of the join page's invite lookup stands relative to the invite.
@@ -203,4 +254,8 @@ public record AcceptMemberInviteResult(
     bool Success,
     string? ErrorCode = null,
     string? ErrorDescription = null,
-    Guid? MembershipId = null);
+    Guid? MembershipId = null)
+{
+    /// <summary>The <see cref="ErrorCode"/> of an enrolment whose username a member of the tenant holds.</summary>
+    public const string UsernameTakenCode = "username_taken";
+}

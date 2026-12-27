@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
+using Nocturne.API.Services.Auth;
 using Nocturne.API.Tests.Integration.Infrastructure;
 using Nocturne.Core.Constants;
 using Nocturne.Core.Contracts.Auth;
@@ -17,7 +18,7 @@ namespace Nocturne.API.Tests.Integration.Auth;
 /// A recovery code signs in only an active member. A deactivated one is answered as a username
 /// the tenant does not have, and keeps the code.
 /// </summary>
-[Collection(ApiIntegrationShards.Three)]
+[Collection(ApiIntegrationShards.Seven)]
 [Trait("Category", "Integration")]
 public class RecoveryCodeSignInIntegrationTests : ApiIntegrationTestBase
 {

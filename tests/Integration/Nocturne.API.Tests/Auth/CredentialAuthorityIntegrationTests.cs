@@ -23,7 +23,7 @@ namespace Nocturne.API.Tests.Integration.Auth;
 /// membership, a key cannot mint or widen keys, and only the person's own sign-in manages their
 /// credentials and sign-in factors.
 /// </summary>
-[Collection(ApiIntegrationShards.Four)]
+[Collection(ApiIntegrationShards.Six)]
 [Trait("Category", "Integration")]
 public class CredentialAuthorityIntegrationTests : ApiIntegrationTestBase
 {
@@ -124,10 +124,6 @@ public class CredentialAuthorityIntegrationTests : ApiIntegrationTestBase
     public async Task ExchangeJwt_OfAGrantWithNoScopes_IsNotASession()
     {
         var (grantId, token) = await MintGrantAsync(_ownerSession, "glucose.read");
-        using var owner = AuthTestHelpers.CreateBearerClient(Fixture, _ownerSession);
-
-        (await owner.PatchAsJsonAsync($"/api/oauth/grants/{grantId}", new { scopes = Array.Empty<string>() }))
-            .StatusCode.Should().Be(HttpStatusCode.BadRequest);
 
         // A row left with no scopes by an older release.
         await using (var conn = await OpenPostgresAsync())
@@ -204,6 +200,7 @@ public class CredentialAuthorityIntegrationTests : ApiIntegrationTestBase
     public async Task SessionRedeemedFromALoginCode_IsNotTheMembersOwnSignIn(LoginCodeIssuer issuer)
     {
         await using var conn = await OpenPostgresAsync();
+        Guid? grantId = null;
         if (issuer == LoginCodeIssuer.PlatformAdminOwner)
             await MakePlatformAdminOwnerAsync(conn, _ownerId);
 
@@ -221,11 +218,20 @@ public class CredentialAuthorityIntegrationTests : ApiIntegrationTestBase
             using var signedIn = AuthTestHelpers.CreateBearerClient(
                 Fixture, await AuthTestHelpers.IssueSessionTokenAsync(Fixture, _memberId));
             (await signedIn.GetAsync("/api/auth/direct-grants")).StatusCode.Should().Be(HttpStatusCode.OK);
-            (await signedIn.PostAsJsonAsync("/api/auth/direct-grants", new { label = "another", scopes = new[] { "*" } }))
-                .StatusCode.Should().Be(HttpStatusCode.OK);
+            var created = await signedIn.PostAsJsonAsync("/api/auth/direct-grants", new { label = "another", scopes = new[] { "*" } });
+            created.StatusCode.Should().Be(HttpStatusCode.OK);
+            grantId = JsonSerializer.Deserialize<JsonElement>(await created.Content.ReadAsStringAsync()).GetProperty("id").GetGuid();
         }
         finally
         {
+            // The grant minted to prove the member's own sign-in manages credentials is removed
+            // again: the fixture tenant is shared, and a "*" grant left behind would outlive the test.
+            if (grantId is { } id)
+            {
+                using var cleanup = AuthTestHelpers.CreateBearerClient(Fixture, _memberSession);
+                (await cleanup.DeleteAsync($"/api/auth/direct-grants/{id}")).StatusCode.Should().Be(HttpStatusCode.NoContent);
+            }
+
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = "UPDATE subjects SET is_platform_admin = false WHERE id = @id;";
             cmd.Parameters.AddWithValue("id", _ownerId);
@@ -339,11 +345,14 @@ public class CredentialAuthorityIntegrationTests : ApiIntegrationTestBase
         var handoff = await HandOffAsync(issuing, _memberId);
         using var handedOff = CookieClient(handoff);
 
+        SignInFactor primary;
+        await using (var conn = await OpenPostgresAsync())
+            primary = await AuthTestHelpers.PrimaryFactorOfAsync(conn, _memberId);
         string stepUpToken;
         using (var scope = Fixture.Services.CreateScope())
         {
             stepUpToken = await scope.ServiceProvider.GetRequiredService<ITotpService>()
-                .CreateStepUpTokenAsync(_memberId, _tenantId, admittedByInvite: false);
+                .CreateStepUpTokenAsync(_memberId, _tenantId, admittedByInvite: false, primary);
         }
 
         // The setup consumed the current step, so the sign-in uses the next one.
@@ -557,3 +566,4 @@ public class CredentialAuthorityIntegrationTests : ApiIntegrationTestBase
     private static string Sha1(string value) =>
         Convert.ToHexStringLower(SHA1.HashData(Encoding.UTF8.GetBytes(value)));
 }
+

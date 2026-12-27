@@ -6,13 +6,15 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Nocturne.Connectors.Core.Interfaces;
 using Nocturne.Connectors.Core.Models;
+using Nocturne.Connectors.Core.Services;
 using Nocturne.Connectors.Nightscout.Configurations;
 using Nocturne.Connectors.Nightscout.Services;
 using Nocturne.Core.Constants;
+using Nocturne.Core.Models.Connectors;
 using Nocturne.Infrastructure.Outbound;
 using Xunit;
 using Nocturne.Tests.Shared.Connectors;
-using Nocturne.Tests.Shared.Mocks;
+using Nocturne.Tests.Shared.Infrastructure;
 
 namespace Nocturne.Connectors.Nightscout.Tests.Services;
 
@@ -37,6 +39,7 @@ public class NightscoutAuthFailureTests
         var result = await service.SyncDataAsync(NewConfig(), CancellationToken.None);
 
         result.Success.Should().BeFalse();
+        result.Reason.Should().Be(ConnectorSyncReason.SignInUnavailable);
         result.Message.Should().Be(NightscoutMessages.Unreachable);
         result.Errors.Should().ContainSingle().Which.Should().Be(NightscoutMessages.Unreachable);
     }
@@ -61,14 +64,17 @@ public class NightscoutAuthFailureTests
     ///     The outbound guard already names what the person who supplied the URL has to fix. It
     ///     says more than "unreachable" can, so its wording is passed on as it stands.
     /// </summary>
-    [Fact]
-    public async Task BackgroundSync_WhenTheRequestIsRefusedBeforeItLeaves_PassesThatWordingOn()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BackgroundSync_WhenTheRequestIsRefusedBeforeItLeaves_PassesThatWordingOn(bool isFinal)
     {
         const string refusal = "The host in your Nightscout URL could not be found.";
-        var service = NewService(new FakeHttpHandler(_ => throw new OutboundRefusedException(refusal)));
+        var service = NewService(new FakeHttpHandler(_ => throw new OutboundRefusedException(refusal, isFinal)));
 
         var result = await service.SyncDataAsync(NewConfig(), CancellationToken.None);
 
+        result.Reason.Should().Be(ConnectorSyncReason.RequestRefused);
         result.Message.Should().Be(refusal);
         result.Errors.Should().ContainSingle().Which.Should().Be(refusal);
     }
@@ -112,6 +118,7 @@ public class NightscoutAuthFailureTests
         var result = await service.SyncDataAsync(NewConfig(), CancellationToken.None);
 
         result.Success.Should().BeFalse();
+        result.Reason.Should().Be(ConnectorSyncReason.SignInSecretRefused);
         result.Message.Should().Be(NightscoutMessages.ApiSecretRejected);
         result.Errors.Should().ContainSingle().Which.Should().Be(NightscoutMessages.ApiSecretRejected);
         result.Message.Should().NotContain("blank",
@@ -130,6 +137,7 @@ public class NightscoutAuthFailureTests
         var result = await service.SyncDataAsync(NewConfig(), CancellationToken.None);
 
         result.Success.Should().BeFalse();
+        result.Reason.Should().Be(ConnectorSyncReason.SignInBlocked);
         result.Message.Should().StartWith(RefusedMessage);
         result.Message.Should().Contain("firewall");
         result.Message.Should().NotContain("secret");
@@ -148,6 +156,7 @@ public class NightscoutAuthFailureTests
         var result = await service.SyncDataAsync(NewConfig(), CancellationToken.None);
 
         result.Success.Should().BeFalse();
+        result.Reason.Should().Be(ConnectorSyncReason.SignInUnavailable);
         result.Message.Should().StartWith(ServerErrorMessage);
         result.Message.Should().Contain("try again");
         result.Message.Should().NotContain("secret");
@@ -165,6 +174,7 @@ public class NightscoutAuthFailureTests
         var result = await service.SyncDataAsync(NewConfig(), CancellationToken.None);
 
         result.Success.Should().BeFalse();
+        result.Reason.Should().Be(ConnectorSyncReason.SignInWrongAddress);
         result.Message.Should().StartWith(NotNightscoutMessage);
         result.Message.Should().NotContain("secret");
     }
@@ -184,6 +194,7 @@ public class NightscoutAuthFailureTests
             CancellationToken.None);
 
         result.Success.Should().BeFalse();
+        result.Reason.Should().Be(ConnectorSyncReason.SignInSecretRefused);
         result.Message.Should().Be(NightscoutMessages.ApiSecretMissing);
         result.Message.Should().NotContain("rejected");
     }
@@ -208,8 +219,95 @@ public class NightscoutAuthFailureTests
 
         var result = await service.SyncDataAsync(NewConfig(), CancellationToken.None);
 
+        result.Reason.Should().Be(ConnectorSyncReason.SignInBlocked);
         result.Message.Should().Contain("firewall");
         result.Message.Should().NotContain("API secret");
+    }
+
+    /// <summary>The last two are the site's own error, passed on by the proxy in front of it.</summary>
+    [Theory]
+    [InlineData("server", "nginx", "<html>502 Bad Gateway</html>", "text/html")]
+    [InlineData("cf-ray", "abc123", "{}", "application/json")]
+    [InlineData("server", "cloudflare", "{}", "application/json")]
+    public async Task BackgroundSync_WhenAProxyReportsTheSiteDown_DoesNotBlameAFirewall(
+        string header, string value, string body, string mediaType)
+    {
+        var service = NewService(Answering(HttpStatusCode.BadGateway, header, value, body, mediaType));
+
+        var result = await service.SyncDataAsync(NewConfig(), CancellationToken.None);
+
+        result.Reason.Should().Be(ConnectorSyncReason.SignInUnavailable);
+        result.Message.Should().NotContain("firewall");
+    }
+
+    private static FakeHttpHandler Answering(HttpStatusCode status, string header, string value, string body, string mediaType) =>
+        new(_ =>
+        {
+            var response = new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, mediaType) };
+            response.Headers.Add(header, value);
+            return response;
+        });
+
+    private static HttpResponseMessage FromCloudflare(HttpStatusCode status, string body, bool mitigated = false)
+    {
+        var response = new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "text/html") };
+        response.Headers.Add("server", "cloudflare");
+        response.Headers.Add("cf-ray", "abc123");
+        if (mitigated)
+            response.Headers.Add("cf-mitigated", "challenge");
+        return response;
+    }
+
+    /// <summary>Cloudflare can add its detection script to any page it serves, so the script does not make one a challenge.</summary>
+    [Theory]
+    [InlineData(500, false)]
+    [InlineData(502, false)]
+    [InlineData(503, false)]
+    [InlineData(520, false)]
+    [InlineData(521, true)]
+    [InlineData(522, true)]
+    [InlineData(523, true)]
+    [InlineData(524, true)]
+    [InlineData(525, false)]
+    [InlineData(530, true)]
+    public async Task An_error_page_of_Cloudflare_is_an_outage(int status, bool neverAnswered)
+    {
+        var service = NewService(new FakeHttpHandler(_ => FromCloudflare(
+            (HttpStatusCode)status, "<html>Error<script src='/cdn-cgi/challenge-platform/scripts/jsd/main.js'></script></html>")));
+
+        var result = await service.SyncDataAsync(NewConfig(), CancellationToken.None);
+
+        result.Reason.Should().Be(ConnectorSyncReason.SignInUnavailable);
+        if (neverAnswered)
+            result.Message.Should().Be(NightscoutMessages.Unreachable);
+        else
+            result.Message.Should().Contain($"({status})").And.Contain("try again");
+    }
+
+    [Fact]
+    public async Task A_page_that_is_not_found_behind_Cloudflare_is_a_wrong_address()
+    {
+        var service = NewService(new FakeHttpHandler(_ => FromCloudflare(HttpStatusCode.NotFound, "<html>Cannot GET</html>")));
+
+        var result = await service.SyncDataAsync(NewConfig(), CancellationToken.None);
+
+        result.Reason.Should().Be(ConnectorSyncReason.SignInWrongAddress);
+        result.Message.Should().Be(NightscoutMessages.NotNightscout);
+    }
+
+    [Theory]
+    [InlineData(403, "<html>Sorry, you have been blocked</html>", false)]
+    [InlineData(429, "<html>You are being rate limited</html>", false)]
+    [InlineData(503, "<html><script>window._cf_chl_opt={}</script></html>", false)]
+    [InlineData(503, "<html></html>", true)]
+    public async Task A_challenge_or_a_block_of_Cloudflare_is_a_firewall(int status, string body, bool mitigated)
+    {
+        var service = NewService(new FakeHttpHandler(_ => FromCloudflare((HttpStatusCode)status, body, mitigated)));
+
+        var result = await service.SyncDataAsync(NewConfig(), CancellationToken.None);
+
+        result.Reason.Should().Be(ConnectorSyncReason.SignInBlocked);
+        result.Message.Should().Contain("firewall");
     }
 
     /// <summary>
@@ -224,6 +322,7 @@ public class NightscoutAuthFailureTests
 
         var result = await service.SyncDataAsync(NewConfig(), CancellationToken.None);
 
+        result.Reason.Should().Be(ConnectorSyncReason.SignInUnavailable);
         result.Message.Should().Be(NightscoutMessages.CheckFailed);
         result.Errors.Should().ContainSingle().Which.Should().NotContain("Collection was modified");
     }
@@ -245,8 +344,9 @@ public class NightscoutAuthFailureTests
             NullLogger<NightscoutConnectorService>.Instance,
             Mock.Of<IRetryDelayStrategy>(),
             registration.Object,
-            new NightscoutLookups(),
-            MockTenantAccessor.Create().Object,
+            new RecordLookups(),
+            SettableTenantAccessor.Resolved(),
+            TimeProvider.System,
             Mock.Of<IConnectorPublisher>());
     }
 

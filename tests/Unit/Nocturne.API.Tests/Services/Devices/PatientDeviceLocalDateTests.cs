@@ -10,7 +10,7 @@ using Nocturne.Core.Contracts.V4.Repositories;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Timezones;
 using Nocturne.Core.Models.V4;
-using Nocturne.Tests.Shared.Mocks;
+using Nocturne.Tests.Shared.Infrastructure;
 using Xunit;
 
 namespace Nocturne.API.Tests.Services.Devices;
@@ -67,6 +67,15 @@ public class PatientDeviceLocalDateTests
     }
 
     [Fact]
+    public async Task AnOffsetNoPlaceHas_CountsAsNone()
+    {
+        var deviceDates = DeviceDateClockDoubles.Timeline(Adelaide);
+
+        (await StampAsync(deviceDates, FirstHoursOfTheNewDay, utcOffset: 34200)).Should().Be(_incoming.Id);
+        (await StampAsync(deviceDates, FirstHoursOfTheNewDay, utcOffset: 0)).Should().Be(_outgoing.Id);
+    }
+
+    [Fact]
     public async Task ATimelineEntry_PlacesTheDatesItCovers_AndTheProfileZoneTheRest()
     {
         var deviceDates = DeviceDateClockDoubles.Resolver(
@@ -79,6 +88,22 @@ public class PatientDeviceLocalDateTests
         var windows = await MetricsWindowsAsync(deviceDates);
         windows[_incoming.Id].Start.Should().Be(new DateTime(2026, 6, 10, 14, 30, 0, DateTimeKind.Utc), "the trip puts 11 June in Adelaide");
         windows[_outgoing.Id].Start.Should().Be(new DateTime(2026, 5, 31, 23, 0, 0, DateTimeKind.Utc), "1 June predates the trip, so London");
+    }
+
+    [Theory]
+    [InlineData(Adelaide)]
+    [InlineData("America/Los_Angeles")]
+    public async Task TheFirstAndTheLastDayADateCanHold_BoundNoWindow(string zone)
+    {
+        var always = Cgm(DateOnly.MinValue, DateOnly.MaxValue);
+        _patientDevices
+            .Setup(r => r.GetByDateRangeAsync(It.IsAny<DateTime>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([always]);
+
+        var window = (await MetricsWindowsAsync(DeviceDateClockDoubles.Timeline(zone)))[always.Id];
+
+        window.Start.Should().BeNull();
+        window.End.Should().BeNull();
     }
 
     [Theory]
@@ -133,13 +158,13 @@ public class PatientDeviceLocalDateTests
     }
 
     private async Task<Guid?> ResolveAsync(DeviceDateClockResolver deviceDates, DateTime reading) =>
-        (await new DeviceService(Mock.Of<IDeviceRepository>(), _patientDevices.Object, MockTenantAccessor.Create().Object, deviceDates)
+        (await new DeviceService(Mock.Of<IDeviceRepository>(), _patientDevices.Object, SettableTenantAccessor.Resolved(), deviceDates)
             .GetPatientDeviceLinksAsync([_deviceId]))
             .Resolve(_deviceId, new DateTimeOffset(reading).ToUnixTimeMilliseconds());
 
-    private async Task<Guid?> StampAsync(DeviceDateClockResolver deviceDates, DateTime reading)
+    private async Task<Guid?> StampAsync(DeviceDateClockResolver deviceDates, DateTime reading, int? utcOffset = null)
     {
-        var record = new SensorGlucose { Mgdl = 120, Timestamp = reading };
+        var record = new SensorGlucose { Mgdl = 120, Timestamp = reading, UtcOffset = utcOffset };
         await new PatientDeviceStamper(_patientDevices.Object, deviceDates, NullLogger<PatientDeviceStamper>.Instance)
             .StampAsync([record], [DeviceCategory.CGM], batchSource: null);
         return record.PatientDeviceId;
@@ -177,12 +202,11 @@ public class PatientDeviceLocalDateTests
             Mock.Of<ITempBasalRepository>(),
             Mock.Of<IDeviceEventRepository>(),
             Mock.Of<ISensorGlucoseRepository>(),
-            Mock.Of<ITargetRangeScheduleRepository>(),
-            Mock.Of<IActiveProfileResolver>(),
+            Mock.Of<ITargetRangeResolver>(),
             statistics.Object,
             aid.Object,
             deviceDates,
-            TimeProvider.System).ReadAsync(
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AidSystemMetricsReader>.Instance).ReadAsync(
                 from ?? new DateTime(2026, 5, 25, 0, 0, 0, DateTimeKind.Utc),
                 to ?? new DateTime(2026, 6, 20, 0, 0, 0, DateTimeKind.Utc),
                 CancellationToken.None);

@@ -2,7 +2,7 @@ using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
-using Nocturne.Connectors.Nightscout.Services;
+using Nocturne.Connectors.Core.Utilities;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Migrations;
 using Nocturne.Tests.Shared.Infrastructure;
@@ -62,10 +62,7 @@ public class ShowNightscoutSourcesByHostFixture : IAsyncLifetime
         var database = await SharedPostgres.CreateDatabaseAtMigrationAsync(PriorMigration, "show_nightscout_sources");
         _migrator = database.MigratorConnectionString;
 
-        await ExecuteAsync($"""
-            INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-            VALUES ('{Tenant}', 'show-{Tenant:N}', 'show', true, now(), now());
-            """);
+        await NpgsqlTestCommands.SeedTenantAsync(_migrator, Tenant, $"show-{Tenant:N}", "show");
 
         foreach (var (id, mode, url, description) in new[]
                  {
@@ -164,7 +161,7 @@ public class ShowNightscoutSourcesByHostTests(ShowNightscoutSourcesByHostFixture
     [InlineData(@"https://ns.backslash.example\s3cr3t")]
     public void A_rewritten_source_reads_as_the_import_now_stores_it(string url)
     {
-        fixture.Sources.Select(s => s.Url).Should().Contain(NightscoutAddress.Shown(url));
+        fixture.Sources.Select(s => s.Url).Should().Contain(ConnectorAddress.Shown(url));
     }
 
     [Fact]

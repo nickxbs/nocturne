@@ -21,6 +21,7 @@ use proptest::test_runner::TestRunner;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use nocturne_alerts_core::clock_anomaly::ClockAnchor;
 use nocturne_alerts_core::context::SensorContext;
 use nocturne_alerts_core::engine::{EngineState, Rule, WireRule, evaluate_rule};
 use nocturne_alerts_core::enums::WireEnum;
@@ -28,6 +29,7 @@ use nocturne_alerts_core::excursion::{
     CloseReason, HOLD_BOUND, TrackerState, TrackerStateKind, TransitionType,
 };
 use nocturne_alerts_core::facts::ContextFact;
+use nocturne_alerts_core::model::{CURRENT_SCHEMA, SCHEMA_VERSION};
 use nocturne_alerts_core::truth::Truth;
 use nocturne_alerts_core::unknown::UnknownReason;
 
@@ -37,7 +39,9 @@ fn base() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 1, 5, 12, 0, 0).unwrap()
 }
 
-fn rule(condition_type: &str, params: Value) -> Rule {
+/// A rule whose body `params` names schema 2 (engine-semantics.md §1.2).
+fn rule(condition_type: &str, mut params: Value) -> Rule {
+    params[SCHEMA_VERSION] = json!(CURRENT_SCHEMA);
     let wire: WireRule = serde_json::from_value(json!({
         "id": RULE_ID,
         "condition_type": condition_type,
@@ -374,7 +378,7 @@ proptest! {
     /// closed by the bound only after 24 hours of unbroken hold.
     #[test]
     fn a_hold_starts_ends_and_reaches_its_bound_as_the_model_says(steps in steps()) {
-        let rule = rule("threshold", json!({"direction": "below", "value": 70}));
+        let rule = rule("threshold", json!({"operator": "<", "value": 70}));
         let mut state = EngineState::new();
         let mut now = base();
         let mut hold: Option<DateTime<Utc>> = None;
@@ -416,7 +420,7 @@ proptest! {
 /// are about half.
 #[test]
 fn the_hold_property_reaches_reports_and_closes() {
-    let rule = rule("threshold", json!({"direction": "below", "value": 70}));
+    let rule = rule("threshold", json!({"operator": "<", "value": 70}));
     let (mut reporting, mut twice, mut closing) = (0, 0, 0);
     for steps in sample(&steps(), 256) {
         let mut state = EngineState::new();
@@ -444,15 +448,8 @@ fn the_hold_property_reaches_reports_and_closes() {
 // A stored hold this engine cannot have written (engine-semantics.md §6.4)
 // ---------------------------------------------------------------------------
 
-fn low_rule(hysteresis_minutes: i32) -> Rule {
-    let wire: WireRule = serde_json::from_value(json!({
-        "id": RULE_ID,
-        "condition_type": "threshold",
-        "condition_params": {"direction": "below", "value": 70},
-        "hysteresis_minutes": hysteresis_minutes,
-    }))
-    .unwrap();
-    Rule::try_from(wire).unwrap()
+fn low_rule() -> Rule {
+    rule("threshold", json!({"operator": "<", "value": 70}))
 }
 
 fn restored(state: TrackerState) -> EngineState {
@@ -467,7 +464,7 @@ fn restored(state: TrackerState) -> EngineState {
 #[test]
 fn an_alert_opened_after_a_stale_hold_waits_its_own_24_hours() {
     let t0 = base();
-    let rule = low_rule(15);
+    let rule = low_rule();
     let mut state = restored(TrackerState {
         state: TrackerStateKind::Active,
         active_excursion: Some(1),
@@ -476,6 +473,7 @@ fn an_alert_opened_after_a_stale_hold_waits_its_own_24_hours() {
         hysteresis_started_at: None,
         awaiting_rearm: false,
         held_since: Some(t0),
+        lifecycle: Default::default(),
     });
     let stops = t0 + TimeDelta::days(3);
     let held = |state: &mut EngineState, at| {
@@ -510,10 +508,11 @@ fn a_hold_written_over_before_its_bound_restarts() {
         hysteresis_started_at: None,
         awaiting_rearm: false,
         held_since: Some(t0),
+        lifecycle: Default::default(),
     });
     let at = t0 + TimeDelta::hours(30);
     let e = evaluate_rule(
-        &low_rule(0),
+        &low_rule(),
         &SensorContext::default(),
         at,
         &mut state,
@@ -523,6 +522,313 @@ fn a_hold_written_over_before_its_bound_restarts() {
     .unwrap();
     assert!(!e.held_too_long);
     assert_eq!(e.tracker.and_then(|t| t.held_since), Some(at));
+}
+
+/// The host's clock went back 30 minutes after a decision, then the data
+/// stopped. The stored decision is ahead of every held evaluation until
+/// `t0 + 30m`, and must not restart the hold at each one.
+#[test]
+fn a_decision_ahead_of_the_clock_starts_the_hold_once_and_is_reported() {
+    let t0 = base();
+    let rule = low_rule();
+    let mut state = restored(TrackerState {
+        state: TrackerStateKind::Active,
+        active_excursion: Some(1),
+        last_excursion: 1,
+        updated_at: t0 + TimeDelta::minutes(30),
+        hysteresis_started_at: None,
+        awaiting_rearm: false,
+        held_since: None,
+        lifecycle: Default::default(),
+    });
+    let held = |state: &mut EngineState, at| {
+        evaluate_rule(&rule, &SensorContext::default(), at, state, false)
+            .evaluation
+            .unwrap()
+    };
+    let updated_ahead = |e: &nocturne_alerts_core::engine::Evaluation| {
+        e.clock_anomaly
+            .iter()
+            .find(|&(anchor, _)| anchor == ClockAnchor::UpdatedAt)
+            .map(|(_, by)| by)
+    };
+
+    let first = held(&mut state, t0);
+    assert_eq!(updated_ahead(&first), Some(TimeDelta::minutes(30)));
+    let tracker = first.tracker.unwrap();
+    assert_eq!(tracker.held_since, Some(t0));
+    assert_eq!(tracker.updated_at, t0);
+
+    for at in [t0 + TimeDelta::minutes(5), t0 + TimeDelta::minutes(40)] {
+        let e = held(&mut state, at);
+        assert_eq!(updated_ahead(&e), None);
+        assert!(!e.held_too_long);
+        assert_eq!(e.tracker.and_then(|t| t.held_since), Some(t0));
+    }
+
+    let bound = held(&mut state, t0 + HOLD_BOUND);
+    assert!(bound.held_too_long);
+    assert_eq!(bound.transition.kind, TransitionType::HysteresisStarted);
+
+    let closed = held(&mut state, t0 + HOLD_BOUND + TimeDelta::minutes(1));
+    assert_eq!(closed.transition.kind, TransitionType::ExcursionClosed);
+    assert_eq!(closed.transition.close_reason, Some(CloseReason::HoldBound));
+}
+
+/// Within the tolerance a decision ahead of the clock is not reported, and the
+/// hold it starts still counts once.
+#[test]
+fn a_decision_ahead_within_the_tolerance_starts_the_hold_once_unreported() {
+    let t0 = base();
+    let rule = low_rule();
+    let mut state = restored(TrackerState {
+        state: TrackerStateKind::Active,
+        active_excursion: Some(1),
+        last_excursion: 1,
+        updated_at: t0 + TimeDelta::minutes(3),
+        hysteresis_started_at: None,
+        awaiting_rearm: false,
+        held_since: None,
+        lifecycle: Default::default(),
+    });
+    for at in [t0, t0 + TimeDelta::minutes(1)] {
+        let e = evaluate_rule(&rule, &SensorContext::default(), at, &mut state, false)
+            .evaluation
+            .unwrap();
+        assert!(e.clock_anomaly.is_empty(), "{at}");
+        assert_eq!(e.tracker.and_then(|t| t.held_since), Some(t0), "{at}");
+    }
+}
+
+/// Two pump modes, and an override that the auto-resolve tree reads, start ahead
+/// of the clock: each fact is reported once, by its furthest instant, wherever in the
+/// rule it is read.
+#[test]
+fn every_anchor_ahead_is_reported_by_its_furthest_instant() {
+    let t0 = base();
+    let mode = |mode: &str| {
+        json!({ "type": "pump_state",
+            "pump_state": { "mode": mode, "is_active": true, "for_minutes": 30 } })
+    };
+    let wire: WireRule = serde_json::from_value(json!({
+        "id": RULE_ID,
+        "condition_type": "composite",
+        "condition_params": { SCHEMA_VERSION: CURRENT_SCHEMA, "operator": "or",
+            "conditions": [mode("Sleep"), mode("Exercise"),
+                { "type": "threshold", "threshold": { "operator": "<", "value": 70 } }] },
+        "auto_resolve_enabled": true,
+        "auto_resolve_params": { SCHEMA_VERSION: CURRENT_SCHEMA, "type": "override_active",
+            "override_active": { "is_active": true, "for_minutes": 30 } },
+    }))
+    .unwrap();
+    let rule = Rule::try_from(wire).unwrap();
+    let ahead = |minutes| t0 + TimeDelta::minutes(minutes);
+    for (sleep, exercise) in [(20, 45), (45, 20)] {
+        let ctx: SensorContext = serde_json::from_value(json!({
+            "latest_value": 60,
+            "latest_timestamp": t0,
+            "active_pump_modes": [
+                { "mode": "Sleep", "started_at": ahead(sleep) },
+                { "mode": "Exercise", "started_at": ahead(exercise) },
+            ],
+            "active_override": { "started_at": ahead(10) },
+        }))
+        .unwrap();
+        let e = evaluate_rule(&rule, &ctx, t0, &mut EngineState::new(), false)
+            .evaluation
+            .unwrap();
+        assert_eq!(
+            e.clock_anomaly.iter().collect::<Vec<_>>(),
+            [
+                (ClockAnchor::ActiveOverride, TimeDelta::minutes(10)),
+                (ClockAnchor::ActivePumpModes, TimeDelta::minutes(45)),
+            ]
+        );
+    }
+}
+
+/// A hold that began ahead of the clock is reported, and reaches no bound.
+#[test]
+fn a_hold_ahead_of_the_clock_is_reported() {
+    let t0 = base();
+    let since = t0 + TimeDelta::minutes(30);
+    let mut state = restored(TrackerState {
+        state: TrackerStateKind::Active,
+        active_excursion: Some(1),
+        last_excursion: 1,
+        updated_at: since,
+        hysteresis_started_at: None,
+        awaiting_rearm: false,
+        held_since: Some(since),
+        lifecycle: Default::default(),
+    });
+    let e = evaluate_rule(
+        &low_rule(),
+        &SensorContext::default(),
+        t0,
+        &mut state,
+        false,
+    )
+    .evaluation
+    .unwrap();
+    assert!(!e.held_too_long);
+    assert!(
+        e.clock_anomaly
+            .iter()
+            .any(|a| a == (ClockAnchor::HeldSince, TimeDelta::minutes(30)))
+    );
+}
+
+/// Suspended since 11:45, first told at 12:20 after a held evaluation at
+/// 12:00: nothing said that it was not suspended, so the run is 35 minutes old.
+#[test]
+fn a_run_that_only_a_hold_preceded_starts_where_its_fact_did() {
+    let suspended_for = |minutes: i64| {
+        json!({ "type": "sustained", "sustained": { "minutes": minutes,
+            "child": { "type": "pump_suspended", "pump_suspended": { "is_active": true } } } })
+    };
+    let ctx = |iob: i64, since: Option<i64>| -> SensorContext {
+        serde_json::from_value(json!({
+            "iob_units": iob,
+            "has_ever_pump_snapshot": since.is_some(),
+            "active_pump_suspension":
+                since.map(|m| json!({ "started_at": base() + TimeDelta::minutes(m) })),
+        }))
+        .unwrap()
+    };
+    let opened = |rule: &Rule, held: &SensorContext, told: &SensorContext| {
+        let mut state = EngineState::new();
+        let first = evaluate_rule(rule, held, base(), &mut state, false)
+            .evaluation
+            .unwrap();
+        assert!(first.root.is_unknown());
+        let now = base() + TimeDelta::minutes(20);
+        let e = evaluate_rule(rule, told, now, &mut state, false)
+            .evaluation
+            .unwrap();
+        e.transition.kind == TransitionType::ExcursionOpened
+    };
+    let mut body = suspended_for(30);
+    let enabled = |mut rule: Rule| {
+        rule.enabled_at = Some(base() - TimeDelta::hours(1));
+        rule
+    };
+    let alone = enabled(rule("sustained", body["sustained"].take()));
+    assert!(opened(&alone, &ctx(1, None), &ctx(1, Some(-15))));
+
+    // A sibling run was seen not true at 12:00, so the rule had been judged, and
+    // the run of the suspension starts now, at 12:20.
+    let beside = enabled(rule(
+        "composite",
+        json!({ "operator": "or", "conditions": [
+            { "type": "sustained", "sustained": { "minutes": 30,
+                "child": { "type": "iob", "iob": { "operator": ">", "value": 5 } } } },
+            suspended_for(30),
+        ] }),
+    ));
+    assert!(!opened(&beside, &ctx(1, None), &ctx(1, Some(-15))));
+}
+
+/// Another rule's alert fires since 11:45, and this rule, which could not read
+/// it at 12:00, first sees it at 12:20: its own 30 minutes run from then, not
+/// from the other alert's trigger.
+#[test]
+fn a_run_over_another_alert_starts_where_this_rule_first_saw_it() {
+    let parent = "00000000-0000-0000-0000-0000000000aa";
+    let mut rule = rule(
+        "sustained",
+        json!({ "minutes": 30, "child": { "type": "alert_state",
+            "alert_state": { "alert_id": parent, "state": "firing", "for_minutes": 10 } } }),
+    );
+    rule.enabled_at = Some(base() - TimeDelta::hours(1));
+    let firing: SensorContext = serde_json::from_value(json!({
+        "active_alerts": [{ "alert_id": parent, "state": "firing",
+            "triggered_at": base() - TimeDelta::minutes(15) }],
+    }))
+    .unwrap();
+    let unread: SensorContext =
+        serde_json::from_value(json!({ "active_alerts_unknown": true })).unwrap();
+
+    let mut state = EngineState::new();
+    let mut opened = |ctx: &SensorContext, minutes: i64| {
+        let e = evaluate_rule(
+            &rule,
+            ctx,
+            base() + TimeDelta::minutes(minutes),
+            &mut state,
+            false,
+        )
+        .evaluation
+        .unwrap();
+        e.transition.kind == TransitionType::ExcursionOpened
+    };
+    assert!(!opened(&unread, 0));
+    assert!(!opened(&firing, 20));
+    assert!(!opened(&firing, 49));
+    assert!(opened(&firing, 50));
+}
+
+/// The rule is reported blind 24 hours after it went blind, whatever closed its
+/// excursion in between.
+#[test]
+fn a_close_during_a_hold_does_not_restart_it() {
+    let t0 = base();
+    let rule = low_rule();
+    let mut state = restored(TrackerState {
+        state: TrackerStateKind::Active,
+        active_excursion: Some(1),
+        last_excursion: 1,
+        updated_at: t0,
+        hysteresis_started_at: None,
+        awaiting_rearm: false,
+        held_since: Some(t0),
+        lifecycle: Default::default(),
+    });
+    let _ = state
+        .tracker
+        .force_close(RULE_ID, CloseReason::Manual, t0 + TimeDelta::hours(6));
+    let mut held = |after: TimeDelta| {
+        evaluate_rule(
+            &rule,
+            &SensorContext::default(),
+            t0 + after,
+            &mut state,
+            false,
+        )
+        .evaluation
+        .unwrap()
+        .held_too_long
+    };
+    assert!(!held(TimeDelta::hours(7)));
+    assert!(held(HOLD_BOUND));
+}
+
+/// An auto-resolved rule waits for its re-arm through a hold of any length,
+/// so the same standing condition is not a new alert after it.
+#[test]
+fn a_hold_past_its_bound_keeps_a_rule_waiting_for_its_rearm() {
+    let t0 = base();
+    let mut state = restored(TrackerState {
+        state: TrackerStateKind::Idle,
+        active_excursion: None,
+        last_excursion: 1,
+        updated_at: t0,
+        hysteresis_started_at: None,
+        awaiting_rearm: true,
+        held_since: Some(t0),
+        lifecycle: Default::default(),
+    });
+    let e = evaluate_rule(
+        &low_rule(),
+        &SensorContext::default(),
+        t0 + HOLD_BOUND,
+        &mut state,
+        false,
+    )
+    .evaluation
+    .unwrap();
+    assert!(e.held_too_long);
+    assert!(e.tracker.unwrap().awaiting_rearm);
 }
 
 /// A stored state an older engine wrote after a hold began: `updated_at`
@@ -548,6 +854,7 @@ fn older_engine_state() -> impl Strategy<Value = TrackerState> {
             hysteresis_started_at: (kind == TrackerStateKind::Hysteresis).then_some(updated_at),
             awaiting_rearm: false,
             held_since: Some(held_since),
+            lifecycle: Default::default(),
         }
     })
 }
@@ -559,10 +866,9 @@ proptest! {
     #[test]
     fn a_stale_stored_hold_never_closes_an_alert_early(
         stored in older_engine_state(),
-        hysteresis_minutes in 0i32..=30,
         steps in steps(),
     ) {
-        let rule = low_rule(hysteresis_minutes);
+        let rule = low_rule();
         let mut state = restored(stored);
         let mut now = base();
         let mut held_from: Option<DateTime<Utc>> = None;

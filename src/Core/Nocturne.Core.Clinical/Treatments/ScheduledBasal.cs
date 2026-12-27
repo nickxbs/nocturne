@@ -14,7 +14,8 @@ public readonly record struct ScaleFactorInterval(long Start, long End, double F
 /// (<see cref="NetInsulinAboveSchedule"/>) and net basal IOB alike. Under a temp basal that carries a
 /// <see cref="TempBasal.ScheduledRate"/> it is that rate, which is what the device measured the temp
 /// against. Elsewhere it is the profile's rate, scaled by the override with an insulin-needs scale
-/// factor in force; where overrides overlap, the one that started last is in force.
+/// factor in force; where overrides overlap, the one that started last is in force. Outside the
+/// profile there is no scheduled rate (<see cref="Nocturne.Core.Contracts.Profiles.Resolvers.IBasalSegmentService"/>).
 /// </summary>
 public sealed class ScheduledBasal
 {
@@ -22,6 +23,7 @@ public sealed class ScheduledBasal
     private readonly StepTimeline<double> _factors;
 
     /// <param name="profile">The profile's scheduled rate, non-overlapping.</param>
+    /// <param name="overrides">The scale factor each override applies while it is in force.</param>
     public ScheduledBasal(IEnumerable<BasalSegment> profile, IEnumerable<ScaleFactorInterval> overrides)
     {
         _profile = [.. profile.Where(s => s.EndMills > s.StartMills).OrderBy(s => s.StartMills)];
@@ -29,25 +31,38 @@ public sealed class ScheduledBasal
             overrides.Select(o => new Step<double>(o.Start, o.End, o.Factor)));
     }
 
-    /// <summary>The rate under <paramref name="temp"/> at <paramref name="mills"/>.</summary>
-    public double Under(TempBasal temp, long mills) => temp.ScheduledRate ?? At(mills);
+    /// <summary>The rate under <paramref name="temp"/> at <paramref name="mills"/>, or null where there is none.</summary>
+    public double? Under(TempBasal temp, long mills) => Measured(temp) ?? At(mills);
 
     /// <summary>
-    /// The rate at <paramref name="mills"/> where no temp basal reports one. Outside the profile it is
-    /// <see cref="TherapySnapshot.DefaultBasalRate"/>, as the profile resolvers fall back to.
+    /// The one rate the whole of <paramref name="temp"/> is measured against: its own, or for an extended bolus that
+    /// reports none the rate at its start, since it runs at that rate plus the bolus until it ends.
     /// </summary>
-    public double At(long mills)
+    private double? Measured(TempBasal temp) =>
+        temp.ScheduledRate ?? (IsMeasuredAtItsStart(temp) ? At(temp.RecordStartMills) : null);
+
+    private static bool IsMeasuredAtItsStart(TempBasal temp) =>
+        temp.ScheduledRate is null && temp.Origin == TempBasalOrigin.ExtendedBolus;
+
+    /// <summary>
+    /// Where the profile and the overrides must be read from to measure <paramref name="temps"/> from
+    /// <paramref name="start"/> on: earlier than it when an extended bolus that is measured at its own start began before.
+    /// </summary>
+    public static long ReadStart(IEnumerable<TempBasal> temps, long start) =>
+        temps.Where(IsMeasuredAtItsStart).Select(t => t.RecordStartMills).Append(start).Min();
+
+    /// <summary>The rate at <paramref name="mills"/> where no temp basal reports one, or null outside the profile.</summary>
+    public double? At(long mills)
     {
         var i = SortedSearch.FirstEndingAfter(_profile, mills, static s => s.EndMills);
-        var rate = i < _profile.Length && _profile[i].StartMills <= mills
-            ? _profile[i].UnitsPerHour
-            : TherapySnapshot.DefaultBasalRate;
-        return rate * (_factors.TryAt(mills, out var factor) ? factor : 1);
+        if (i >= _profile.Length || _profile[i].StartMills > mills)
+            return null;
+        return _profile[i].UnitsPerHour * (_factors.TryAt(mills, out var factor) ? factor : 1);
     }
 
     /// <summary>
     /// The baseline as steps over the profile: its rate scaled by the overrides, with each of
-    /// <paramref name="temps"/> that carries a scheduled rate in its place over the temp's own time.
+    /// <paramref name="temps"/> that is measured against one rate (<see cref="Measured"/>) in its place over the temp's own time.
     /// </summary>
     /// <param name="temps">Non-overlapping, each with an end; see <see cref="NetInsulinAboveSchedule.ClipTempBasals"/>.</param>
     public List<RateSegment> Segments(IEnumerable<TempBasal> temps)
@@ -70,8 +85,10 @@ public sealed class ScheduledBasal
         }
 
         var reported = temps
-            .Where(t => t.ScheduledRate is not null && t.EndMills > t.StartMills)
-            .Select(t => new RateSegment(t.StartMills, t.EndMills!.Value, t.ScheduledRate!.Value))
+            .Where(t => t.EndMills > t.StartMills)
+            .Select(t => (Temp: t, Rate: Measured(t)))
+            .Where(t => t.Rate is not null)
+            .Select(t => new RateSegment(t.Temp.StartMills, t.Temp.EndMills!.Value, t.Rate!.Value))
             .ToList();
         if (reported.Count == 0)
             return scaled;

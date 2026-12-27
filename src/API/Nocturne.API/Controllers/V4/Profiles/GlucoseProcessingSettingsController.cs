@@ -1,7 +1,9 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Nocturne.API.Controllers.V4.Base;
 using OpenApi.Remote.Attributes;
 using Nocturne.API.Services.V4;
+using Nocturne.Core.Models;
 using Nocturne.Core.Models.V4;
 using Nocturne.API.Attributes;
 using Nocturne.API.Authorization;
@@ -40,8 +42,8 @@ public class GlucoseProcessingSettingsController(
         GlucoseProcessing? parsed = null;
         if (request.PreferredGlucoseProcessing is not null)
         {
-            if (!Enum.TryParse<GlucoseProcessing>(request.PreferredGlucoseProcessing, ignoreCase: true, out var gp))
-                return BadRequest("Invalid glucose processing value. Must be 'Smoothed' or 'Unsmoothed'.");
+            if (!EnumNames.TryParseDefined<GlucoseProcessing>(request.PreferredGlucoseProcessing, out var gp))
+                return this.BadRequestProblem("Invalid glucose processing value. Must be 'Smoothed' or 'Unsmoothed'.");
             parsed = gp;
         }
 

@@ -4,6 +4,7 @@ using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Nocturne.API.Tests.Integration.Infrastructure;
+using Nocturne.Core.Models.Alerts;
 using Nocturne.Tests.Shared.Infrastructure;
 using Npgsql;
 using Xunit;
@@ -15,7 +16,7 @@ namespace Nocturne.API.Tests.Integration.Monitoring;
 /// Integration tests for the alert rules CRUD endpoints at
 /// <c>/api/v4/alert-rules</c>.
 /// </summary>
-[Collection(ApiIntegrationShards.One)]
+[Collection(ApiIntegrationShards.Eight)]
 [Trait("Category", "Integration")]
 public class AlertRulesIntegrationTests : ApiIntegrationTestBase
 {
@@ -50,7 +51,7 @@ public class AlertRulesIntegrationTests : ApiIntegrationTestBase
     {
         name,
         conditionType = "threshold",
-        conditionParams = new { direction = "above", value = 180 },
+        conditionParams = new { schema_version = ConditionSchema.Version, @operator = ">", value = 180 },
         severity = "warning",
         isEnabled = true,
         sortOrder = 0,
@@ -289,6 +290,24 @@ public class AlertRulesIntegrationTests : ApiIntegrationTestBase
         toggled2.GetProperty("isEnabled").GetBoolean().Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SetAlertRuleEnabled_Twice_LeavesTheStateAskedFor(bool enabled)
+    {
+        using var client = AuthTestHelpers.CreateAuthenticatedSubjectClient(Fixture, _accessToken);
+        var created = await client.PostAsJsonAsync("/api/v4/alert-rules", CreateValidAlertRulePayload());
+        var ruleId = (await created.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetString();
+
+        for (var call = 0; call < 2; call++)
+        {
+            var response = await client.PutAsJsonAsync($"/api/v4/alert-rules/{ruleId}/enabled", new { enabled });
+
+            response.StatusCode.Should().Be(HttpStatusCode.OK);
+            (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("isEnabled").GetBoolean().Should().Be(enabled);
+        }
+    }
+
     [Fact]
     public async Task AlertRule_TenantIsolated()
     {
@@ -332,7 +351,7 @@ public class AlertRulesIntegrationTests : ApiIntegrationTestBase
         {
             name = "Multi-Channel Alert",
             conditionType = "threshold",
-            conditionParams = new { direction = "above", value = 250 },
+            conditionParams = new { schema_version = ConditionSchema.Version, @operator = ">", value = 250 },
             severity = "warning",
             isEnabled = true,
             sortOrder = 0,
@@ -465,7 +484,7 @@ public class AlertRulesIntegrationTests : ApiIntegrationTestBase
         {
             name = "Browser push",
             conditionType = "threshold",
-            conditionParams = new { direction = "above", value = 180 },
+            conditionParams = new { schema_version = ConditionSchema.Version, @operator = ">", value = 180 },
             severity = "warning",
             channels = new[] { new { channelType = "web_push", destination = "" } },
         };

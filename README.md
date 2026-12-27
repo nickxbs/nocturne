@@ -42,7 +42,7 @@ Nocturne/
 - **High Performance** - Optimized queries with PostgreSQL
 - **Authentication** - JWT-based auth with API_SECRET support
 - **Real-time** - SignalR hubs for live data streaming
-- **Data Connectors** - Dexcom Share, Glooko, LibreLinkUp, MiniMed CareLink, MyFitnessPal, Nightscout, and MyLife
+- **Data Connectors** - Dexcom Share, Glooko (also for CamAPS FX and YpsoPump), LibreLinkUp, MiniMed CareLink, MyFitnessPal, Nightscout, and MyLife (ends 2026)
 - **PostgreSQL** - Modern relational database with EF Core migrations
 - **Observability** - OpenTelemetry (OTLP) export for metrics, traces, and logs
 - **Containerized** - Docker support for all services
@@ -54,9 +54,12 @@ Nocturne/
 - [.NET 11.0 SDK](https://dotnet.microsoft.com/download/dotnet/11.0) or later
 - [Docker Desktop](https://www.docker.com/products/docker-desktop)
 - [Node.js 24+](https://nodejs.org/)
-- [pnpm 9+](https://pnpm.io/)
+- [pnpm 11](https://pnpm.io/)
 - Optional: [Rust](https://rustup.rs/), only to change the alert engine (`crates/`). Without it, the
   build downloads the engine library that main published for your checkout's `crates/`.
+
+On Debian or Ubuntu, `scripts/setup.sh` installs all of these but Docker and Rust, under
+`/opt/nocturne-dev`, and prints the two variables to export. The devcontainer runs it for you.
 
 Aspire orchestrates all services with a single command:
 
@@ -152,11 +155,11 @@ Both scripts are generated: edit their sources in `src/Aspire/Nocturne.Aspire.Ho
 
 Each [GitHub Release](https://github.com/nightscout/nocturne/releases) includes the bundle the script uses, or you can generate it locally.
 
-Download `docker-compose.yaml` and `.env.example` from the [latest release](https://github.com/nightscout/nocturne/releases).
+Download `docker-compose.yaml` and `default.env.example` from the [latest release](https://github.com/nightscout/nocturne/releases).
 
 ```bash
 # 1. Copy the env template and fill in your passwords and domain
-cp .env.example .env
+cp default.env.example .env
 
 # 2. Start Nocturne
 docker compose up -d
@@ -292,10 +295,6 @@ Both the API and web containers are instrumented with OpenTelemetry and export m
 Full setup guide: [Observability docs](src/Web/packages/portal/src/content/docs/observability.svx).
 
 ## Other stuff
-
-### License
-
-Nocturne is licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE). Commercial licensing is available for organizations that need to use Nocturne without AGPL obligations — contact the maintainers for details.
 
 ### Disclaimer
 

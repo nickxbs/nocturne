@@ -2,7 +2,6 @@
 @import "@nocturne/charts/themes/nocturne.css";
 @source "../node_modules/@nocturne/ui/src";
 @source "../node_modules/@nocturne/charts/src";
-@source not "../locales/";
 @source '../node_modules/layerchart/dist';
 @source "../node_modules/water-ui/src";
 
@@ -11,6 +10,20 @@
   src: url("/fonts/Montserrat-VariableFont_wght.ttf") format("truetype-variations");
   font-weight: 100 900;
   font-display: swap;
+}
+
+/*
+ * A still the server painted for watercolour the page could do without (`watercolourWanted`) is
+ * not fetched where the browser saves data: without a box its lazy image never loads. app.html
+ * writes the attribute before first paint; the component takes the artwork out once it hydrates.
+ */
+:root[data-save-data] .watercolour-incidental .nwc-still {
+  display: none;
+}
+
+/* See ServedAtGuard.svelte. */
+:root[data-old-document] .first-reading {
+  visibility: hidden;
 }
 
 /*
@@ -25,6 +38,14 @@
 @media print {
   @page {
     margin: 1.2cm;
+  }
+
+  @page report-landscape {
+    size: landscape;
+  }
+  /* On the body: a page name on the report alone would break the page after whatever comes before it. */
+  body:has([data-print-orientation="landscape"]) {
+    page: report-landscape;
   }
 
   /* Print colors faithfully — glucose bands and badges encode meaning. */
@@ -115,5 +136,53 @@
     --glucose-heatmap-outside: #cdc4de;
     background: #fff;
     color: #111;
+  }
+}
+
+/*
+ * The year-in-review story's type and entrances (src/lib/components/wrapped). Its voice sits
+ * off the app's scale: a hairline brand lead, a body line between text-base and text-lg, and
+ * a figure between text-7xl and text-8xl.
+ */
+@theme {
+  --text-wrapped-lead: 30px;
+  --text-wrapped-lead--line-height: 1.14;
+  --text-wrapped-lead--letter-spacing: -0.02em;
+  --text-wrapped-body: 17px;
+  --text-wrapped-body--line-height: 1.45;
+  --text-wrapped-caption: 12px;
+  --text-wrapped-fig: 84px;
+  --text-wrapped-fig--line-height: 0.95;
+  --text-wrapped-fig--letter-spacing: -0.04em;
+  --text-wrapped-unit: 22px;
+  --text-wrapped-unit--letter-spacing: 0;
+  --font-weight-wrapped-lead: 220;
+}
+
+/* Entrances play only where the reader allows motion. `--d` delays one. */
+@utility wrapped-rise {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: wrapped-rise 900ms cubic-bezier(0.16, 1, 0.3, 1) both;
+    animation-delay: var(--d, 0ms);
+  }
+}
+@utility wrapped-bloom {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: wrapped-bloom 1400ms cubic-bezier(0.16, 1, 0.3, 1) both;
+    animation-delay: var(--d, 0ms);
+  }
+}
+@keyframes wrapped-rise {
+  from {
+    opacity: 0;
+    transform: translateY(18px);
+    filter: blur(6px);
+  }
+}
+@keyframes wrapped-bloom {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+    filter: blur(14px);
   }
 }

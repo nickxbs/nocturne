@@ -2,12 +2,14 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
+using Nocturne.Connectors.CareLink.Configurations;
 using Nocturne.Connectors.Core.Extensions;
 using Nocturne.Connectors.Core.Interfaces;
 using Nocturne.Connectors.Core.Services;
 using Nocturne.Connectors.Core.Utilities;
-using Nocturne.Connectors.CareLink.Configurations;
 using Nocturne.Core.Contracts.Multitenancy;
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.Connectors;
 
 namespace Nocturne.Connectors.CareLink.Services;
 
@@ -120,7 +122,7 @@ public class CareLinkAuthTokenProvider(
                 "Cannot authenticate: refresh token is invalid/expired and no password is configured. " +
                 "Please provide a valid password or a new refresh token.");
             if (refreshTokenRefused)
-                RecordSignInRefused();
+                RecordSignInRefused(ConnectorSyncReason.SignInReconnectRequired);
             return (null, DateTime.MinValue, null);
         }
 
@@ -132,8 +134,17 @@ public class CareLinkAuthTokenProvider(
                     config.Username, attempt + 1, maxRetries);
 
                 using var authFlow = CreateAuthFlow();
-                var login = await authFlow.LoginAsync(config.Username, config.Password!, config.Server, cancellationToken);
-                return (login.Result, login.ShouldRetry);
+                try
+                {
+                    var login = await authFlow.LoginAsync(config.Username, config.Password!, config.Server, cancellationToken);
+                    return (login.Result, login.ShouldRetry);
+                }
+                catch (CareLinkCaptchaRequiredException ex)
+                {
+                    _logger.LogError(ex, "CareLink login asked for a CAPTCHA");
+                    RecordLoginAnswer(ConnectorSyncReason.SignInReconnectRequired);
+                    return (null, false);
+                }
             },
             maxRetries, "CareLink credential login", cancellationToken);
 
@@ -231,12 +242,12 @@ public class CareLinkAuthTokenProvider(
         }
         // A HttpClient timeout arrives as a cancellation that the caller did not ask for, so it is a
         // transient failure; a real cancellation is left to propagate.
-        catch (OperationCanceledException ex) when (ConnectorFaults.IsTimeout(ex, ct))
+        catch (OperationCanceledException ex) when (CallerCancellation.IsTimeout(ex, ct))
         {
             _logger.LogWarning("CareLink token refresh timed out");
             return new RefreshResult(RefreshOutcome.Transient, null, DateTime.MinValue, null);
         }
-        catch (HttpRequestException ex)
+        catch (HttpRequestException ex) when (!ConnectorFaults.IsFinalRefusal(ex))
         {
             _logger.LogWarning(ex, "CareLink token refresh could not reach the token endpoint");
             return new RefreshResult(RefreshOutcome.Transient, null, DateTime.MinValue, null);

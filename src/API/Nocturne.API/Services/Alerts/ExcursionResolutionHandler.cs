@@ -12,8 +12,10 @@ namespace Nocturne.API.Services.Alerts;
 /// orchestrator's per-reading state machine or <see cref="AlertSweepJob"/>'s
 /// periodic run): stamps <c>resolution_reason</c> on instances, expires their
 /// pending deliveries, deletes members' mutes of the excursion, broadcasts
-/// <c>alert_resolved</c>, archives the in-app notifications and clears the alarm, then records
-/// that the close owes no more work (<see cref="IAlertRepository.SettleTransitionAsync"/>).
+/// <c>alert_resolved</c>, tells the webhooks that ask for it (<see cref="IWebhookFollowUps"/>), archives
+/// the in-app notifications and clears the alarm, then records that
+/// the close it was handed owes no more work, while its stamp still holds
+/// (<see cref="IAlertRepository.SettleTransitionAsync"/>).
 /// </summary>
 /// <remarks>
 /// The tracker is the single owner of <see cref="Nocturne.Core.Models.AlertTrackerState"/>
@@ -28,12 +30,22 @@ public interface IExcursionResolutionHandler
     Task HandleClosedAsync(ExcursionTransition transition, Guid tenantId, CancellationToken ct);
 
     /// <summary>
-    /// Runs the close of <paramref name="excursionId"/> once more when the excursion has ended,
-    /// for what an opening's sends raised after the close ran: the instance lock orders the
-    /// instance against a close, not the sends. The close is owed again first
+    /// Runs the close of <paramref name="excursionId"/> once more when the excursion has ended or the
+    /// notice was resolved, for what a send raised after the close ran. Every send ends with it: an opening's
+    /// (<see cref="IExcursionOpenedHandler"/>), a snooze's re-notification
+    /// (<see cref="IAlertSnoozeService.ResumeAsync"/>) and a notice's dispatch
+    /// (<see cref="RuleNoticeDispatch"/>). No lock orders a send against a close: the instance lock
+    /// orders only the opening's instance, so a close that lands while a send runs finds only what
+    /// existed before it. The close is owed again first
     /// (<see cref="IAlertRepository.OweCloseIfEndedAsync"/>), so a run that dies is finished by the
-    /// sweep. False, with nothing run, while the excursion is open.
+    /// sweep. False, with nothing run, while the excursion is open or the notice stands.
     /// </summary>
+    /// <remarks>
+    /// A notice counts as resolved only once its resolution has resolved its instance, the step that
+    /// writes the reason, so this never resolves it first and without one. A resolution that dies
+    /// between ending the notice and that step leaves the notice standing, and its check resolves it
+    /// again with its reason.
+    /// </remarks>
     Task<bool> CloseAgainIfEndedAsync(Guid excursionId, Guid tenantId, CancellationToken ct);
 }
 
@@ -43,18 +55,20 @@ internal sealed class ExcursionResolutionHandler(
     IInAppNotificationService notificationService,
     IEngineAlarmRelay alarmRelay,
     TimeProvider timeProvider,
-    ILogger<ExcursionResolutionHandler> logger)
+    ILogger<ExcursionResolutionHandler> logger,
+    IWebhookFollowUps? followUps = null)
     : IExcursionResolutionHandler
 {
     public async Task<bool> CloseAgainIfEndedAsync(Guid excursionId, Guid tenantId, CancellationToken ct)
     {
-        if (!await repository.OweCloseIfEndedAsync(excursionId, timeProvider.GetUtcNow().UtcDateTime, ct))
+        var owedAt = timeProvider.GetUtcNow().UtcDateTime;
+        if (!await repository.OweCloseIfEndedAsync(excursionId, owedAt, ct))
             return false;
 
         logger.LogInformation(
-            "Excursion {ExcursionId} has ended; its close runs again for what its opening sent", excursionId);
+            "Excursion {ExcursionId} has ended; its close runs again for what was sent while it closed", excursionId);
         await HandleClosedAsync(
-            new ExcursionTransition(ExcursionTransitionType.ExcursionClosed, excursionId), tenantId, ct);
+            new ExcursionTransition(ExcursionTransitionType.ExcursionClosed, excursionId, OwedAt: owedAt), tenantId, ct);
         return true;
     }
 
@@ -109,19 +123,23 @@ internal sealed class ExcursionResolutionHandler(
                     await broadcastService.BroadcastAlertResolvedAsync(resolved);
             }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        catch (Exception ex) when (ProviderFailure.Is(ex))
         {
             logger.LogWarning(ex, "Failed to broadcast alert_resolved for excursion {ExcursionId}", excursionId);
         }
 
+        if (followUps is not null)
+            await followUps.ResolvedAsync(excursionId);
+
         // A rule that could not be read leaves the kind of excursion unknown, so both kinds of
         // notification it may have made are archived.
-        IReadOnlyList<string> notificationTypes = rule is null
+        IReadOnlyList<InAppNotificationType> notificationTypes = rule is null
             ? InAppProvider.AllNotificationTypes
             : [InAppProvider.NotificationTypeFor(rule)];
         await ArchiveInAppNotificationsAsync(excursionId, notificationTypes, ct);
         await alarmRelay.ClearIfQuietAsync([excursionId], ct);
-        await repository.SettleTransitionAsync(excursionId, ExcursionTransitionType.ExcursionClosed, ct);
+        if (transition.OwedAt is { } owedAt)
+            await repository.SettleTransitionAsync(excursionId, ExcursionTransitionType.ExcursionClosed, owedAt, ct);
 
         logger.LogInformation(
             "Excursion {ExcursionId} resolved (reason={Reason}), {Count} instances closed",
@@ -134,17 +152,17 @@ internal sealed class ExcursionResolutionHandler(
     /// Iterates the unique InApp recipient userIds — one notification can exist per user.
     /// </summary>
     private async Task ArchiveInAppNotificationsAsync(
-        Guid excursionId, IReadOnlyList<string> notificationTypes, CancellationToken ct)
+        Guid excursionId, IReadOnlyList<InAppNotificationType> notificationTypes, CancellationToken ct)
     {
         IReadOnlyList<string> destinations;
         try
         {
             destinations = await repository.GetInAppDestinationsForExcursionAsync(excursionId, ct);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        catch (Exception ex) when (ProviderFailure.Is(ex))
         {
-            // Bumped to Error: a query-shape failure here would leak toast notifications across
-            // every close — needs to be visible. Per-recipient archive failures stay Warning.
+            // Error, not Warning: a failed load here leaves toast notifications standing after
+            // every close it hits. Per-recipient archive failures stay Warning.
             logger.LogError(ex,
                 "Failed to load InApp destinations for excursion {ExcursionId}; skipping auto-archive",
                 excursionId);
@@ -165,7 +183,7 @@ internal sealed class ExcursionResolutionHandler(
                     NotificationArchiveReason.ConditionMet,
                     ct);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            catch (Exception ex) when (ProviderFailure.Is(ex))
             {
                 logger.LogWarning(ex,
                     "Failed to archive InApp notification for user {UserId}, excursion {ExcursionId}",

@@ -19,6 +19,7 @@ using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.Connectors;
 using Nocturne.Core.Models.Identity;
 using Nocturne.Core.Models.Services;
+using Nocturne.Tests.Shared.Infrastructure;
 using Xunit;
 
 namespace Nocturne.API.Tests.Services.Connectors;
@@ -49,7 +50,7 @@ public class ConnectionServiceTests
     private Task<ConnectionsOverview> ListAsync(IConnectorHealthService? health = null)
     {
         _sourceData
-            .Setup(s => s.WriterBucketsAsync(It.IsAny<DateTime>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+            .Setup(s => s.WriterBucketsAsync(It.IsAny<DateTime>(), It.IsAny<DateTime>(), false, It.IsAny<CancellationToken>()))
             .ReturnsAsync(_buckets);
         _dataSources
             .Setup(d => d.ConnectorHoldsDataAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
@@ -103,7 +104,7 @@ public class ConnectionServiceTests
         _members.Setup(m => m.ListPeopleAsync(TenantId, It.IsAny<CancellationToken>())).ReturnsAsync(
         [
             new TenantMemberRecord(
-                Guid.NewGuid(), TenantId, subjectId, name, null, true, false, false, false, true, [], null,
+                Guid.NewGuid(), TenantId, subjectId, name, null, true, false, false, Nocturne.Core.Models.Authorization.SubjectKind.Local, null, false, true, [], null,
                 null, null, false, Now.UtcDateTime.AddDays(5), null, null, Now.UtcDateTime.AddDays(-30), []),
         ]);
 
@@ -175,6 +176,22 @@ public class ConnectionServiceTests
     }
 
     [Fact]
+    public async Task ARockitStreamWithNoDeviceIsNamedByItsDataSource()
+    {
+        var app = Grant(OAuthGrantTypes.App, client: new OAuthGrantClient("c1", "Rockit", null, null, "app.rockit.aid"));
+        _grantRecords.Add(app);
+        _buckets.Add(Bucket(SourceDataTypes.TempBasals, app.Id, DataSources.Rockit, null, 40));
+
+        var overview = await ListAsync();
+
+        var stream = overview.Connections.Should().ContainSingle().Subject.Streams.Should().ContainSingle().Subject;
+        stream.Key.Should().Be(DataSources.Rockit);
+        stream.Name.Should().Be("Rockit");
+        stream.SourceType.Should().Be("rockit");
+        stream.Icon.Should().Be("device");
+    }
+
+    [Fact]
     public async Task GrantsOfOneSoftwareIdAreOneConnectionAcrossClientRegistrations()
     {
         var revoked = Grant(
@@ -238,7 +255,7 @@ public class ConnectionServiceTests
     [Fact]
     public async Task AConnectorThatIsNoLongerConfiguredIsListedWhileItsRecordsRemain()
     {
-        _statuses.Add(new ConnectorStatusDto { Id = "glooko", Name = "glooko", Status = "Not Configured", State = "Not Configured" });
+        _statuses.Add(new ConnectorStatusDto { Id = "glooko", Name = "glooko", Status = ConnectionStatus.Disabled });
         _buckets.Add(Bucket(SourceDataTypes.Glucose, null, "glooko-connector", "glooko-connector", 70, minutesAgo: 600));
 
         var overview = await ListAsync();
@@ -286,7 +303,7 @@ public class ConnectionServiceTests
         _ = typeof(OuraConnectorConfiguration);
         _statuses.Add(new ConnectorStatusDto
         {
-            Id = "oura", Name = "oura", Status = "Running", State = "Running", IsEnabled = true,
+            Id = "oura", Name = "oura", Status = ConnectionStatus.Active, IsEnabled = true,
             LastSuccessfulSync = Now.UtcDateTime.AddDays(-3),
         });
         _importCounts["oura"] = new() { [SourceDataTypes.HeartRate] = 500 };
@@ -309,12 +326,21 @@ public class ConnectionServiceTests
             .Setup(c => c.GetConfigurationAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((ConnectorConfigurationResponse?)null);
         _dataSources
-            .Setup(d => d.GetDataSourceStatsAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((string dataSource, CancellationToken _) => new DataSourceStats(
-                dataSource, 0, 0, null, null, 0, 0, null, null, 0, 0, null, null, [], []));
+            .Setup(d => d.GetDataSourceStatsAsync(It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IReadOnlyCollection<string> asked, CancellationToken _) =>
+                asked.ToDictionary(dataSource => dataSource, dataSource => DataSourceStats.Empty(dataSource) with
+                {
+                    TypeBreakdown = dataSource == DataSources.OuraConnector ? new() { [SourceDataTypes.HeartRate] = 500 } : [],
+                }));
+        _dataSources
+            .Setup(d => d.ConnectorsWithRecordsSinceAsync(It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new HashSet<string>());
         var health = new ConnectorHealthService(
             new ConfigurationBuilder().Build(), _dataSources.Object, configurations.Object,
-            NullLogger<ConnectorHealthService>.Instance);
+            [],
+            NoUnreadRecords.Instance,
+            Mock.Of<ITenantAccessor>(),
+            NullLogger<ConnectorHealthService>.Instance, new FakeTimeProvider(Now));
 
         (await health.GetConnectorStatusesAsync()).Should().NotContain(s => s.Id == "oura");
 
@@ -338,9 +364,26 @@ public class ConnectionServiceTests
     }
 
     [Fact]
+    public async Task AConnectionWithAnErrorCarriesTheEndOfItsSource()
+    {
+        _statuses.Add(new ConnectorStatusDto
+        {
+            Id = "mylife", Name = "mylife", Status = ConnectionStatus.Error, IsEnabled = true, HasDatabaseConfig = true,
+            LastSuccessfulSync = Now.UtcDateTime.AddDays(-3),
+            StateReason = ConnectorSyncReason.SignInUnavailable, SourceEnd = ConnectorSourceEnd.MyLifeCloud,
+        });
+
+        var overview = await ListAsync();
+
+        var connection = overview.Connections.Should().ContainSingle().Subject;
+        connection.ErrorReason.Should().Be(ConnectorSyncReason.SignInUnavailable);
+        connection.SourceEnd.Should().Be(ConnectorSourceEnd.MyLifeCloud);
+    }
+
+    [Fact]
     public async Task AFetchingConnectorOlderThanTheWindowIsStillNotListed_AndIsNotReadForItsWholeHistory()
     {
-        _statuses.Add(new ConnectorStatusDto { Id = "dexcom", Name = "dexcom", Status = "Not Configured", State = "Not Configured" });
+        _statuses.Add(new ConnectorStatusDto { Id = "dexcom", Name = "dexcom", Status = ConnectionStatus.Disabled });
 
         var overview = await ListAsync();
 
@@ -355,7 +398,7 @@ public class ConnectionServiceTests
         _ = typeof(OuraConnectorConfiguration);
         _statuses.Add(new ConnectorStatusDto
         {
-            Id = "oura", Name = "oura", Status = "Disabled", State = "Disabled", HasDatabaseConfig = true,
+            Id = "oura", Name = "oura", Status = ConnectionStatus.Disabled, HasDatabaseConfig = true,
         });
 
         var overview = await ListAsync();
@@ -541,10 +584,10 @@ public class ConnectionServiceTests
     {
         _statuses.Add(new ConnectorStatusDto
         {
-            Id = "glooko", Name = "glooko", Status = "Running", State = "Running", IsEnabled = true,
+            Id = "glooko", Name = "glooko", Status = ConnectionStatus.Active, IsEnabled = true,
             HasDatabaseConfig = true, LastSuccessfulSync = Now.UtcDateTime.AddMinutes(-1),
         });
-        _statuses.Add(new ConnectorStatusDto { Id = "dexcom", Name = "dexcom", Status = "Not Configured", State = "Not Configured" });
+        _statuses.Add(new ConnectorStatusDto { Id = "dexcom", Name = "dexcom", Status = ConnectionStatus.Disabled });
         _buckets.AddRange(
         [
             Bucket(SourceDataTypes.Glucose, null, "glooko-connector", "glooko-connector", 70, minutesAgo: 60 * 24 * 3),
@@ -573,7 +616,7 @@ public class ConnectionServiceTests
     {
         _statuses.Add(new ConnectorStatusDto
         {
-            Id = "tandem", Name = "tandem", Status = "Running", State = "Running", IsEnabled = true,
+            Id = "tandem", Name = "tandem", Status = ConnectionStatus.Active, IsEnabled = true,
             HasDatabaseConfig = true, LastSuccessfulSync = Now.UtcDateTime.AddMinutes(-1),
         });
         _connectorState
@@ -589,12 +632,59 @@ public class ConnectionServiceTests
         zone.Source.Should().Be(ConnectorTimeZoneSource.TenantZone);
     }
 
+    [Theory]
+    [InlineData("""["HeartRate","Sleep"]""", "HeartRate", "Sleep")]
+    [InlineData("""{"not":"a list"}""")]
+    [InlineData(null)]
+    public async Task AConnectorNamesTheTypesItsTokenHasNoRightToRead(string? stored, params string[] shown)
+    {
+        _statuses.Add(new ConnectorStatusDto
+        {
+            Id = "nocturneremote", Name = "nocturneremote", Status = ConnectionStatus.Active, IsEnabled = true,
+            HasDatabaseConfig = true, LastSuccessfulSync = Now.UtcDateTime.AddMinutes(-1),
+        });
+        _connectorState
+            .Setup(c => c.VendorAsync(
+                DataSources.NocturneRemoteConnector, ConnectorTypesNotPermitted.VendorStateKey, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(stored is null ? null : JsonNode.Parse(stored));
+
+        var overview = await ListAsync();
+
+        overview.Connections.Should().ContainSingle().Which.TypesNotPermitted.Should().Equal(shown);
+    }
+
+    [Theory]
+    [InlineData("""{"uploadedAt":1767258000000,"seenAt":1767258100000,"pumpTime":"x"}""", 1767258000000)]
+    [InlineData("""{"uploadedAt":0}""", null)]
+    [InlineData("""{"uploadedAt":-5}""", null)]
+    [InlineData("""{"uploadedAt":9223372036854775807}""", null)]
+    [InlineData("""{"uploadedAt":"soon"}""", null)]
+    [InlineData("1767258000000", null)]
+    [InlineData(null, null)]
+    public async Task AConnectorShowsWhenThePumpLastUploaded(string? stored, long? expected)
+    {
+        _statuses.Add(new ConnectorStatusDto
+        {
+            Id = "carelink", Name = "carelink", Status = ConnectionStatus.Active, IsEnabled = true,
+            HasDatabaseConfig = true, LastSuccessfulSync = Now.UtcDateTime.AddMinutes(-1),
+        });
+        _connectorState
+            .Setup(c => c.VendorAsync(
+                DataSources.CareLinkConnector, ConnectorLastUpload.VendorStateKey, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(stored is null ? null : JsonNode.Parse(stored));
+
+        var overview = await ListAsync();
+
+        var shown = overview.Connections.Should().ContainSingle().Which.LastPumpUploadAt;
+        (shown?.ToUnixTimeMilliseconds()).Should().Be(expected);
+    }
+
     [Fact]
     public async Task AConnectorThatRecordedNoZoneShowsNone()
     {
         _statuses.Add(new ConnectorStatusDto
         {
-            Id = "tandem", Name = "tandem", Status = "Running", State = "Running", IsEnabled = true,
+            Id = "tandem", Name = "tandem", Status = ConnectionStatus.Active, IsEnabled = true,
             HasDatabaseConfig = true, LastSuccessfulSync = Now.UtcDateTime.AddMinutes(-1),
         });
         _connectorState
@@ -612,7 +702,7 @@ public class ConnectionServiceTests
     {
         _statuses.Add(new ConnectorStatusDto
         {
-            Id = "retiredconnector", Name = "retiredconnector", Status = "Running", State = "Running",
+            Id = "retiredconnector", Name = "retiredconnector", Status = ConnectionStatus.Active,
             IsEnabled = true, HasDatabaseConfig = true, LastSuccessfulSync = Now.UtcDateTime.AddMinutes(-1),
         });
 
@@ -628,22 +718,43 @@ public class ConnectionServiceTests
     {
         _statuses.Add(new ConnectorStatusDto
         {
-            Id = "myfitnesspal", Name = "myfitnesspal", Status = "Error", State = "Error", IsEnabled = true,
-            HasDatabaseConfig = true, StateMessage = "Sign-in was rejected",
+            Id = "myfitnesspal", Name = "myfitnesspal", Status = ConnectionStatus.Error, IsEnabled = true,
+            HasDatabaseConfig = true,
+            StateReason = ConnectorSyncReason.SignInFailed,
+            StateRead = new ConnectorFailedRead(ConnectorRead.Profiles, 400),
         });
 
         var overview = await ListAsync();
 
         var connector = overview.Connections.Single();
         connector.Status.Should().Be(ConnectionStatus.Error);
-        connector.ErrorMessage.Should().Be("Sign-in was rejected");
+        connector.ErrorReason.Should().Be(ConnectorSyncReason.SignInFailed);
+        connector.ErrorRead.Should().Be(new ConnectorFailedRead(ConnectorRead.Profiles, 400));
+    }
+
+    [Fact]
+    public async Task AStalledConnectorIsStopped_NotActive()
+    {
+        _statuses.Add(new ConnectorStatusDto
+        {
+            Id = "dexcom", Name = "dexcom", Status = ConnectionStatus.Stopped, IsEnabled = true,
+            HasDatabaseConfig = true,
+            StateReason = ConnectorSyncReason.Stalled,
+            StateRead = new ConnectorFailedRead(ConnectorRead.Profiles, 400),
+        });
+
+        var connector = (await ListAsync()).Connections.Single();
+
+        connector.Status.Should().Be(ConnectionStatus.Stopped);
+        connector.ErrorReason.Should().BeNull();
+        connector.ErrorRead.Should().BeNull();
     }
 
     private ConnectionService Service() =>
         new(_sourceData.Object, _grants.Object, _health.Object, Mock.Of<IClientDeviceService>(), _dataSources.Object,
             _members.Object, _subjects.Object, Tenant(), _connectorState.Object, new FakeTimeProvider(Now));
 
-    private static ITenantAccessor Tenant() => Mock.Of<ITenantAccessor>(t => t.TenantId == TenantId);
+    private static ITenantAccessor Tenant() => SettableTenantAccessor.Resolved(TenantId);
 
     private void Owns(OAuthGrantRecord grant) =>
         _grants.Setup(g => g.FindOfSubjectAsync(grant.Id, Viewer, It.IsAny<CancellationToken>())).ReturnsAsync(grant);

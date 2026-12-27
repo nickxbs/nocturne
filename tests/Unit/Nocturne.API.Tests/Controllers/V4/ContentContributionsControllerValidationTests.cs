@@ -52,6 +52,28 @@ public class ContentContributionsControllerValidationTests
         return ((ProblemDetails)result.Value!).Detail;
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_Contribution_The_Service_Rejects_Reaches_The_Refusal_Filter_And_Is_No_Bad_Gateway(bool relayed)
+    {
+        var service = new Mock<IContentContributionService>();
+        service.SetupGet(s => s.HasLocalPat).Returns(false);
+        service.SetupGet(s => s.AcceptsRelay).Returns(true);
+        var rejection = new ContributionRejectedException("The path is taken.");
+        service.Setup(s => s.SubmitAsync(It.IsAny<ContentContributionRequest>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(rejection);
+        service.Setup(s => s.RelayAsync(It.IsAny<ContentContributionRequest>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(rejection);
+        var controller = CreateController(service.Object);
+
+        var act = () => relayed
+            ? controller.AcceptRelayedContribution(Request(), CancellationToken.None)
+            : controller.SubmitContribution(Request(), CancellationToken.None);
+
+        (await act.Should().ThrowAsync<ContributionRejectedException>()).Which.Should().BeSameAs(rejection);
+    }
+
     [Fact]
     public void Validate_Accepts_A_Well_Formed_Contribution()
     {

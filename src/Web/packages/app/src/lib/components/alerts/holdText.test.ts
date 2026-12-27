@@ -21,13 +21,30 @@ describe("holdText", () => {
           { fact: "aps_determination", reason: "stale" },
           { fact: "predictions", reason: "absent" },
         ],
-      }),
+      })
     ).toEqual(["Loop result: too old", "Glucose forecast: missing"]);
   });
 
   it("names a rule held because the profile has no target range", () => {
     expect(holdFactLines({ facts: [{ fact: "target_range", reason: "absent" }] })).toEqual([
       "Target range: missing",
+    ]);
+  });
+
+  it("names a window rule held by missing readings, or by a gap that could change the answer", () => {
+    expect(
+      holdFactLines({
+        facts: [
+          { fact: "glucose_series", reason: "absent" },
+          { fact: "glucose_series", reason: "inexact" },
+        ],
+      })
+    ).toEqual(["Recent glucose readings: missing", "Recent glucose readings: not exact"]);
+  });
+
+  it("names a fluid rule held by a drink dated ahead of the clock", () => {
+    expect(holdFactLines({ facts: [{ fact: "fluid", reason: "ahead_of_clock" }] })).toEqual([
+      "Fluid data: has a time in the future",
     ]);
   });
 

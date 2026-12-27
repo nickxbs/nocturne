@@ -15,8 +15,8 @@ namespace Nocturne.Connectors.Gluroo.Configurations;
     ConnectorCategory.Sync,
     "Sync glucose, treatment, and profile data from Gluroo Global Connect",
     "Gluroo",
+    Manufacturer = null, Relay = true,
     SupportsHistoricalSync = true,
-    MaxHistoricalDays = 90,
     SupportsManualSync = true,
     SupportedDataTypes = [
         SyncDataType.Glucose,

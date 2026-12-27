@@ -6,6 +6,7 @@ using Nocturne.API.Tests.Services.Alerts.Engines;
 using Nocturne.Core.Contracts.Alerts;
 using Nocturne.Core.Contracts.Repositories;
 using Nocturne.Core.Models;
+using Nocturne.Core.Models.Alerts;
 using Nocturne.Tests.Shared.Infrastructure;
 using Xunit;
 
@@ -77,7 +78,6 @@ public class ExcursionTrackerConcurrencyTests
     {
         Id = id,
         Name = "Test Rule",
-        HysteresisMinutes = 5,
     };
 
     /// <summary>
@@ -144,7 +144,8 @@ public class ExcursionTrackerConcurrencyTests
             Task.FromResult(rules.FirstOrDefault(r => r.Id == alertRuleId));
 
         public Task<AlertExcursion> CreateExcursionAsync(
-            Guid alertRuleId, DateTime startedAt, CancellationToken ct = default)
+            Guid alertRuleId, DateTime startedAt, ExcursionSilence? silence, DateTime? renotifyFrom,
+        CancellationToken ct = default)
         {
             var excursion = new AlertExcursion
             {
@@ -173,6 +174,9 @@ public class ExcursionTrackerConcurrencyTests
             return Task.CompletedTask;
         }
 
+        public Task RecordHoldBacksAsync(
+            Guid alertRuleId, IReadOnlyCollection<Guid> heldBackBy, DateTime at, CancellationToken ct = default) => Task.CompletedTask;
+
         public Task SetHysteresisStartedAsync(
             Guid excursionId, DateTime hysteresisStartedAt, CancellationToken ct = default)
         {
@@ -185,7 +189,16 @@ public class ExcursionTrackerConcurrencyTests
             return Task.CompletedTask;
         }
 
-        public Task ClearHysteresisAsync(Guid excursionId, CancellationToken ct = default)
+        public Task WatchExcursionAsync(
+            Guid excursionId, ExcursionAnswer read, DateTime? watchedUntil, CancellationToken ct = default) =>
+            throw new NotSupportedException("no excursion here is answered");
+
+        public Task<Guid?> EndAcknowledgementAsync(
+            Guid excursionId, ExcursionAnswer read, DateTime endedAt, DateTime mutedBy, bool renotify, DateTime? renotifyFrom,
+            CancellationToken ct = default) =>
+            throw new NotSupportedException("no excursion here is answered");
+
+        public Task ClearHysteresisAsync(Guid excursionId, DateTime? renotifyFrom, CancellationToken ct = default)
         {
             lock (_sync)
             {

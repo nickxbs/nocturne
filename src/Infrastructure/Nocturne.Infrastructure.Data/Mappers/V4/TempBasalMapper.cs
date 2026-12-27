@@ -17,9 +17,10 @@ public static class TempBasalMapper
     /// <returns>A new instance of TempBasalEntity.</returns>
     public static TempBasalEntity ToEntity(TempBasal model)
     {
-        return new TempBasalEntity
+        var entity = new TempBasalEntity
         {
             Id = model.Id == Guid.Empty ? Guid.CreateVersion7() : model.Id,
+            EditedFields = model.EditedFields,
             Timestamp = model.StartTimestamp,
             EndTimestamp = model.EndTimestamp,
             UtcOffset = model.UtcOffset,
@@ -31,6 +32,7 @@ public static class TempBasalMapper
             Rate = model.Rate,
             ScheduledRate = model.ScheduledRate,
             Percent = model.Percent,
+            ReportedPercent = model.ReportedPercent,
             RateFromSchedule = model.RateFromSchedule,
             Origin = model.Origin.ToString(),
             OriginEvidence = model.OriginEvidence?.ToString(),
@@ -46,6 +48,15 @@ public static class TempBasalMapper
                 ? JsonSerializer.Serialize(model.AdditionalProperties)
                 : null,
         };
+        SettleSuspendedRate(entity, model.Origin);
+        return entity;
+    }
+
+    /// <summary>A suspend delivers nothing, so none is stored with a rate, nor with a percent that resolves to one.</summary>
+    private static void SettleSuspendedRate(TempBasalEntity entity, TempBasalOrigin origin)
+    {
+        if (origin == TempBasalOrigin.Suspended)
+            (entity.Rate, entity.Percent, entity.RateFromSchedule) = (0, null, false);
     }
 
     /// <summary>
@@ -58,6 +69,7 @@ public static class TempBasalMapper
         return new TempBasal
         {
             Id = entity.Id,
+            EditedFields = entity.EditedFields,
             StartTimestamp = entity.Timestamp,
             EndTimestamp = entity.EndTimestamp,
             UtcOffset = entity.UtcOffset,
@@ -71,6 +83,7 @@ public static class TempBasalMapper
             Rate = entity.Rate,
             ScheduledRate = entity.ScheduledRate,
             Percent = entity.Percent,
+            ReportedPercent = entity.ReportedPercent,
             RateFromSchedule = entity.RateFromSchedule,
             Origin = TempBasalOriginColumns.OriginOf(entity.Origin),
             OriginEvidence = TempBasalOriginColumns.EvidenceOf(entity.OriginEvidence),
@@ -107,10 +120,14 @@ public static class TempBasalMapper
         entity.DataSource = model.DataSource;
         entity.CorrelationId = model.CorrelationId;
         entity.LegacyId = model.LegacyId;
+        // No edit states the pump's percentage, and it describes the pump's rate alone
+        entity.ReportedPercent = model.ReportedPercent
+            ?? (model.Percent is null && model.Rate == entity.Rate ? entity.ReportedPercent : null);
         entity.Rate = model.Rate;
         entity.ScheduledRate = model.ScheduledRate;
         entity.Percent = model.Percent;
         entity.RateFromSchedule = model.RateFromSchedule;
+        SettleSuspendedRate(entity, origin.Origin);
         entity.Origin = origin.Origin.ToString();
         entity.OriginEvidence = origin.Evidence?.ToString();
         entity.ApsSnapshotId = origin.ApsSnapshotId;
@@ -134,7 +151,7 @@ public static class TempBasalMapper
             TempBasalOriginColumns.EvidenceOf(entity.OriginEvidence),
             TempBasalAutomaticFlag.Of(
                 MapperHelpers.DeserializeJson<Dictionary<string, object?>>(entity.AdditionalPropertiesJson)),
-            entity.App,
+            TempBasalOriginProvenance.UploaderOf(entity.Device, entity.App, entity.LegacyId),
             entity.DataSource,
             entity.LegacyId);
         return new TempBasalOriginState(origin, evidence, entity.ApsSnapshotId, entity.Timestamp.ToMills(), entity.Rate);

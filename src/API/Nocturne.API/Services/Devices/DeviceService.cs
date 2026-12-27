@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Nocturne.Core.Clinical.Devices;
+using Nocturne.Core.Constants;
 using Nocturne.Core.Contracts.Devices;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Contracts.V4.Repositories;
@@ -44,12 +45,15 @@ public class DeviceService : IDeviceService
     /// <remarks>
     /// A device created here starts its window at its first sighting in <paramref name="sightings"/>,
     /// as a sequence of <see cref="ResolveAsync"/> calls would create it, and is then widened to the rest.
+    /// A type or serial longer than its column resolves to no device, as an empty one does: cut, two pumps could
+    /// become one.
     /// </remarks>
     public async Task<IReadOnlyList<Guid?>> ResolveManyAsync(IReadOnlyList<DeviceSighting> sightings, CancellationToken ct = default)
     {
         var tenantId = TenantCacheId;
         var keys = sightings
             .Select(s => string.IsNullOrEmpty(s.Type) || string.IsNullOrEmpty(s.Serial)
+                || s.Type.Length > ColumnLengths.Device.Type || s.Serial.Length > ColumnLengths.Device.Serial
                 ? ((string, string, string, string)?)null
                 : (tenantId, s.Category.ToString(), s.Type, s.Serial))
             .ToList();
@@ -87,7 +91,7 @@ public class DeviceService : IDeviceService
             }
 
             window[key] = window.TryGetValue(key, out var seen)
-                ? (timestamp < seen.First ? timestamp : seen.First, timestamp > seen.Last ? timestamp : seen.Last)
+                ? (TimeBounds.Earlier(timestamp, seen.First), TimeBounds.Later(timestamp, seen.Last))
                 : (timestamp, timestamp);
         }
 
@@ -118,10 +122,8 @@ public class DeviceService : IDeviceService
 
     private static void Widen(Device device, DateTime timestamp)
     {
-        if (timestamp > device.LastSeenTimestamp)
-            device.LastSeenTimestamp = timestamp;
-        if (timestamp < device.FirstSeenTimestamp)
-            device.FirstSeenTimestamp = timestamp;
+        device.LastSeenTimestamp = TimeBounds.Later(timestamp, device.LastSeenTimestamp);
+        device.FirstSeenTimestamp = TimeBounds.Earlier(timestamp, device.FirstSeenTimestamp);
     }
 
     public async Task<IPatientDeviceLinks> GetPatientDeviceLinksAsync(IEnumerable<Guid?> deviceIds, CancellationToken ct = default)

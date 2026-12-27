@@ -22,7 +22,7 @@ namespace Nocturne.API.Tests.Integration.Auth;
 /// each test calls <see cref="OidcAuthService.AttachVerifiedIdentityAsync"/> with the state and
 /// claims the callback passes it, against Postgres under the app role.
 /// </remarks>
-[Collection(ApiIntegrationShards.Three)]
+[Collection(ApiIntegrationShards.Eight)]
 [Trait("Category", "Integration")]
 public class OidcLinkLeftoverIntegrationTests : ApiIntegrationTestBase
 {
@@ -256,8 +256,8 @@ public class OidcLinkLeftoverIntegrationTests : ApiIntegrationTestBase
                 VALUES (gen_random_uuid(), @subject, '\x00'::bytea, 'image/png', 1);
                 """,
             "chat identity" => """
-                INSERT INTO chat_identity_directory (id, platform, platform_user_id, tenant_id, nocturne_user_id, label, display_name, is_default, display_unit, is_active, created_at)
-                VALUES (gen_random_uuid(), 'discord', @subject::text, @tenant, @subject, 'me', 'Me', true, 'mg/dL', true, now());
+                INSERT INTO chat_identity_directory (id, platform, platform_user_id, tenant_id, nocturne_user_id, label, display_name, is_default, created_at)
+                VALUES (gen_random_uuid(), 'discord', @subject::text, @tenant, @subject, 'me', 'Me', true, now());
                 """,
             "tenant creation invite" => """
                 INSERT INTO tenant_creation_invites (id, created_by_subject_id, token_hash, expires_at, use_count)
@@ -269,8 +269,8 @@ public class OidcLinkLeftoverIntegrationTests : ApiIntegrationTestBase
                 WHERE id NOT IN (SELECT role_id FROM subject_roles WHERE subject_id = @owner) LIMIT 1;
                 """,
             "login code" => """
-                INSERT INTO login_codes (id, tenant_id, subject_id, code_hash, expires_at)
-                VALUES (gen_random_uuid(), @tenant, @subject, md5(@subject::text), now() + interval '10 minutes');
+                INSERT INTO login_codes (id, tenant_id, subject_id, code_hash, purpose, expires_at)
+                VALUES (gen_random_uuid(), @tenant, @subject, md5(@subject::text), 'Login', now() + interval '10 minutes');
                 """,
             "member invite" => """
                 INSERT INTO member_invites (id, tenant_id, created_by_subject_id, token_hash, role_ids, limit_to_24_hours, expires_at, use_count, created_at)

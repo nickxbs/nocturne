@@ -28,11 +28,9 @@ use uuid::Uuid;
 use nocturne_alerts_core::context::{ActiveAlertSnapshot, SensorContext, SensorStateSnapshot};
 use nocturne_alerts_core::engine::{EngineState, Evaluation, OnUnknown, Rule, evaluate_rule};
 use nocturne_alerts_core::enums::{SensorState, WireEnum};
-use nocturne_alerts_core::excursion::{
-    CloseReason, HOLD_BOUND, TrackerRuleConfig, Transition, TransitionType,
-};
+use nocturne_alerts_core::excursion::{CloseReason, HOLD_BOUND, Transition, TransitionType};
 use nocturne_alerts_core::facts::{ContextFact, RuleConditions, rule_reads};
-use nocturne_alerts_core::model::ConditionKind;
+use nocturne_alerts_core::model::{CURRENT_SCHEMA, ConditionKind, SCHEMA_VERSION};
 use nocturne_alerts_core::next_change::RESOLUTION;
 use nocturne_alerts_core::replay::{ReplayEventKind, ReplayOptions, ReplayTick, replay};
 use nocturne_alerts_core::wall_clock::references_wall_clock;
@@ -111,6 +109,7 @@ fn sensor_state_of(mgdl: i64) -> Option<SensorStateSnapshot> {
         state: Some(state),
         since: None,
         until: None,
+        once_lapsed: None,
     })
 }
 
@@ -223,6 +222,7 @@ fn replayed(case: &Case) -> Vec<Event> {
     let options = ReplayOptions {
         include_ticks: false,
         until: Some(case.until),
+        ..ReplayOptions::default()
     };
     replay(&case.rules, ticks, options)
         .unwrap()
@@ -320,6 +320,8 @@ impl<'a> Live<'a> {
                         state: "firing".into(),
                         triggered_at: at,
                         acknowledged_at: None,
+                        unacknowledged_since: None,
+                        delivered_at: (!self.fact_at(at).1).then_some(at),
                     },
                 );
                 Some(if self.fact_at(at).1 {
@@ -363,13 +365,7 @@ impl<'a> Live<'a> {
 
     fn close(&mut self, i: usize, at: DateTime<Utc>) {
         let r = &mut self.rules[i];
-        let config = TrackerRuleConfig {
-            hysteresis_minutes: r.rule.hysteresis_minutes,
-        };
-        let closed = r
-            .state
-            .tracker
-            .close_elapsed_hysteresis(r.rule.id, config, at);
+        let closed = r.state.tracker.close_elapsed_hysteresis(r.rule.id, at);
         if !r.wall_clock {
             r.due = sweep_due(r, at);
         }
@@ -486,9 +482,7 @@ impl<'a> Live<'a> {
 /// on a sweep after `now`.
 fn sweep_due(r: &LiveRule<'_>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let state = r.state.tracker.state(r.rule.id)?;
-    let window_end = state
-        .hysteresis_started_at
-        .map(|started| started + TimeDelta::minutes(i64::from(r.rule.hysteresis_minutes)));
+    let window_end = state.hysteresis_started_at;
     let bound = state
         .hold_pending()
         .then_some(state.held_since)
@@ -571,18 +565,27 @@ fn hidden_opens(replay: &[Event], live: &[Event]) -> usize {
         .sum()
 }
 
-fn threshold(direction: &str, value: i64) -> Value {
-    json!({ "type": "threshold", "threshold": { "direction": direction, "value": value } })
+fn threshold(operator: &str, value: i64) -> Value {
+    json!({ "type": "threshold", "threshold": { "operator": operator, "value": value } })
+}
+
+/// `doc` as a stored tree's root, naming schema 2 (engine-semantics.md §1.2).
+fn rooted(mut doc: Value) -> Value {
+    doc[SCHEMA_VERSION] = json!(CURRENT_SCHEMA);
+    doc
+}
+
+fn operator() -> impl Strategy<Value = &'static str> + Clone {
+    select(vec!["<", "<=", ">", ">="])
 }
 
 fn body() -> impl Strategy<Value = Value> {
     let level = select(vec![70i64, 80, 180]);
-    let leaf = (select(vec!["below", "above"]), level.clone()).prop_map(|(d, v)| threshold(d, v));
-    let margined =
-        (select(vec!["below", "above"]), level.clone(), 1i64..=20).prop_map(|(d, v, m)| {
-            json!({ "type": "threshold",
-                "threshold": { "direction": d, "value": v, "clear_margin": m } })
-        });
+    let leaf = (operator(), level.clone()).prop_map(|(op, v)| threshold(op, v));
+    let margined = (operator(), level.clone(), 1i64..=20).prop_map(|(op, v, m)| {
+        json!({ "type": "threshold",
+            "threshold": { "operator": op, "value": v, "clear_margin": m } })
+    });
     prop_oneof![
         3 => leaf.clone(),
         2 => margined.clone(),
@@ -592,7 +595,7 @@ fn body() -> impl Strategy<Value = Value> {
         2 => (5i64..=40).prop_map(|m| json!({
             "type": "signal_loss", "signal_loss": { "timeout_minutes": m } })),
         1 => (5i64..=40).prop_map(|m| json!({
-            "type": "staleness", "staleness": { "operator": ">=", "value": m } })),
+            "type": "staleness", "staleness": { "operator": ">=", "minutes": m } })),
         2 => (leaf.clone(), 0u32..24, 1u32..24).prop_map(|(child, from, len)| json!({
             "type": "composite", "composite": { "operator": "and", "conditions": [
                 child,
@@ -615,48 +618,45 @@ fn rule_from(n: u128, node: &Value) -> Rule {
     Rule {
         id: Uuid::from_u128(n),
         condition_type: kind,
-        condition_params: node[kind.name()].clone(),
-        hysteresis_minutes: 0,
+        condition_params: rooted(node[kind.name()].clone()),
         auto_resolve_enabled: false,
         auto_resolve_params: None,
         on_unknown: OnUnknown::Hold,
-        glucose_freshness: TimeDelta::minutes(11),
+        glucose_freshness: TimeDelta::minutes(12),
         enabled_at: None,
+        supersedes: Vec::new(),
+        severity: None,
+        renotify: None,
     }
 }
 
 fn rule_of(n: u128) -> impl Strategy<Value = Rule> {
     (
         body(),
-        select(vec![0, 0, 5, 10, 15, 30]),
         prop_oneof![
             2 => Just(None),
-            1 => (select(vec!["below", "above"]), select(vec![70i64, 100, 180]))
-                .prop_map(|(d, v)| Some(threshold(d, v))),
+            1 => (operator(), select(vec![70i64, 100, 180]))
+                .prop_map(|(op, v)| Some(threshold(op, v))),
             1 => (1i64..=15, select(vec![70i64, 100, 180])).prop_map(|(m, v)| Some(json!({
                 "type": "sustained", "sustained": { "minutes": m,
-                    "child": threshold("above", v) } }))),
+                    "child": threshold(">", v) } }))),
         ],
         select(vec![OnUnknown::Hold, OnUnknown::Met, OnUnknown::NotMet]),
-        select(vec![5i64, 11, 20]),
+        select(vec![5i64, 12, 20]),
     )
-        .prop_map(
-            move |(node, hysteresis, auto_resolve, on_unknown, fresh)| Rule {
-                hysteresis_minutes: hysteresis,
-                auto_resolve_enabled: auto_resolve.is_some(),
-                auto_resolve_params: auto_resolve,
-                on_unknown,
-                glucose_freshness: TimeDelta::minutes(fresh),
-                ..rule_from(n, &node)
-            },
-        )
+        .prop_map(move |(node, auto_resolve, on_unknown, fresh)| Rule {
+            auto_resolve_enabled: auto_resolve.is_some(),
+            auto_resolve_params: auto_resolve.map(rooted),
+            on_unknown,
+            glucose_freshness: TimeDelta::minutes(fresh),
+            ..rule_from(n, &node)
+        })
 }
 
 /// An IOB rule, read by the samples and the IOB writes.
 fn iob_rule() -> impl Strategy<Value = Rule> {
-    (1i64..=4, select(vec![0, 5, 10])).prop_map(|(units, hysteresis)| Rule {
-        hysteresis_minutes: hysteresis,
-        ..rule_from(
+    (1i64..=4).prop_map(|units| {
+        rule_from(
             4,
             &json!({ "type": "iob", "iob": { "operator": ">", "value": units } }),
         )
@@ -666,24 +666,27 @@ fn iob_rule() -> impl Strategy<Value = Rule> {
 /// A rule over rule 1's open excursion, alone or with a reading.
 fn child_rule() -> impl Strategy<Value = Rule> {
     let parent = Uuid::from_u128(1).to_string();
-    let state = move |for_minutes: Option<i64>| {
-        let mut payload = json!({ "alert_id": parent, "state": "firing" });
+    let state = move |state: &str, for_minutes: Option<i64>| {
+        let mut payload = json!({ "alert_id": parent, "state": state });
         if let Some(m) = for_minutes {
             payload["for_minutes"] = json!(m);
         }
         json!({ "type": "alert_state", "alert_state": payload })
     };
-    (proptest::option::of(0i64..=15), proptest::bool::ANY).prop_map(
-        move |(for_minutes, with_low)| {
+    (
+        select(vec!["firing", "delivered"]),
+        proptest::option::of(0i64..=15),
+        proptest::bool::ANY,
+    )
+        .prop_map(move |(word, for_minutes, with_low)| {
             let node = if with_low {
                 json!({ "type": "composite", "composite": { "operator": "and",
-                "conditions": [state(for_minutes), threshold("below", 80)] } })
+                "conditions": [state(word, for_minutes), threshold("<", 80)] } })
             } else {
-                state(for_minutes)
+                state(word, for_minutes)
             };
             rule_from(5, &node)
-        },
-    )
+        })
 }
 
 fn rules() -> impl Strategy<Value = Vec<Rule>> {
@@ -926,23 +929,21 @@ fn fixed_cases_pair() {
             .map(|(m, v)| (m, v, 0))
             .collect()
     };
-    let low = threshold("below", 70);
+    let low = threshold("<", 70);
 
-    let mut hysteresis = fixed_rule(low.clone());
-    hysteresis.hysteresis_minutes = 15;
+    let flapping_low = fixed_rule(low.clone());
 
     let sustained = fixed_rule(json!({
         "type": "sustained", "sustained": { "minutes": 15, "child": low } }));
 
     let mut rearm = fixed_rule(low.clone());
     rearm.auto_resolve_enabled = true;
-    rearm.auto_resolve_params = Some(threshold("below", 100));
+    rearm.auto_resolve_params = Some(rooted(threshold("<", 100)));
 
     let gap = [(0, 60, 0), (5, 60, 0), (60, 60, 0), (65, 90, 0)];
     let on_unknown = [OnUnknown::Hold, OnUnknown::Met, OnUnknown::NotMet].map(|word| {
         let mut r = fixed_rule(low.clone());
         r.on_unknown = word;
-        r.hysteresis_minutes = 10;
         fixed(r, &gap, 90)
     });
 
@@ -954,7 +955,7 @@ fn fixed_cases_pair() {
         ] } }));
 
     let cases = [
-        fixed(hysteresis, &every5(&[60, 80, 60, 80, 80, 80, 80]), 60),
+        fixed(flapping_low, &every5(&[60, 80, 60, 80, 80, 80, 80]), 60),
         fixed(
             sustained,
             &every5(&[60, 60, 60, 60, 80, 60, 60, 60, 60]),
@@ -1195,15 +1196,15 @@ fn a_backfilled_day_goes_stale_across_a_gap() {
     };
     let past = |m: i64| TimeDelta::minutes(m) + RESOLUTION;
     assert_eq!(
-        fires(OnUnknown::Met, threshold("above", 200), 60, 60),
-        vec![past(16), past(81)]
+        fires(OnUnknown::Met, threshold(">", 200), 60, 60),
+        vec![past(17), past(82)]
     );
     assert_eq!(
-        fires(OnUnknown::NotMet, threshold("below", 70), 60, 60),
+        fires(OnUnknown::NotMet, threshold("<", 70), 60, 60),
         vec![TimeDelta::zero(), TimeDelta::minutes(65)]
     );
     assert_eq!(
-        fires(OnUnknown::Hold, threshold("below", 70), 60, 60),
+        fires(OnUnknown::Hold, threshold("<", 70), 60, 60),
         vec![TimeDelta::zero()]
     );
 }
@@ -1218,11 +1219,9 @@ fn sample(n: usize) -> Vec<Case> {
 /// The pairing is not vacuous, and it sees a host that does not sweep. Against
 /// a host that sweeps every 30 s, replay shows far more openings than it hides.
 /// It hides one through the sweep's phase alone (engine-semantics.md §8): a
-/// change less than 30 s before a hysteresis window ends, which replay resumes
-/// and the sweep closes and opens again; a wall-clock rule's not-true instants,
-/// recorded at each sweep live and at each change in replay, which move a
-/// sustained run's start; and an `alert_state` child's `for_minutes`, restarted
-/// where replay opens its parent again.
+/// wall-clock rule's not-true instants, recorded at each sweep live and at each
+/// change in replay, which move a sustained run's start; and an `alert_state`
+/// child's `for_minutes`, restarted where replay opens its parent again.
 #[test]
 fn the_pairing_opens_and_closes_excursions_and_needs_the_sweep() {
     #[derive(Debug, Default)]
@@ -1231,7 +1230,6 @@ fn the_pairing_opens_and_closes_excursions_and_needs_the_sweep() {
         opened: usize,
         closed: usize,
         resolved: usize,
-        resumed: usize,
         between: usize,
         late: usize,
         imported: usize,
@@ -1261,7 +1259,6 @@ fn the_pairing_opens_and_closes_excursions_and_needs_the_sweep() {
         t.opened += usize::from(has(ReplayEventKind::Fired));
         t.closed += usize::from(has(ReplayEventKind::Closed));
         t.resolved += usize::from(has(ReplayEventKind::AutoResolved));
-        t.resumed += usize::from(has(ReplayEventKind::HysteresisResumed));
         t.suppressed += usize::from(has(ReplayEventKind::SuppressedByDnd));
         t.between += usize::from(events.iter().any(|e| !ticks.contains(&e.0)));
         t.late += usize::from(
@@ -1300,7 +1297,6 @@ fn the_pairing_opens_and_closes_excursions_and_needs_the_sweep() {
     assert!(t.opened * 2 >= t.cases, "{t:?}");
     assert!(t.closed * 3 >= t.cases, "{t:?}");
     assert!(t.resolved * 10 >= t.cases, "{t:?}");
-    assert!(t.resumed * 20 >= t.cases, "{t:?}");
     assert!(t.between * 4 >= t.cases, "{t:?}");
     assert!(t.late * 4 >= t.cases, "{t:?}");
     assert!(t.imported * 4 >= t.cases, "{t:?}");

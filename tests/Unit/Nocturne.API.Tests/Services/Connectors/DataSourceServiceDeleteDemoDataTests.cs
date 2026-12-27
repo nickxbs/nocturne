@@ -3,11 +3,14 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using Nocturne.API.Services.Audit;
 using Nocturne.API.Services.Connectors;
 using Nocturne.API.Services.Demo;
+using Nocturne.API.Services.Profiles;
 using Nocturne.Core.Constants;
 using Nocturne.Core.Contracts.Audit;
 using Nocturne.Core.Contracts.Connectors;
+using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Contracts.V4.Repositories;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
@@ -55,14 +58,16 @@ public class DataSourceServiceDeleteDemoDataTests : IDisposable
     private NocturneDbContext NewContext() => _db.CreateContext(TenantId);
 
     private DataSourceService CreateService(NocturneDbContext context) => new(
-        new SourceOwnedDataRepository(context.AsFactory(), Mock.Of<IAuditContext>()),
-        new SourceOwnedDataRepository(context.AsFactory(), Mock.Of<IAuditContext>()),
-        new DemoDataPurgeRepository(context.AsFactory(), TimeProvider.System, Mock.Of<IServiceScopeFactory>()),
-        new ConnectorConfigurationRepository(context.AsFactory()),
+        new SourceOwnedDataRepository(context.AsFactory(), new AuditContext(), Mock.Of<IStatusOverrideKeeper>()),
+        new SourceOwnedDataRepository(context.AsFactory(), new AuditContext(), Mock.Of<IStatusOverrideKeeper>()),
+        new DemoDataPurgeRepository(context.AsFactory(), TimeProvider.System, Mock.Of<IServiceScopeFactory>(), Mock.Of<IStatusOverrideKeeper>()),
+        new ConnectorConfigurationRepository(context.AsFactory(), time: TimeProvider.System),
         _sensorGlucose.Object,
         _meterGlucose.Object,
         _calibrations.Object,
-        Mock.Of<IAuditContext>(),
+        Mock.Of<ITherapySettingsRepository>(),
+        Mock.Of<IRemoteControlRegistrationPurge>(),
+        new AuditContext(),
         _connectorConfig.Object,
         Nocturne.API.Tests.Infrastructure.ProfileActivationTestDeps.Writer(context),
         [],

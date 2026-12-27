@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
+using Nocturne.Core.Constants;
 using Nocturne.Core.Models;
 
 namespace Nocturne.Infrastructure.Data.Entities;
@@ -26,21 +27,21 @@ public class ConnectorFoodEntryEntity : ITenantScoped, ISystemTimestamped
     /// Source connector identifier (e.g., "myfitnesspal-connector")
     /// </summary>
     [Column("connector_source")]
-    [MaxLength(50)]
+    [MaxLength(ColumnLengths.ConnectorFoodEntry.ConnectorSource)]
     public string ConnectorSource { get; set; } = string.Empty;
 
     /// <summary>
     /// Entry ID from the connector source
     /// </summary>
     [Column("external_entry_id")]
-    [MaxLength(255)]
+    [MaxLength(ColumnLengths.ConnectorFoodEntry.ExternalEntryId)]
     public string ExternalEntryId { get; set; } = string.Empty;
 
     /// <summary>
     /// Food ID from the connector source
     /// </summary>
     [Column("external_food_id")]
-    [MaxLength(255)]
+    [MaxLength(ColumnLengths.ConnectorFoodEntry.ExternalFoodId)]
     public string ExternalFoodId { get; set; } = string.Empty;
 
     /// <summary>
@@ -48,6 +49,14 @@ public class ConnectorFoodEntryEntity : ITenantScoped, ISystemTimestamped
     /// </summary>
     [Column("food_id")]
     public Guid? FoodId { get; set; }
+
+    /// <summary>
+    /// The name of the food as the connector source sent it, null on a row stored before it was recorded
+    /// </summary>
+    [Column("food_name")]
+    [MaxLength(ColumnLengths.ConnectorFoodEntry.FoodName)]
+    [FitToColumn]
+    public string? FoodName { get; set; }
 
     /// <summary>
     /// When the food was consumed
@@ -65,32 +74,45 @@ public class ConnectorFoodEntryEntity : ITenantScoped, ISystemTimestamped
     /// Meal name (Breakfast/Lunch/Dinner/Snack)
     /// </summary>
     [Column("meal_name")]
-    [MaxLength(50)]
+    [MaxLength(ColumnLengths.ConnectorFoodEntry.MealName)]
+    [FitToColumn]
     public string MealName { get; set; } = string.Empty;
 
     /// <summary>
-    /// Total carbs for the entry
+    /// Total carbs for the entry, when the source reports them
     /// </summary>
     [Column("carbs")]
-    public decimal Carbs { get; set; }
+    public decimal? Carbs { get; set; }
 
     /// <summary>
-    /// Total protein for the entry
+    /// Total protein for the entry, when the source reports it
     /// </summary>
     [Column("protein")]
-    public decimal Protein { get; set; }
+    public decimal? Protein { get; set; }
 
     /// <summary>
-    /// Total fat for the entry
+    /// Total fat for the entry, when the source reports it
     /// </summary>
     [Column("fat")]
-    public decimal Fat { get; set; }
+    public decimal? Fat { get; set; }
 
     /// <summary>
-    /// Energy in kilojoules for the consumed serving
+    /// Energy in kilojoules for the consumed serving, when the source reports it
     /// </summary>
     [Column("energy")]
-    public decimal Energy { get; set; }
+    public decimal? Energy { get; set; }
+
+    /// <summary>
+    /// Dietary fibre in grams for the entry, when the source reports it
+    /// </summary>
+    [Column("fiber")]
+    public decimal? Fiber { get; set; }
+
+    /// <summary>
+    /// Every nutrient the source reported (<see cref="Core.Models.ConnectorFoodEntry.Nutrients"/>), serialized
+    /// </summary>
+    [Column("nutrients", TypeName = "jsonb")]
+    public string? Nutrients { get; set; }
 
     /// <summary>
     /// Number of servings for the entry
@@ -102,7 +124,8 @@ public class ConnectorFoodEntryEntity : ITenantScoped, ISystemTimestamped
     /// Serving description provided by the connector
     /// </summary>
     [Column("serving_description")]
-    [MaxLength(100)]
+    [MaxLength(ColumnLengths.ConnectorFoodEntry.ServingDescription)]
+    [FitToColumn]
     public string? ServingDescription { get; set; }
 
     /// <summary>
@@ -114,7 +137,9 @@ public class ConnectorFoodEntryEntity : ITenantScoped, ISystemTimestamped
 
     /// <summary>
     /// The carb intake this entry was matched to. Set only while <see cref="Status"/> is
-    /// <see cref="ConnectorFoodEntryStatus.Matched"/>, and null on a row matched before it was recorded.
+    /// <see cref="ConnectorFoodEntryStatus.Matched"/>, or <see cref="ConnectorFoodEntryStatus.Deleted"/> on the row a
+    /// purge left of a matched entry (<see cref="Repositories.ConnectorFoodEntryRepository.PurgeSourceAsync"/>), and
+    /// null on a row matched before it was recorded.
     /// </summary>
     [Column("matched_carb_intake_id")]
     public Guid? MatchedCarbIntakeId { get; set; }

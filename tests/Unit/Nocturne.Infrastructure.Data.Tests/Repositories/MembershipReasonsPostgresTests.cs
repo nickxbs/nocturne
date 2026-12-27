@@ -12,6 +12,7 @@ using Nocturne.Infrastructure.Data.Services;
 using Nocturne.Tests.Shared.Infrastructure;
 using Npgsql;
 using Xunit;
+using Nocturne.Tests.Shared.Logging;
 
 namespace Nocturne.Infrastructure.Data.Tests.Repositories;
 
@@ -35,20 +36,7 @@ public class MembershipReasonsPostgresTests(MembershipReasonsPostgresTests.Datab
         AuthAuditEventType.HistoryLimitChanged, AuthAuditEventType.AccessEndChanged,
     ];
 
-    public sealed class Database : IAsyncLifetime
-    {
-        public string AppConnectionString { get; private set; } = string.Empty;
-        public string MigratorConnectionString { get; private set; } = string.Empty;
-
-        public async Task InitializeAsync()
-        {
-            var database = await SharedPostgres.CreateMigratedDatabaseAsync("membership_reasons");
-            AppConnectionString = database.AppConnectionString;
-            MigratorConnectionString = database.MigratorConnectionString;
-        }
-
-        public Task DisposeAsync() => Task.CompletedTask;
-    }
+    public sealed class Database() : MigratedDatabase("membership_reasons");
 
     private static NocturneDbContext Context(string connectionString, Guid tenant) =>
         TestContexts.Context(connectionString, tenant);
@@ -61,14 +49,11 @@ public class MembershipReasonsPostgresTests(MembershipReasonsPostgresTests.Datab
     {
         var app = connectionString ?? database.AppConnectionString;
         var tenant = Guid.NewGuid();
-        await NpgsqlTestCommands.ExecuteAsync(Migrator(app), $"""
-            INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-            VALUES ('{tenant}', '{slug}-{tenant:N}', 'membership-reasons', true, now(), now());
-            """);
+        await NpgsqlTestCommands.SeedTenantAsync(Migrator(app), tenant, $"{slug}-{tenant:N}", "membership-reasons");
 
         var factory = new SuppliedContextFactory(() => Context(app, tenant));
         var members = new TenantMembershipRepository(factory, AccountLinkRoutes.Off);
-        var owner = await new SubjectRepository(factory, AccountLinkRoutes.Off).CreateAsync(new NewSubject($"{slug}-owner"), Ct);
+        var owner = await new SubjectRepository(factory, AccountLinkRoutes.Off, time: TimeProvider.System).CreateAsync(new NewSubject($"{slug}-owner"), Ct);
         await members.SeedRolesAsync(tenant, Ct);
         var ownerRole = (await members.FindRoleIdBySlugAsync(tenant, RoleSeeds.Owner, Ct))!.Value;
         var viewerRole = (await members.FindRoleIdBySlugAsync(tenant, RoleSeeds.Viewer, Ct))!.Value;
@@ -78,7 +63,7 @@ public class MembershipReasonsPostgresTests(MembershipReasonsPostgresTests.Datab
     }
 
     private async Task<Guid> NewSubjectAsync(Seeded seeded, string name) =>
-        await new SubjectRepository(seeded.Factory, AccountLinkRoutes.Off).CreateAsync(new NewSubject(name), Ct);
+        await new SubjectRepository(seeded.Factory, AccountLinkRoutes.Off, time: TimeProvider.System).CreateAsync(new NewSubject(name), Ct);
 
     private async Task<Guid> MemberIdAsync(Seeded seeded, Guid subject) =>
         (await seeded.Members.FindMemberAsync(seeded.Tenant, subject, Ct))!.Id;
@@ -147,7 +132,7 @@ public class MembershipReasonsPostgresTests(MembershipReasonsPostgresTests.Datab
         (await s.Members.GetMemberAsync(s.Tenant, member, Ct))!.Roles.Select(r => r.RoleId)
             .Should().BeEquivalentTo([s.CaretakerRole, s.ViewerRole]);
 
-        (await s.Members.DeleteRoleAsync(s.Tenant, s.CaretakerRole, Now, Ct)).Should().Be(RoleChangeOutcome.Changed);
+        (await s.Members.DeleteRoleAsync(s.Tenant, s.CaretakerRole, caller: null, Now, Ct)).Should().Be(RoleChangeOutcome.Changed);
         await AssertEveryMemberMatchesAsync(s);
         (await NpgsqlTestCommands.ScalarAsync<long>(database.MigratorConnectionString,
             $"SELECT count(*) FROM tenant_member_reason_roles WHERE tenant_role_id = '{s.CaretakerRole}'")).Should().Be(0);
@@ -159,7 +144,7 @@ public class MembershipReasonsPostgresTests(MembershipReasonsPostgresTests.Datab
     }
 
     [Fact]
-    public async Task RemovingASubjectsMemberships_RemovesTheirReasons()
+    public async Task DeletingASubjectEvenAsLastOwner_RemovesTheirReasons()
     {
         var a = await SeedTenantAsync("subject-a");
         var b = await SeedTenantAsync("subject-b");
@@ -168,7 +153,8 @@ public class MembershipReasonsPostgresTests(MembershipReasonsPostgresTests.Datab
         await b.Members.AddMemberAsync(new NewTenantMember(b.Tenant, subject, [b.ViewerRole]) { How = MembershipJoinHow.Direct, By = null }, Ct);
         var memberIds = new[] { await MemberIdAsync(a, subject), await MemberIdAsync(b, subject) };
 
-        (await a.Members.RemoveMembershipsOfSubjectAsync(subject, Ct)).Removed.Should().Be(2);
+        (await SubjectDeletions.DeleteEvenLastOwnerAsync(a.Factory, AccountLinkRoutes.Off, subject, Ct)).Change
+            .Should().BeOfType<SubjectChange.Changed>();
 
         await AssertEveryMemberMatchesAsync(a);
         await AssertEveryMemberMatchesAsync(b);
@@ -193,6 +179,7 @@ public class MembershipReasonsPostgresTests(MembershipReasonsPostgresTests.Datab
             var members = new TenantMembershipRepository(unit, AccountLinkRoutes.Off);
             await unit.CommitAsync(async token =>
             {
+                await TenantMembershipRepository.LockOwnerChangeAsync(unit, s.Tenant, subject, token);
                 (await members.RemoveMemberUnlessLastOwnerAsync(s.Tenant, ended, MembershipEndHow.Removed, Now, token)).Outcome.Should().Be(OwnerGuardedChange.Changed);
                 await unit.Context.SaveChangesAsync(token);
                 (await members.AddMemberAsync(new NewTenantMember(s.Tenant, subject, [s.CaretakerRole], ["glucose.read"]) { How = MembershipJoinHow.Direct, By = null }, token))
@@ -211,11 +198,12 @@ public class MembershipReasonsPostgresTests(MembershipReasonsPostgresTests.Datab
             await db.SaveChangesAsync();
             foreach (var row in rows)
             {
-                DevSnapshotMemberships.Restore(
+                await DevSnapshotMemberships.RestoreAsync(
                     db,
                     new TenantMemberEntity { Id = Guid.CreateVersion7(), TenantId = row.TenantId, SubjectId = row.SubjectId },
                     new MembershipGrant([s.ViewerRole], row.DirectPermissions, row.LimitTo24Hours, AccessEndsAt: null),
-                    createdFromInviteId: null);
+                    createdFromInviteId: null,
+                    Ct);
             }
 
             await db.SaveChangesAsync();
@@ -291,7 +279,7 @@ public class MembershipReasonsPostgresTests(MembershipReasonsPostgresTests.Datab
         var teamReasonsBefore = await NpgsqlTestCommands.ScalarAsync<long>(
             migrator, $"SELECT count(*) FROM tenant_member_reasons WHERE tenant_member_id = '{team}'");
 
-        var logger = new RecordingLogger();
+        var logger = new ListLogger();
         await DatabaseInitializationExtensions.ReconcileMembershipReasonsAsync(migrator, Now, TeamWrites.Apply(Now), logger, Ct);
 
         (await RowsAsync(migrator)).Where(r => !r.StartsWith(team.ToString())).Should().Equal(
@@ -324,7 +312,7 @@ public class MembershipReasonsPostgresTests(MembershipReasonsPostgresTests.Datab
     public async Task TheStartupCheck_OnACleanDatabase_LogsAndWritesNothing()
     {
         var (app, migrator) = await FreshDatabaseAsync("reasons_clean");
-        var empty = new RecordingLogger();
+        var empty = new ListLogger();
         await DatabaseInitializationExtensions.ReconcileMembershipReasonsAsync(migrator, Now, TeamWrites.Apply(Now), empty, Ct);
         empty.Entries.Should().BeEmpty("no table holds a row");
 
@@ -332,7 +320,7 @@ public class MembershipReasonsPostgresTests(MembershipReasonsPostgresTests.Datab
         await s.Members.AddMemberAsync(new NewTenantMember(s.Tenant, await NewSubjectAsync(s, "clean-member"), [s.ViewerRole], []) { How = MembershipJoinHow.Direct, By = null }, Ct);
         var reasonsBefore = await ReasonsAsync(migrator);
 
-        var logger = new RecordingLogger();
+        var logger = new ListLogger();
         await DatabaseInitializationExtensions.ReconcileMembershipReasonsAsync(migrator, Now, TeamWrites.Apply(Now), logger, Ct);
 
         logger.Entries.Should().BeEmpty();
@@ -404,7 +392,7 @@ public class MembershipReasonsPostgresTests(MembershipReasonsPostgresTests.Datab
                 expected = [AuthAuditEventType.RoleAssigned];
                 break;
             default:
-                (await s.Members.DeleteRoleAsync(s.Tenant, s.CaretakerRole, Now, Ct)).Should().Be(RoleChangeOutcome.Changed);
+                (await s.Members.DeleteRoleAsync(s.Tenant, s.CaretakerRole, caller: null, Now, Ct)).Should().Be(RoleChangeOutcome.Changed);
                 expected = [AuthAuditEventType.RoleRemoved];
                 break;
         }
@@ -446,11 +434,33 @@ public class MembershipReasonsPostgresTests(MembershipReasonsPostgresTests.Datab
         var s = await SeedTenantAsync("malformed", app);
         await SeedBareMemberAsync(s, await NewSubjectAsync(s, "malformed-member"), """{"not":"a list"}""", s.ViewerRole, migrator);
 
-        var logger = new RecordingLogger();
+        var logger = new ListLogger();
         var check = () => DatabaseInitializationExtensions.ReconcileMembershipReasonsAsync(migrator, Now, TeamWrites.Apply(Now), logger, Ct);
 
-        await check.Should().NotThrowAsync();
+        (await check.Should().NotThrowAsync()).Which.Should().BeFalse("a membership it could not check leaves the step unfinished");
         logger.Entries.Should().ContainSingle(e => e.Level == LogLevel.Error);
+    }
+
+    [Fact]
+    public async Task TheStartupCheck_OverADefectInTheTeamReasonWrite_LogsOneErrorAndDoesNotThrow()
+    {
+        var (app, migrator) = await FreshDatabaseAsync("reasons_defect");
+        var s = await SeedTenantAsync("defect", app);
+        var subject = await NewSubjectAsync(s, "defect-member");
+        await s.Members.AddMemberAsync(new NewTenantMember(s.Tenant, subject, [s.ViewerRole]) { How = MembershipJoinHow.Direct, By = null }, Ct);
+        var (accessSql, access) = TeamReasonSql.NewAccess(s.Tenant, "Clinic");
+        await NpgsqlTestCommands.ExecuteAsync(migrator, $"""
+            {accessSql}
+            {TeamReasonSql.Staff(access, subject, s.CaretakerRole, false, null)}
+            """);
+
+        var logger = new ListLogger();
+        var check = () => DatabaseInitializationExtensions.ReconcileMembershipReasonsAsync(
+            migrator, Now, (_, _, _) => throw new NullReferenceException(), logger, Ct);
+
+        (await check.Should().NotThrowAsync()).Which.Should().BeFalse("a membership it could not check leaves the step unfinished");
+        logger.Entries.Should().ContainSingle(e => e.Level == LogLevel.Error)
+            .Which.Message.Should().StartWith("Could not check memberships against their reasons");
     }
 
     private static async Task<List<Guid>> AuditIdsAsync(Seeded seeded, Guid subject)
@@ -518,18 +528,5 @@ public class MembershipReasonsPostgresTests(MembershipReasonsPostgresTests.Datab
         while (await reader.ReadAsync())
             rows.Add(reader.GetString(0));
         return rows;
-    }
-
-    private sealed class RecordingLogger : ILogger
-    {
-        public List<(LogLevel Level, string Message)> Entries { get; } = [];
-
-        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-
-        public bool IsEnabled(LogLevel logLevel) => true;
-
-        public void Log<TState>(
-            LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
-            Entries.Add((logLevel, formatter(state, exception)));
     }
 }

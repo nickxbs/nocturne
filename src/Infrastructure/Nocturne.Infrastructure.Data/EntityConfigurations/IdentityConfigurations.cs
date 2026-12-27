@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
+using Nocturne.Core.Models.Authorization;
 using Nocturne.Infrastructure.Data.Entities;
 
 namespace Nocturne.Infrastructure.Data.EntityConfigurations;
@@ -18,9 +19,35 @@ internal sealed class SubjectEntityConfiguration : IEntityTypeConfiguration<Subj
 
         entity.Property(e => e.IsActive).HasDefaultValue(true);
 
+        entity.Property(e => e.Kind).HasConversion<string>().HasDefaultValue(SubjectKind.Local);
+
         // Per-user display preferences stored as a JSONB blob (semantic comparison is
         // applied by the relational jsonb-string value-comparer NocturneDbContext configures).
         entity.Property(e => e.Preferences).HasColumnType("jsonb");
+    }
+}
+
+internal sealed class RemoteAccountEntityConfiguration : IEntityTypeConfiguration<RemoteAccountEntity>
+{
+    public void Configure(EntityTypeBuilder<RemoteAccountEntity> entity)
+    {
+        entity
+            .HasOne(a => a.Subject)
+            .WithOne(s => s.RemoteAccount)
+            .HasForeignKey<RemoteAccountEntity>(a => a.SubjectId)
+            .OnDelete(DeleteBehavior.Cascade);
+
+        // A peer that still has accounts here is not removed from under them.
+        entity
+            .HasOne(a => a.Peer)
+            .WithMany()
+            .HasForeignKey(a => a.PeerId)
+            .OnDelete(DeleteBehavior.Restrict);
+
+        entity
+            .HasIndex(a => new { a.PeerId, a.RemoteSubjectId })
+            .HasDatabaseName("ux_remote_accounts_peer_remote_subject")
+            .IsUnique();
     }
 }
 
@@ -87,6 +114,7 @@ internal sealed class OidcProviderEntityConfiguration : IEntityTypeConfiguration
             .HasDatabaseName("ix_oidc_providers_is_enabled");
 
         entity.Property(e => e.ClaimMappingsJson).HasDefaultValue("{}");
+        entity.Property(e => e.ClientSecretUnreadable).HasDefaultValue(false);
         entity.Property(e => e.IsEnabled).HasDefaultValue(true);
         entity.Property(e => e.DisplayOrder).HasDefaultValue(0);
     }
@@ -176,6 +204,18 @@ internal sealed class TotpStepUpTokenEntityConfiguration : IEntityTypeConfigurat
         // The cleanup sweep deletes by expiry.
         entity.HasIndex(e => e.ExpiresAt);
         entity.HasOne(e => e.Subject).WithMany().HasForeignKey(e => e.SubjectId);
+    }
+}
+
+internal sealed class PendingIdentityLinkEntityConfiguration : IEntityTypeConfiguration<PendingIdentityLinkEntity>
+{
+    public void Configure(EntityTypeBuilder<PendingIdentityLinkEntity> entity)
+    {
+        entity.HasIndex(e => e.SubjectId);
+        // The cleanup sweep deletes by expiry.
+        entity.HasIndex(e => e.ExpiresAt);
+        entity.HasOne(e => e.Subject).WithMany().HasForeignKey(e => e.SubjectId).OnDelete(DeleteBehavior.Cascade);
+        entity.HasOne(e => e.Provider).WithMany().HasForeignKey(e => e.ProviderId).OnDelete(DeleteBehavior.Cascade);
     }
 }
 

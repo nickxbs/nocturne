@@ -34,18 +34,11 @@ public class MemberHistoryReaderPostgresTests(TenantMembershipRepositoryPostgres
         await using (var conn = new NpgsqlConnection(database.MigratorConnectionString))
         {
             await conn.OpenAsync();
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-                VALUES (@id, @slug, 'member-history-test', true, now(), now())
-                """;
-            cmd.Parameters.Add(new NpgsqlParameter("@id", tenant));
-            cmd.Parameters.Add(new NpgsqlParameter("@slug", $"{slug}-{tenant:N}"));
-            await cmd.ExecuteNonQueryAsync();
+            await conn.SeedTenantAsync(tenant, $"{slug}-{tenant:N}", "member-history-test");
         }
 
         var factory = new SuppliedContextFactory(() => Context(tenant));
-        var subjects = new SubjectRepository(factory, AccountLinkRoutes.Off);
+        var subjects = new SubjectRepository(factory, AccountLinkRoutes.Off, time: TimeProvider.System);
         var member = await subjects.CreateAsync(new NewSubject($"{slug}-member"), CancellationToken.None);
         var actor = await subjects.CreateAsync(new NewSubject($"{slug}-actor"), CancellationToken.None);
         return new Seeded(tenant, member, actor, new MemberHistoryReader(factory));
@@ -144,7 +137,7 @@ public class MemberHistoryReaderPostgresTests(TenantMembershipRepositoryPostgres
     public async Task TheMemberFilterMatchesTheTargetAndDropsRoleChangesWithNoTarget()
     {
         var s = await SeedAsync("hd");
-        var other = await new SubjectRepository(new SuppliedContextFactory(() => Context(s.Tenant)), AccountLinkRoutes.Off)
+        var other = await new SubjectRepository(new SuppliedContextFactory(() => Context(s.Tenant)), AccountLinkRoutes.Off, time: TimeProvider.System)
             .CreateAsync(new NewSubject("hd-other"), CancellationToken.None);
         var mine = await AddAsync(s.Tenant, AuthAuditEventType.RoleAssigned, Tenant("role", "viewer"), s.Member, s.Actor);
         await AddAsync(s.Tenant, AuthAuditEventType.RoleAssigned, Tenant("role", "viewer"), other, s.Actor);
@@ -279,7 +272,7 @@ public class MemberHistoryReaderPostgresTests(TenantMembershipRepositoryPostgres
     public async Task NamesResolveAndADeletedSubjectGivesANullName()
     {
         var s = await SeedAsync("hh");
-        var gone = await new SubjectRepository(new SuppliedContextFactory(() => Context(s.Tenant)), AccountLinkRoutes.Off)
+        var gone = await new SubjectRepository(new SuppliedContextFactory(() => Context(s.Tenant)), AccountLinkRoutes.Off, time: TimeProvider.System)
             .CreateAsync(new NewSubject("hh-gone"), CancellationToken.None);
         await AddAsync(s.Tenant, AuthAuditEventType.RoleAssigned, Tenant("role", "viewer"), s.Member, s.Actor, minute: 1);
         await AddAsync(s.Tenant, AuthAuditEventType.RoleAssigned, Tenant("role", "viewer"), gone, gone, minute: 2);

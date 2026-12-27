@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
 using Moq;
 using Nocturne.API.Controllers.Authentication;
+using Nocturne.API.Services.Auth;
 using Nocturne.API.Tests.Integration.Infrastructure;
 using Nocturne.Core.Contracts.Auth;
 using Nocturne.Core.Contracts.Identity;
@@ -30,7 +31,7 @@ namespace Nocturne.API.Tests.Integration.Auth;
 /// on that tenant's host is. Only the WebAuthn verification is stubbed: it stores a credential through the
 /// real repository, as the real one does once the attestation checks out.
 /// </remarks>
-[Collection(ApiIntegrationShards.One)]
+[Collection(ApiIntegrationShards.Eight)]
 [Trait("Category", "Integration")]
 public class AccessRequestCeremonyTenantIsolationTests : ApiIntegrationTestBase
 {
@@ -87,7 +88,7 @@ public class AccessRequestCeremonyTenantIsolationTests : ApiIntegrationTestBase
         var approvedByB = await ownerB.PostAsJsonAsync(
             $"/api/v4/membership-requests/{request.Id}/approve", new { roleIds = new[] { _roleB } });
         approvedByB.StatusCode.Should().Be(HttpStatusCode.BadRequest);
-        (await approvedByB.Content.ReadFromJsonAsync<DecideMembershipRequestResult>())!.Error.Should().Be("Request not found.");
+        (await approvedByB.Content.ReadFromJsonAsync<ProblemDetails>())!.Detail.Should().Be("Request not found.");
 
         (await ownerA.GetFromJsonAsync<List<MembershipRequestDto>>("/api/v4/membership-requests"))
             .Should().ContainSingle(r => r.Id == request.Id, "the owner of B decided nothing");
@@ -140,7 +141,8 @@ public class AccessRequestCeremonyTenantIsolationTests : ApiIntegrationTestBase
 
     private PasskeyController ControllerOn(IServiceProvider services, IPasskeyService webAuthn, string slug)
     {
-        var controller = ActivatorUtilities.CreateInstance<PasskeyController>(services, webAuthn);
+        var controller = ActivatorUtilities.CreateInstance<PasskeyController>(
+            services, webAuthn, ActivatorUtilities.CreateInstance<PasskeyEnrolment>(services, webAuthn));
         var http = new DefaultHttpContext { RequestServices = services };
         http.Request.Host = new HostString($"{slug}.{_baseDomain}");
         controller.ControllerContext = new ControllerContext { HttpContext = http };
@@ -188,8 +190,7 @@ public class AccessRequestCeremonyTenantIsolationTests : ApiIntegrationTestBase
                     AttestationResponseJson = "{}",
                     ChallengeToken = "challenge-token",
                 },
-                services.GetRequiredService<IServiceScopeFactory>(),
-                credentials))
+                services.GetRequiredService<IServiceScopeFactory>()))
             .Should().BeOfType<OkResult>();
 
         return enrolling!.Value;

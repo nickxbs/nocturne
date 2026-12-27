@@ -11,7 +11,10 @@ using Nocturne.API.Authorization;
 using Nocturne.API.Controllers.Authentication;
 using Nocturne.API.Controllers.V4.Analytics;
 using Nocturne.API.Controllers.V4.Identity;
+using Nocturne.API.Controllers.V4.Monitoring;
 using Nocturne.API.Controllers.V4.Platform;
+using Nocturne.API.Controllers.V4.Relay;
+using Nocturne.API.Controllers.V4.Wrapped;
 using Nocturne.Core.Models.Authorization;
 using Xunit;
 
@@ -31,6 +34,7 @@ public class RequireInteractiveSessionTests
     {
         { typeof(DirectGrantController), nameof(DirectGrantController.Create) },
         { typeof(DirectGrantController), nameof(DirectGrantController.List) },
+        { typeof(DirectGrantController), nameof(DirectGrantController.GetScopeOptions) },
         { typeof(DirectGrantController), nameof(DirectGrantController.Revoke) },
         { typeof(DirectGrantController), nameof(DirectGrantController.Keep) },
 
@@ -58,11 +62,17 @@ public class RequireInteractiveSessionTests
         { typeof(OidcController), nameof(OidcController.Link) },
         { typeof(OidcController), nameof(OidcController.LinkCallback) },
         { typeof(OidcController), nameof(OidcController.UnlinkIdentity) },
+        { typeof(PendingIdentityLinkController), nameof(PendingIdentityLinkController.Add) },
+        { typeof(PendingIdentityLinkController), nameof(PendingIdentityLinkController.Decline) },
 
         { typeof(ChatIdentityController), nameof(ChatIdentityController.ClaimLink) },
+        { typeof(RelayDiscordController), nameof(RelayDiscordController.AuthorizeRelayDiscord) },
+        { typeof(RelayDiscordController), nameof(RelayDiscordController.ReadRelayDiscordClaim) },
+        { typeof(ConnectedAppsController), nameof(ConnectedAppsController.Revoke) },
         { typeof(CustomReportsController), nameof(CustomReportsController.CreateCustomReport) },
         { typeof(CustomReportsController), nameof(CustomReportsController.UpdateCustomReport) },
         { typeof(CustomReportsController), nameof(CustomReportsController.DeleteCustomReport) },
+        { typeof(ExerciseAdjustmentsController), nameof(ExerciseAdjustmentsController.SaveExerciseAdjustments) },
         { typeof(ServicesController), nameof(ServicesController.GetConnections) },
         { typeof(GuestLinkController), nameof(GuestLinkController.CreateGuestLink) },
         { typeof(ShareLinkController), nameof(ShareLinkController.RevealShareLink) },
@@ -76,10 +86,40 @@ public class RequireInteractiveSessionTests
         { typeof(RecoveryEmailController), nameof(RecoveryEmailController.SetRecoveryEmail) },
         { typeof(RecoveryEmailController), nameof(RecoveryEmailController.DeleteRecoveryEmail) },
 
+        // A public year-in-review link publishes health data to anyone who holds it, like the share link.
+        { typeof(WrappedLinksController), nameof(WrappedLinksController.GetLinks) },
+        { typeof(WrappedLinksController), nameof(WrappedLinksController.CreateStoryLink) },
+        { typeof(WrappedLinksController), nameof(WrappedLinksController.CreateCardLink) },
+        { typeof(WrappedLinksController), nameof(WrappedLinksController.DeleteLink) },
+        // The snapshot a create would publish, read only to draw that create's uploads.
+        { typeof(WrappedLinksController), nameof(WrappedLinksController.GetSnapshot) },
+
+        // A person's own flag rules, set from their own sign-in.
+        { typeof(FlagRulesController), nameof(FlagRulesController.GetFlagRules) },
+        { typeof(FlagRulesController), nameof(FlagRulesController.GetFlagRuleFacts) },
+        { typeof(FlagRulesController), nameof(FlagRulesController.CreateFlagRule) },
+        { typeof(FlagRulesController), nameof(FlagRulesController.UpdateFlagRule) },
+        { typeof(FlagRulesController), nameof(FlagRulesController.DeleteFlagRule) },
+        { typeof(FlagRulesController), nameof(FlagRulesController.GetTeamFlagRules) },
+        { typeof(FlagRulesController), nameof(FlagRulesController.PreviewFlagRule) },
+        { typeof(FlagRulesController), nameof(FlagRulesController.CreateTeamFlagRule) },
+        { typeof(FlagRulesController), nameof(FlagRulesController.UpdateTeamFlagRule) },
+        { typeof(FlagRulesController), nameof(FlagRulesController.DeleteTeamFlagRule) },
+        { typeof(PeopleViewsController), nameof(PeopleViewsController.GetPeopleViews) },
+        { typeof(PeopleViewsController), nameof(PeopleViewsController.CreatePeopleView) },
+        { typeof(PeopleViewsController), nameof(PeopleViewsController.UpdatePeopleView) },
+        { typeof(PeopleViewsController), nameof(PeopleViewsController.DeletePeopleView) },
+        { typeof(PeopleViewsController), nameof(PeopleViewsController.ReorderPeopleViews) },
+
+        // Which notices the person's own bell shows. A key or an app acting for them must not hide a notice
+        // such as the one that tells them to replace that key.
+        { typeof(NotificationsController), nameof(NotificationsController.SetBellSetting) },
+
         // A team is run by a person, never by a key or a device token.
         { typeof(TeamsController), nameof(TeamsController.GetMyTeams) },
         { typeof(TeamsController), nameof(TeamsController.CreateTeam) },
         { typeof(TeamsController), nameof(TeamsController.GetTeam) },
+        { typeof(TeamsController), nameof(TeamsController.GetTeamPersonStaff) },
         { typeof(TeamsController), nameof(TeamsController.RenameTeam) },
         { typeof(TeamsController), nameof(TeamsController.RemoveManager) },
         { typeof(TeamsController), nameof(TeamsController.CreateManagerInvite) },
@@ -95,6 +135,13 @@ public class RequireInteractiveSessionTests
         { typeof(TeamsController), nameof(TeamsController.AcceptStaffInvite) },
         { typeof(TeamsController), nameof(TeamsController.UpdateStaff) },
         { typeof(TeamsController), nameof(TeamsController.RemoveStaff) },
+        { typeof(TeamsController), nameof(TeamsController.CreateGroup) },
+        { typeof(TeamsController), nameof(TeamsController.RenameGroup) },
+        { typeof(TeamsController), nameof(TeamsController.DeleteGroup) },
+        { typeof(TeamsController), nameof(TeamsController.RemoveGroupPerson) },
+        { typeof(TeamsController), nameof(TeamsController.AddGroupMembers) },
+        { typeof(TeamsController), nameof(TeamsController.RemoveGroupStaff) },
+        { typeof(TeamsController), nameof(TeamsController.SetStaffReach) },
 
         // Giving a team access to a site is the owner's own decision, made in their own session.
         { typeof(TeamsController), nameof(TeamsController.GetAccessLinkInfo) },
@@ -148,6 +195,7 @@ public class RequireInteractiveSessionTests
             [AuthType.Guest] = false,
             [AuthType.InstanceKey] = false,
             [AuthType.PlatformAccess] = false,
+            [AuthType.RemoteSession] = false,
         };
 
     public static TheoryData<AuthType> CredentialTypes => new(Enum.GetValues<AuthType>());
@@ -173,6 +221,25 @@ public class RequireInteractiveSessionTests
         {
             result.Should().BeOfType<ForbidResult>();
         }
+    }
+
+    /// <summary>
+    /// The filter, the membership resolver and the overview all read one set, so a credential type
+    /// cannot reach one of them and not the others. The resolver widens a membership holding
+    /// everything to the administrative permissions only for a type in that set.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(CredentialTypes))]
+    public void TheFilterTheResolverAndTheOverviewAgree_OnEveryCredentialType(AuthType authType)
+    {
+        var auth = new AuthContext { IsAuthenticated = true, AuthType = authType, SubjectId = Guid.CreateVersion7() };
+        var signIn = SessionCredentials.SignIn.Contains(authType);
+
+        (Run(auth) is null).Should().Be(signIn, "the filter admits exactly the sign-in types");
+        OverviewCredential.Admits(auth).Should().Be(signIn);
+        MemberScopeResolver.Resolve(
+                new HashSet<string> { Scope.FullAccess }, authType, new HashSet<string>())
+            .Intersect(Scope.AdministrativePermissions).Any().Should().Be(signIn);
     }
 
     /// <summary>

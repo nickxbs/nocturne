@@ -8,6 +8,7 @@ using Microsoft.Extensions.Logging;
 using Nocturne.Connectors.CareLink.Configurations;
 using Nocturne.Connectors.CareLink.Models;
 using Nocturne.Connectors.Core.Services;
+using Nocturne.Connectors.Core.Utilities;
 
 namespace Nocturne.Connectors.CareLink.Services;
 
@@ -104,11 +105,7 @@ public partial class CareLinkAuthFlowService : IDisposable
         // anything else buys the caller another identical login and risks vendor lockout.
         if (postBody.Contains("captcha", StringComparison.OrdinalIgnoreCase) ||
             postBody.Contains("arkose", StringComparison.OrdinalIgnoreCase))
-            throw new HttpRequestException(
-                "CareLink login requires CAPTCHA verification. Please obtain a refresh token externally " +
-                "(e.g., using carelink-bridge's login tool) and configure it as the RefreshToken connector secret.",
-                null,
-                HttpStatusCode.Forbidden);
+            throw new CareLinkCaptchaRequiredException();
 
         if (postBody.Contains("Wrong username or password", StringComparison.OrdinalIgnoreCase))
             throw new HttpRequestException(
@@ -251,7 +248,7 @@ public partial class CareLinkAuthFlowService : IDisposable
             var tokenUrl = $"{ssoConfig.GetBaseUrl()}{ssoConfig.SystemEndpoints.TokenEndpointPath}";
             return new SsoParameters(ssoConfig.Client.ClientId, tokenUrl, ssoConfig.Client.Audience);
         }
-        catch (HttpRequestException ex)
+        catch (HttpRequestException ex) when (!ConnectorFaults.IsFinalRefusal(ex))
         {
             _logger.LogWarning(ex, "Could not resolve CareLink SSO parameters for region {Server}", server);
             return null;
@@ -389,11 +386,17 @@ public partial class CareLinkAuthFlowService : IDisposable
             using var request = new HttpRequestMessage(HttpMethod.Get, currentUrl);
             using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
 
-            if (response.Headers.Location != null && (int)response.StatusCode is >= 300 and < 400)
+            if (response.Headers.Location is { } location && (int)response.StatusCode is >= 300 and < 400)
             {
-                currentUrl = response.Headers.Location.IsAbsoluteUri
-                    ? response.Headers.Location.ToString()
-                    : new Uri(new Uri(currentUrl), response.Headers.Location).ToString();
+                if (!Uri.TryCreate(new Uri(currentUrl), location, out var next))
+                {
+                    _logger.LogWarning(
+                        "CareLink authorize page answered {StatusCode} with a redirect whose address did not parse",
+                        (int)response.StatusCode);
+                    return null;
+                }
+
+                currentUrl = next.ToString();
                 continue;
             }
 
@@ -478,3 +481,13 @@ public partial class CareLinkAuthFlowService : IDisposable
     [GeneratedRegex(@"<input[^>]*type=""hidden""[^>]*name=""([^""]*)""\s*value=""([^""]*)""", RegexOptions.IgnoreCase)]
     private static partial Regex HiddenInputRegex();
 }
+
+/// <summary>
+/// Auth0 asked for a CAPTCHA, which a headless login cannot answer. Only a refresh token from the
+/// connect flow, where the person solves it in their own browser, gets past it.
+/// </summary>
+public sealed class CareLinkCaptchaRequiredException() : HttpRequestException(
+    "CareLink login requires CAPTCHA verification. Please obtain a refresh token externally "
+    + "(e.g., using carelink-bridge's login tool) and configure it as the RefreshToken connector secret.",
+    null,
+    HttpStatusCode.Forbidden);

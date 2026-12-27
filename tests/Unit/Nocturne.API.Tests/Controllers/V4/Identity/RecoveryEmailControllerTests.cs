@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
+using Nocturne.API.Configuration;
 using Nocturne.API.Controllers.V4.Identity;
 using Nocturne.API.Extensions;
 using Nocturne.API.Multitenancy;
@@ -15,7 +16,7 @@ using Nocturne.API.Tests.Services.Auth;
 using Nocturne.Core.Contracts.Auth;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models.Authorization;
-using Nocturne.Infrastructure.Data;
+using Nocturne.Core.Models.Identity;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Infrastructure.Data.Repositories;
 using Nocturne.Infrastructure.Data.Services;
@@ -31,12 +32,6 @@ namespace Nocturne.API.Tests.Controllers.V4.Identity;
 [Trait("Category", "Unit")]
 public class RecoveryEmailControllerTests : IDisposable
 {
-    private sealed class SharedSqliteFactory(DbContextOptions<NocturneDbContext> options)
-        : IDbContextFactory<NocturneDbContext>
-    {
-        public NocturneDbContext CreateDbContext() => new(options);
-    }
-
     private const string Address = "a@example.test";
     private const string Other = "b@example.test";
 
@@ -48,6 +43,8 @@ public class RecoveryEmailControllerTests : IDisposable
     private readonly INocturneDbContextFactory _contexts;
     private readonly Mock<IAuthAuditService> _audit = new();
     private readonly List<(string EventType, string? Details)> _audited = [];
+    private readonly Mock<ITenantService> _tenants = new();
+    private OperatorConfiguration _operator = new();
 
     public RecoveryEmailControllerTests()
     {
@@ -61,7 +58,7 @@ public class RecoveryEmailControllerTests : IDisposable
         var jwt = new Mock<IJwtService>();
         jwt.Setup(j => j.GenerateRefreshToken()).Returns(() => Guid.NewGuid().ToString("N"));
         _loginCodes = new LoginCodeService(jwt.Object, new Mock<IAuthAuditService>().Object, TimeProvider.System);
-        _contexts = new SharedSqliteFactory(_db.Options).AsNocturneFactory(_tenantId);
+        _contexts = _db.ContextFactory.AsNocturneFactory(_tenantId);
 
         using var seed = _db.CreateContext(Guid.Empty);
         seed.Tenants.Add(new TenantEntity { Id = _tenantId, Slug = "alpha", DisplayName = "Alpha household" });
@@ -70,7 +67,7 @@ public class RecoveryEmailControllerTests : IDisposable
 
     public void Dispose() => _db.Dispose();
 
-    private SubjectRepository Repository() => new(_contexts, AccountLinkRoutes.Off);
+    private SubjectRepository Repository() => new(_contexts, AccountLinkRoutes.Off, time: TimeProvider.System);
 
     private RecoveryEmailController Controller(
         Guid? signedIn, AuthType authType = AuthType.SessionCookie, bool deliveryConfigured = true,
@@ -90,8 +87,9 @@ public class RecoveryEmailControllerTests : IDisposable
             Options.Create(new BaseDomainOptions { BaseDomain = "nocturne.example" }),
             TimeProvider.System);
         var service = new SubjectService(
-            subjects, _audit.Object, Mock.Of<IRecoveryCodeService>(), NullLogger<SubjectService>.Instance, TimeProvider.System);
-        return new RecoveryEmailController(subjects, service, links, AccountLinkRoutes.Of(deliveryConfigured))
+            subjects, _audit.Object, Mock.Of<IRecoveryCodeService>(), new NoProviderGrants(), NullLogger<SubjectService>.Instance, TimeProvider.System, Mock.Of<IEmailConfirmedNotifier>());
+        return new RecoveryEmailController(
+            subjects, service, links, AccountLinkRoutes.Of(deliveryConfigured), _tenants.Object, Options.Create(_operator))
         {
             ControllerContext = new ControllerContext { HttpContext = http },
         };
@@ -121,13 +119,6 @@ public class RecoveryEmailControllerTests : IDisposable
         (await controller.GetRecoveryEmail(default)).Result.Should().BeOfType<OkObjectResult>().Subject.Value
             .Should().BeOfType<RecoveryEmailResponse>().Subject;
 
-    private static void ShouldBeProblem(IActionResult result, int status, string code)
-    {
-        var problem = result.Should().BeOfType<ObjectResult>().Subject;
-        problem.StatusCode.Should().Be(status);
-        ((ProblemDetails)problem.Value!).Extensions["code"].Should().Be(code);
-    }
-
     private static SetRecoveryEmailResponse Outcome(IActionResult result) =>
         result.Should().BeOfType<OkObjectResult>().Subject.Value.Should().BeOfType<SetRecoveryEmailResponse>().Subject;
 
@@ -141,6 +132,55 @@ public class RecoveryEmailControllerTests : IDisposable
         var response = await ReadAsync(Controller(id));
 
         response.Should().BeEquivalentTo(new RecoveryEmailResponse { Available = true, Email = null, Confirmed = false });
+    }
+
+    private void Owns(Guid subjectId, bool owner = true) =>
+        _tenants.Setup(t => t.IsOwnerAsync(_tenantId, subjectId, It.IsAny<CancellationToken>())).ReturnsAsync(owner);
+
+    private void HasAccountPortal(string url = "https://operator.example/account", bool toldOfConfirmations = true) =>
+        _operator = new OperatorConfiguration
+        {
+            Support = new OperatorSupportConfiguration { AccountPortal = new OperatorAccountPortalConfiguration { Url = url } },
+            EmailConfirmedWebhookUrl = toldOfConfirmations ? "https://operator.example/email-confirmed" : null,
+        };
+
+    [Fact]
+    public async Task Get_ForAnOwner_WhereTheOperatorHasAnAccountPage_NamesIt()
+    {
+        var id = await SeedMemberAsync(Address, confirmed: true);
+        Owns(id);
+        HasAccountPortal();
+
+        (await ReadAsync(Controller(id))).AccountPortalUrl.Should().Be("https://operator.example/account");
+    }
+
+    [Fact]
+    public async Task Get_ForAMemberWhoIsNotAnOwner_NamesNoAccountPage()
+    {
+        var id = await SeedMemberAsync(Address, confirmed: true);
+        Owns(id, owner: false);
+        HasAccountPortal();
+
+        (await ReadAsync(Controller(id))).AccountPortalUrl.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Get_ForAnOwner_WhereTheOperatorIsNotToldOfConfirmations_NamesNoAccountPage()
+    {
+        var id = await SeedMemberAsync(Address, confirmed: true);
+        Owns(id);
+        HasAccountPortal(toldOfConfirmations: false);
+
+        (await ReadAsync(Controller(id))).AccountPortalUrl.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task Get_ForAnOwner_WhereTheOperatorHasNoAccountPage_NamesNone()
+    {
+        var id = await SeedMemberAsync(Address, confirmed: true);
+        Owns(id);
+
+        (await ReadAsync(Controller(id))).AccountPortalUrl.Should().BeNull();
     }
 
     [Fact]
@@ -266,8 +306,7 @@ public class RecoveryEmailControllerTests : IDisposable
         var id = await SeedMemberAsync(Address);
         Outcome(await Controller(id).SetRecoveryEmail(Request(Address), default)).Sent.Should().BeTrue();
 
-        ShouldBeProblem(
-            await Controller(id).SetRecoveryEmail(Request(Address), default), 429, AccountLinkProblemCodes.Throttled);
+        (await Controller(id).SetRecoveryEmail(Request(Address), default)).ShouldBeProblem(429, AccountLinkProblemCodes.Throttled);
 
         _delivery.Sent.Should().ContainSingle();
         (await StoredAsync(id)).Email.Should().Be(Address);
@@ -304,9 +343,7 @@ public class RecoveryEmailControllerTests : IDisposable
     {
         var id = await SeedMemberAsync();
 
-        ShouldBeProblem(
-            await Controller(id, deliveryConfigured: false).SetRecoveryEmail(Request(Address), default),
-            404, AccountLinkProblemCodes.Unavailable);
+        (await Controller(id, deliveryConfigured: false).SetRecoveryEmail(Request(Address), default)).ShouldBeProblem(404, AccountLinkProblemCodes.Unavailable);
 
         (await StoredAsync(id)).Email.Should().BeNull();
         _delivery.Sent.Should().BeEmpty();
@@ -318,8 +355,7 @@ public class RecoveryEmailControllerTests : IDisposable
         var id = await SeedMemberAsync();
         _delivery.Succeeds = false;
 
-        ShouldBeProblem(
-            await Controller(id).SetRecoveryEmail(Request(Address), default), 502, AccountLinkProblemCodes.DeliveryFailed);
+        (await Controller(id).SetRecoveryEmail(Request(Address), default)).ShouldBeProblem(502, AccountLinkProblemCodes.DeliveryFailed);
 
         (await StoredAsync(id)).Email.Should().Be(Address);
     }

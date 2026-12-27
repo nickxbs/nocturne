@@ -11,20 +11,19 @@ using Nocturne.API.Tests.Infrastructure;
 
 namespace Nocturne.API.Tests.Services.Profiles.Resolvers;
 
-public class BasalRateResolverTests : IDisposable
+public abstract class BasalRateResolverTestBase : IDisposable
 {
-    private readonly Mock<IBasalScheduleRepository> _repo = new();
-    private readonly Mock<ITherapySettingsRepository> _therapyRepo = new();
-    private readonly Mock<IPatientRecordRepository> _patientRecordRepo = new();
-    private readonly Mock<IActiveProfileResolver> _activeProfileResolver = ActiveProfileResolverMock.WithDefault();
-    private readonly MemoryCache _cache = new(new MemoryCacheOptions());
-    private readonly BasalRateResolver _sut;
-
+    private protected readonly Mock<IBasalScheduleRepository> _repo = new();
+    private protected readonly Mock<ITherapySettingsRepository> _therapyRepo = new();
+    private protected readonly Mock<IPatientRecordRepository> _patientRecordRepo = new();
+    private protected readonly Mock<IActiveProfileResolver> _activeProfileResolver = ActiveProfileResolverMock.WithDefault();
+    private protected readonly MemoryCache _cache = new(new MemoryCacheOptions());
+    private protected readonly BasalRateResolver _sut;
 
     // 2024-01-15 12:00:00 UTC
-    private const long NoonMills = 1705320000000;
+    private protected const long NoonMills = 1705320000000;
 
-    public BasalRateResolverTests()
+    public BasalRateResolverTestBase()
     {
 
         _sut = new BasalRateResolver(
@@ -38,7 +37,7 @@ public class BasalRateResolverTests : IDisposable
 
     public void Dispose() => _cache.Dispose();
 
-    private static BasalSchedule MakeSchedule(params (int seconds, double value)[] entries) => new()
+    private protected static BasalSchedule MakeSchedule(params (int seconds, double value)[] entries) => new()
     {
         Id = Guid.NewGuid(),
         ProfileName = "Default",
@@ -49,6 +48,12 @@ public class BasalRateResolverTests : IDisposable
         }).ToList(),
     };
 
+    private protected static CircadianAdjustment Stored(int percentage) =>
+        CircadianAdjustment.Of(new ProfileActivation { Percentage = percentage });
+}
+
+public class BasalRateResolverTests : BasalRateResolverTestBase
+{
     [Fact]
     public async Task ReturnsCorrectValueFromSchedule()
     {
@@ -67,30 +72,60 @@ public class BasalRateResolverTests : IDisposable
         var schedule = MakeSchedule((0, 1.0));
         _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
             .ReturnsAsync(new[] { schedule });
-        _activeProfileResolver.Setup(r => r.GetCircadianAdjustmentAsync(NoonMills, default))
-            .ReturnsAsync(new CircadianAdjustment(150, 0));
+        _activeProfileResolver.SetupActive(adjustment: new CircadianAdjustment(150, 0));
 
         var result = await _sut.GetBasalRateAsync(NoonMills);
 
         result.Should().Be(1.5);
     }
 
-    [Fact]
-    public async Task ReturnsDefaultWhenNoScheduleExists()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-10)]
+    public async Task AStoredPercentageAtOrBelowZero_LeavesTheRateUnadjusted(int percentage)
     {
         _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
-            .ReturnsAsync(Array.Empty<BasalSchedule>());
+            .ReturnsAsync(new[] { MakeSchedule((0, 1.0)) });
+        _activeProfileResolver.SetupActive(adjustment: Stored(percentage));
 
         var result = await _sut.GetBasalRateAsync(NoonMills);
 
         result.Should().Be(1.0);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-10)]
+    public async Task AStoredPercentageAtOrBelowZero_LeavesTheRatesFoundUnadjusted(int percentage)
+    {
+        _repo.Setup(r => r.GetByProfileNameAsync("Default", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new[] { MakeSchedule((0, 1.0)) });
+        var activation = new ProfileActivation { BaseProfileName = "Default", Percentage = percentage };
+        _activeProfileResolver
+            .Setup(r => r.GetActiveAtAsync(It.IsAny<IReadOnlyList<long>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new ActiveProfileAt("Default", new ResolvedProfileActivation(
+                activation, "Default", ProfileScheduleSource.ProfileStore, null, CircadianAdjustment.Of(activation)))]);
+
+        var rates = await _sut.FindBasalRatesAsync([NoonMills]);
+
+        rates.Should().Equal(1.0);
+    }
+
+    [Fact]
+    public async Task ReturnsNoRateWhenNoScheduleExists()
+    {
+        _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
+            .ReturnsAsync(Array.Empty<BasalSchedule>());
+
+        var result = await _sut.GetBasalRateAsync(NoonMills);
+
+        result.Should().BeNull();
+    }
+
     [Fact]
     public async Task UsesActiveProfileNameWhenSpecProfileIsNull()
     {
-        _activeProfileResolver.Setup(r => r.GetActiveProfileNameAsync(NoonMills, default))
-            .ReturnsAsync("Weekday");
+        _activeProfileResolver.SetupActive("Weekday");
         var schedule = MakeSchedule((0, 2.0));
         _repo.Setup(r => r.GetByProfileNameAsync("Weekday", default))
             .ReturnsAsync(new[] { schedule });
@@ -110,10 +145,9 @@ public class BasalRateResolverTests : IDisposable
         var result = await _sut.GetBasalRateAsync(NoonMills, specProfile: "Custom");
 
         result.Should().Be(3.0);
-        _activeProfileResolver.Verify(r => r.GetActiveProfileNameAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
-    public class BuildResolverAsync : BasalRateResolverTests
+    public class BuildResolverAsync : BasalRateResolverTestBase
     {
         // 2024-01-15 00:00:00 UTC (midnight)
         private const long MidnightMills = 1705276800000;
@@ -129,15 +163,27 @@ public class BasalRateResolverTests : IDisposable
         }
 
         [Fact]
-        public async Task NoSpans_ReturnsDefaultRateEverywhere()
+        public async Task NoSpans_ReturnsNoRateAnywhere()
         {
             SetupSpans();
 
             var rateAt = await _sut.BuildResolverAsync(MidnightMills, EndOfDayMills);
 
-            rateAt(MidnightMills).Should().Be(1.0);
-            rateAt(MidnightMills + 43_200_000).Should().Be(1.0); // noon
-            rateAt(EndOfDayMills).Should().Be(1.0);
+            rateAt(MidnightMills).Should().BeNull();
+            rateAt(MidnightMills + 43_200_000).Should().BeNull(); // noon
+            rateAt(EndOfDayMills).Should().BeNull();
+        }
+
+        [Fact]
+        public async Task ASpanWhoseProfileHasNoSchedule_HasNoRate()
+        {
+            _repo.Setup(r => r.GetByProfileNameAsync("Default", It.IsAny<CancellationToken>()))
+                .ReturnsAsync(Array.Empty<BasalSchedule>());
+            SetupSpans(new ProfileSpan("Default", MidnightMills, EndOfDayMills, null));
+
+            var rateAt = await _sut.BuildResolverAsync(MidnightMills, EndOfDayMills);
+
+            rateAt(NoonMills).Should().BeNull();
         }
 
         [Fact]
@@ -180,6 +226,22 @@ public class BasalRateResolverTests : IDisposable
         }
 
         [Fact]
+        public async Task ATemporarySwitch_ReadsItsOwnRateWhileItRuns_AndTheProfileUnderItAgainAfter()
+        {
+            _repo.Setup(r => r.GetByProfileNameAsync("Default", It.IsAny<CancellationToken>())).ReturnsAsync([MakeSchedule((0, 1.0))]);
+            _repo.Setup(r => r.GetByProfileNameAsync("Exercise", It.IsAny<CancellationToken>())).ReturnsAsync([MakeSchedule((0, 0.5))]);
+            const long hour = 3_600_000;
+            SetupSpans(
+                new ProfileSpan("Default", MidnightMills, MidnightMills + 8 * hour, null),
+                new ProfileSpan("Exercise", MidnightMills + 8 * hour, MidnightMills + 10 * hour, null),
+                new ProfileSpan("Default", MidnightMills + 10 * hour, EndOfDayMills, null));
+
+            var rateAt = await _sut.BuildResolverAsync(MidnightMills, EndOfDayMills);
+
+            new[] { 1, 9, 12 }.Select(h => rateAt(MidnightMills + h * hour)).Should().Equal(1.0, 0.5, 1.0);
+        }
+
+        [Fact]
         public async Task CircadianAdjustment_ScalesRate()
         {
             var schedule = MakeSchedule((0, 1.0));
@@ -192,6 +254,20 @@ public class BasalRateResolverTests : IDisposable
             var rateAt = await _sut.BuildResolverAsync(MidnightMills, EndOfDayMills);
 
             rateAt(MidnightMills).Should().Be(1.5);
+        }
+
+        [Theory]
+        [InlineData(0)]
+        [InlineData(-10)]
+        public async Task AStoredPercentageAtOrBelowZero_LeavesTheBatchRateUnadjusted(int percentage)
+        {
+            _repo.Setup(r => r.GetByProfileNameAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new[] { MakeSchedule((0, 1.0)) });
+            SetupSpans(new ProfileSpan("Default", MidnightMills - 3_600_000, null, Stored(percentage)));
+
+            var rateAt = await _sut.BuildResolverAsync(MidnightMills, EndOfDayMills);
+
+            rateAt(MidnightMills).Should().Be(1.0);
         }
 
         [Fact]
@@ -215,7 +291,7 @@ public class BasalRateResolverTests : IDisposable
             var schedule = MakeSchedule((0, 2.0));
             _repo.Setup(r => r.GetByProfileNameAsync("Profile2", It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new[] { schedule });
-            // "Default" is NOT set up — returns null → DefaultBasalRate fallback
+            // "Default" is NOT set up, so it has no schedule.
 
             var spanStart = MidnightMills + 3_600_000;
             SetupSpans(
@@ -225,7 +301,7 @@ public class BasalRateResolverTests : IDisposable
             var rateAt = await _sut.BuildResolverAsync(MidnightMills, EndOfDayMills);
 
             rateAt(spanStart).Should().Be(2.0);      // exactly at start — Profile2 active
-            rateAt(spanStart - 1).Should().Be(1.0);  // one ms before — Default, whose schedule is null → DefaultBasalRate
+            rateAt(spanStart - 1).Should().BeNull(); // one ms before, under Default, which has no schedule
         }
 
         [Fact]
@@ -263,8 +339,8 @@ public class BasalRateResolverTests : IDisposable
                 at < editedVersion.Timestamp ? olderVersion : editedVersion);
         var beforeEdit = NoonMills - 2 * 3_600_000;
 
-        double early;
-        double late;
+        double? early;
+        double? late;
         if (earlyLookupFirst)
         {
             early = await _sut.GetBasalRateAsync(beforeEdit);

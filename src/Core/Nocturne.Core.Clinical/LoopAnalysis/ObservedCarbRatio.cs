@@ -43,6 +43,7 @@ public static class ObservedCarbRatio
         SettingsEvidenceRule.IobUnknown,
         SettingsEvidenceRule.IobSourceChanged,
         SettingsEvidenceRule.InsulinUncovered,
+        SettingsEvidenceRule.NoSensitivity,
         SettingsEvidenceRule.TooLittleInsulin,
     ];
 
@@ -111,7 +112,7 @@ public static class ObservedCarbRatio
              i++)
         {
             if (!doses[i].Automatic && context.MealPairing.MealOf(doses[i]) == index)
-                return context.Series.IobAt(doses[i].Mills - 1);
+                return context.Series.IobBefore(doses[i].Mills);
         }
         return null;
     }
@@ -137,7 +138,9 @@ public static class ObservedCarbRatio
         if (acted is not { } insulin)
             return (null, uncovered);
 
-        var (isf, isfDependent) = conversion.At(context, meal.Mills);
+        if (conversion.At(context, meal.Mills) is not { } converted)
+            return (null, SettingsEvidenceRule.NoSensitivity);
+        var (isf, isfDependent) = converted;
         var needed = insulin.Acted + (endGlucose - startGlucose) / isf;
         if (needed < SettingsEvidenceCalculator.MinimumInsulinUnits)
             return (null, SettingsEvidenceRule.TooLittleInsulin);

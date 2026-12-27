@@ -4,7 +4,9 @@ using Moq;
 using Nocturne.API.Services.Health;
 using Nocturne.Infrastructure.Data.Repositories.Health;
 using Nocturne.API.Services.Realtime;
+using Nocturne.API.Tests.TestDoubles;
 using Nocturne.Core.Contracts.Legacy;
+using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Models;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
@@ -35,7 +37,7 @@ public class StepCountServiceDedupTests
         var service = new StepCountService(
             new StepCountRepository(context.AsFactory(), TimeProvider.System),
             processing.Object,
-            Mock.Of<ISignalRBroadcastService>());
+            Mock.Of<ISignalRBroadcastService>(), new NoHiddenSources());
 
         return (service, context);
     }
@@ -54,8 +56,8 @@ public class StepCountServiceDedupTests
     {
         var (service, context) = CreateService();
 
-        await service.CreateStepCountsAsync([Bucket("prelude-steps-5m-1000", 100)]);
-        await service.CreateStepCountsAsync([Bucket("prelude-steps-5m-1000", 175)]);
+        await service.CreateStepCountsAsync([Bucket("prelude-steps-5m-1000", 100)], WriteOrigin.Live);
+        await service.CreateStepCountsAsync([Bucket("prelude-steps-5m-1000", 175)], WriteOrigin.Live);
 
         var rows = await context.StepCounts.AsNoTracking().ToListAsync();
         rows.Should().ContainSingle("the same (DataSource, SyncIdentifier) must upsert, not duplicate");
@@ -69,13 +71,13 @@ public class StepCountServiceDedupTests
         bool deletedByUser, int expectedRows)
     {
         var (service, context) = CreateService();
-        await service.CreateStepCountsAsync([Bucket("prelude-steps-5m-1000", 100)]);
+        await service.CreateStepCountsAsync([Bucket("prelude-steps-5m-1000", 100)], WriteOrigin.Live);
         var row = await context.StepCounts.SingleAsync();
         row.DeletedAt = DateTime.UtcNow;
         context.Entry(row).Property<bool>(NocturneDbContext.DeletedByUserProperty).CurrentValue = deletedByUser;
         await context.SaveChangesAsync();
 
-        await service.CreateStepCountsAsync([Bucket("prelude-steps-5m-1000", 175)]);
+        await service.CreateStepCountsAsync([Bucket("prelude-steps-5m-1000", 175)], WriteOrigin.Live);
 
         var rows = await context.StepCounts.IgnoreQueryFilters().AsNoTracking().ToListAsync();
         rows.Should().HaveCount(expectedRows);
@@ -98,7 +100,7 @@ public class StepCountServiceDedupTests
         context.TenantId = tenantId;
         context.ChangeTracker.Clear();
 
-        await service.CreateStepCountsAsync([Bucket("prelude-steps-5m-1000", 175)]);
+        await service.CreateStepCountsAsync([Bucket("prelude-steps-5m-1000", 175)], WriteOrigin.Live);
 
         var own = await context.StepCounts.AsNoTracking().ToListAsync();
         own.Should().ContainSingle().Which.Metric.Should().Be(175);
@@ -121,14 +123,14 @@ public class StepCountServiceDedupTests
     public async Task Resync_of_a_deleted_record_keyed_by_id_is_skipped_or_revived_without_a_second_row(bool deletedByUser)
     {
         var (service, context) = CreateService();
-        await service.CreateStepCountsAsync([GlookoShaped(100)]);
+        await service.CreateStepCountsAsync([GlookoShaped(100)], WriteOrigin.Live);
         var row = await context.StepCounts.SingleAsync();
         row.DeletedAt = DateTime.UtcNow;
         context.Entry(row).Property<bool>(NocturneDbContext.DeletedByUserProperty).CurrentValue = deletedByUser;
         await context.SaveChangesAsync();
         context.ChangeTracker.Clear();
 
-        var written = await service.CreateStepCountsAsync([GlookoShaped(175)]);
+        var written = await service.CreateStepCountsAsync([GlookoShaped(175)], WriteOrigin.Live);
 
         var stored = await context.StepCounts.IgnoreQueryFilters().AsNoTracking().SingleAsync();
         stored.Id.Should().Be(Guid.Parse(GlookoId));
@@ -165,7 +167,7 @@ public class StepCountServiceDedupTests
         await context.SaveChangesAsync();
         context.ChangeTracker.Clear();
 
-        await service.CreateStepCountsAsync([Bucket("prelude-steps-5m-1000", 175)]);
+        await service.CreateStepCountsAsync([Bucket("prelude-steps-5m-1000", 175)], WriteOrigin.Live);
 
         var rows = await context.StepCounts.IgnoreQueryFilters().AsNoTracking().ToListAsync();
         rows.Should().HaveCount(2);
@@ -178,7 +180,7 @@ public class StepCountServiceDedupTests
     {
         var (service, context) = CreateService();
 
-        await service.CreateStepCountsAsync([Bucket("a", 100), Bucket("b", 200)]);
+        await service.CreateStepCountsAsync([Bucket("a", 100), Bucket("b", 200)], WriteOrigin.Live);
 
         var rows = await context.StepCounts.AsNoTracking().ToListAsync();
         rows.Should().HaveCount(2);
@@ -189,7 +191,7 @@ public class StepCountServiceDedupTests
     {
         var (service, context) = CreateService();
 
-        await service.CreateStepCountsAsync([Bucket("dup", 100), Bucket("dup", 250)]);
+        await service.CreateStepCountsAsync([Bucket("dup", 100), Bucket("dup", 250)], WriteOrigin.Live);
 
         var rows = await context.StepCounts.AsNoTracking().ToListAsync();
         rows.Should().ContainSingle("an intra-batch duplicate must not collide on the unique key");
@@ -201,8 +203,8 @@ public class StepCountServiceDedupTests
     {
         var (service, context) = CreateService();
 
-        await service.CreateStepCountsAsync([Bucket(syncId: null!, metric: 100, dataSource: null!)]);
-        await service.CreateStepCountsAsync([Bucket(syncId: null!, metric: 100, dataSource: null!)]);
+        await service.CreateStepCountsAsync([Bucket(syncId: null!, metric: 100, dataSource: null!)], WriteOrigin.Live);
+        await service.CreateStepCountsAsync([Bucket(syncId: null!, metric: 100, dataSource: null!)], WriteOrigin.Live);
 
         var rows = await context.StepCounts.AsNoTracking().ToListAsync();
         rows.Should().HaveCount(2, "without a sync key, the blind-insert behaviour is preserved");

@@ -106,16 +106,17 @@ public class TenantConnectionInterceptor : DbConnectionInterceptor
             return;
         }
 
+        var session = ConnectionSession.Of(ctx);
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = SessionSql;
-        AddParameter(cmd, "tenant_id", Pin(ctx.TenantId));
-        AddParameter(cmd, "subject_id", Pin(ctx.SubjectId));
+        AddParameter(cmd, "tenant_id", Pin(session.TenantId));
+        AddParameter(cmd, "subject_id", Pin(session.SubjectId));
         AddParameter(cmd, "application_name",
-            ctx.TenantId == Guid.Empty ? applicationName : HistoryHorizon.SessionTag(ctx.TenantId));
-        AddParameter(cmd, "is_share", ctx.IsShareContext ? "true" : "false");
-        AddParameter(cmd, "visible_categories", ctx.VisibleCategories ?? string.Empty);
-        AddParameter(cmd, "share_full_history", ctx.ShareFullHistory ? "true" : "false");
-        AddParameter(cmd, "history_clamped", ctx.HistoryClamped ? "true" : "false");
+            session.TenantId == Guid.Empty ? applicationName : HistoryHorizon.SessionTag(session.TenantId));
+        AddParameter(cmd, "is_share", session.IsShare ? "true" : "false");
+        AddParameter(cmd, "visible_categories", session.VisibleCategories ?? string.Empty);
+        AddParameter(cmd, "share_full_history", session.ShareFullHistory ? "true" : "false");
+        AddParameter(cmd, "history_clamped", session.HistoryClamped ? "true" : "false");
 
         if (async)
         {
@@ -171,7 +172,7 @@ public class TenantConnectionInterceptor : DbConnectionInterceptor
         {
             throw new InvalidOperationException(
                 $"Database role '{user}' bypasses Row Level Security (superuser={isSuper}, bypassrls={bypassRls}). " +
-                "Nocturne refuses to start with this role. Use 'nocturne_app' for the runtime connection string.");
+                "Nocturne refuses to start with this role. Use a role that does not ('nocturne_app' by default) for the runtime connection string.");
         }
 
         applicationName = new NpgsqlConnectionStringBuilder(key).ApplicationName ?? string.Empty;

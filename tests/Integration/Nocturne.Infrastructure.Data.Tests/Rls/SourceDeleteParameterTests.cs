@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Nocturne.Core.Contracts.Audit;
 using Nocturne.Core.Models.Connectors;
 using Nocturne.Infrastructure.Data.Extensions;
+using Nocturne.Tests.Shared.Infrastructure;
 using Npgsql;
 
 namespace Nocturne.Infrastructure.Data.Tests.Rls;
@@ -26,18 +27,10 @@ public class SourceDeleteParameterTests(RlsCompletenessFixture fx)
         await SeedAsync(tenant);
 
         await using var conn = await fx.OpenAppConnectionAsync();
-        await using (var cmd = conn.CreateCommand())
-        {
-            cmd.CommandText = "SELECT set_config('app.current_tenant_id', @tid, false), set_config('app.is_share', 'false', false)";
-            cmd.Parameters.AddWithValue("tid", tenant.ToString());
-            await cmd.ExecuteNonQueryAsync();
-        }
+        await conn.PinTenantAsync(tenant);
 
         var recorder = new ParameterRecorder();
-        await using var ctx = new NocturneDbContext(new DbContextOptionsBuilder<NocturneDbContext>()
-            .UseNpgsql(conn)
-            .AddInterceptors(recorder)
-            .Options) { TenantId = tenant };
+        await using var ctx = TestContexts.ContextOver(conn, tenant, recorder);
         (await ctx.LinkedRecords.CountAsync(l => l.IsPrimary && l.DataSource == "source-a")).Should().Be(Groups);
         recorder.Statements.Clear();
 
@@ -47,7 +40,9 @@ public class SourceDeleteParameterTests(RlsCompletenessFixture fx)
         deleted.Should().Be(Groups);
         recorder.MaxParameters.Should().BeLessThan(10, "an id list is bound as one parameter, not one per id");
         recorder.Statements.Where(s => s.Contains("linked_records")).Should()
-            .HaveCount(2 + 3 * 5, "one lookup of the groups, one lock of them all, then per chunk a read, a lock, a demote, a promote and the flags")
+            .HaveCount(2 + 3 * 5 + 3 * 2,
+                "one lookup of the groups, one lock of them all, then per chunk a read, a lock, a demote, a promote and the flags, "
+                + "then per chunk the groups and links the identity check reads")
             .And.OnlyContain(s => s.Contains("= ANY (@"), "every one filters by an array parameter");
         (await ctx.LinkedRecords.CountAsync(l => l.IsPrimary && l.DataSource == "source-b")).Should().Be(Groups);
     }
@@ -59,11 +54,10 @@ public class SourceDeleteParameterTests(RlsCompletenessFixture fx)
     private async Task SeedAsync(Guid tenant)
     {
         await using var conn = await fx.OpenMigratorConnectionAsync();
+        await conn.SeedTenantAsync(tenant, $"srcdel-{tenant:N}", "source-delete-test");
+        await conn.PinTenantAsync(tenant);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = """
-            INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-            VALUES (@tid, @slug, 'source-delete-test', true, now(), now());
-            SELECT set_config('app.current_tenant_id', @tid::text, false);
             WITH g AS MATERIALIZED (
                 SELECT gen_random_uuid() AS canonical, gen_random_uuid() AS a, gen_random_uuid() AS b,
                        date_trunc('minute', now()) - make_interval(mins => i) AS ts
@@ -81,7 +75,6 @@ public class SourceDeleteParameterTests(RlsCompletenessFixture fx)
             ANALYZE sensor_glucose, linked_records;
             """;
         cmd.Parameters.AddWithValue("tid", tenant);
-        cmd.Parameters.AddWithValue("slug", $"srcdel-{tenant:N}");
         cmd.Parameters.AddWithValue("groups", Groups);
         cmd.Parameters.AddWithValue("type", RecordTypeKeys.Key(RecordType.SensorGlucose));
         await cmd.ExecuteNonQueryAsync();
@@ -108,8 +101,12 @@ public class SourceDeleteParameterTests(RlsCompletenessFixture fx)
             return base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
         }
 
+        /// <remarks>The audit summary's insert binds one parameter per column, whatever the source's size.</remarks>
         private void Record(DbCommand command)
         {
+            if (command.CommandText.Contains("INSERT INTO mutation_audit_log"))
+                return;
+
             Statements.Add(command.CommandText);
             MaxParameters = Math.Max(MaxParameters, command.Parameters.Count);
         }

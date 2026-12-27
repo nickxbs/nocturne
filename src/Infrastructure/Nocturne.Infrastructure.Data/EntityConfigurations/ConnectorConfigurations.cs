@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
+using Nocturne.Core.Models.Connectors;
 using Nocturne.Infrastructure.Data.Entities;
 
 namespace Nocturne.Infrastructure.Data.EntityConfigurations;
@@ -12,6 +13,13 @@ internal sealed class ConnectorConfigurationEntityConfiguration : IEntityTypeCon
             .HasIndex(c => new { c.ConnectorName, c.TenantId })
             .HasDatabaseName("ix_connector_configurations_connector_name_tenant")
             .IsUnique();
+
+        entity.Property(c => c.LastErrorReason)
+            .HasConversion(new Converters.FallbackEnumToStringConverter<ConnectorSyncReason>(ConnectorSyncReason.Failed))
+            .HasMaxLength(64);
+        entity.Property(c => c.LastErrorRead)
+            .HasConversion(new Converters.NullFallbackEnumToStringConverter<ConnectorRead>())
+            .HasMaxLength(64);
 
         // The index above is case-sensitive, so it only means "one row per connector per tenant"
         // while the column holds one spelling of each name. Enforced here rather than trusted to
@@ -76,5 +84,16 @@ internal sealed class GoogleHealthGrantHolderEntityConfiguration : IEntityTypeCo
             .WithMany()
             .HasForeignKey(e => e.TenantId)
             .OnDelete(DeleteBehavior.Cascade);
+    }
+}
+
+internal sealed class MyFitnessPalMatchingSettingsEntityConfiguration
+    : IEntityTypeConfiguration<MyFitnessPalMatchingSettingsEntity>
+{
+    public void Configure(EntityTypeBuilder<MyFitnessPalMatchingSettingsEntity> entity)
+    {
+        entity.HasIndex(e => e.TenantId)
+            .IsUnique()
+            .HasDatabaseName("ix_myfitnesspal_matching_settings_tenant_id");
     }
 }

@@ -3,6 +3,8 @@ using System.Text.Json.Serialization.Metadata;
 using Microsoft.Extensions.Logging;
 using Nocturne.Connectors.Core.Interfaces;
 using Nocturne.Connectors.Nightscout.Configurations;
+using Nocturne.Core.Contracts.Events;
+using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Serializers;
 
@@ -15,8 +17,10 @@ public class NightscoutProfileWriteBackSink(
     HttpClient httpClient,
     IConnectorConfigurationLoader<NightscoutConnectorConfiguration> configLoader,
     NightscoutCircuitBreaker circuitBreaker,
+    ITenantAccessor tenant,
+    IWriteBackSentIds<Profile> sentIds,
     ILogger<NightscoutProfileWriteBackSink> logger)
-    : NightscoutWriteBackSink<Profile>(httpClient, configLoader, circuitBreaker, logger)
+    : NightscoutUpsertWriteBackSink<Profile>(httpClient, configLoader, circuitBreaker, tenant, sentIds, profile => profile.Id, logger)
 {
     internal static JsonSerializerOptions Options { get; } = new(JsonSerializerDefaults.Web)
     {

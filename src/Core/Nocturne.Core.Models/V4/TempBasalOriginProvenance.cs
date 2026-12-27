@@ -21,7 +21,7 @@ public static class TempBasalOriginProvenance
     /// <summary>The field a projected treatment carries the stored origin in.</summary>
     public const string OriginField = "basalOrigin";
 
-    private static readonly string[] AidUploaders = ["Trio", "iAPS", "freeaps-x"];
+    private static readonly string[] AidUploaders = ["Trio", "iAPS", "freeaps-x", "Rockit"];
 
     private static readonly string[] AidUploaderSchemes = ["openaps://", "loop://"];
 
@@ -35,6 +35,14 @@ public static class TempBasalOriginProvenance
         IsAidUploader(enteredBy, app) ? TempBasalOrigin.Algorithm : TempBasalOrigin.Manual;
 
     /// <summary>
+    /// The name a stored temp basal's uploader gave itself: a V4 client names itself by its app, and
+    /// the decomposer, which keeps a legacy id on every row it writes, stores the uploader's
+    /// <c>enteredBy</c> (else its device) as the device.
+    /// </summary>
+    public static string? UploaderOf(string? device, string? app, string? legacyId) =>
+        legacyId is null ? app : device;
+
+    /// <summary>
     /// The evidence a stored origin rests on. A row stored before evidence was recorded holds a
     /// default only when the decomposer wrote it without an uploaded <c>automatic</c> flag: a Manual
     /// or Algorithm temp from a closed-loop uploader, or a Manual temp from any other uploader, Manual
@@ -42,32 +50,22 @@ public static class TempBasalOriginProvenance
     /// 2026, so a connector's older rows carry none and their origin is still the pump's statement,
     /// and a V4 client's Manual stated without the flag is told apart by having no legacy id.
     /// </summary>
-    /// <param name="enteredBy">The uploader, which the decomposer stores as the record's <c>app</c>.</param>
+    /// <param name="uploader">The record's uploader (<see cref="UploaderOf"/>).</param>
     /// <param name="dataSource">The record's data source, which names the connector that wrote it, if one did.</param>
     /// <param name="legacyId">The treatment id the decomposer keeps on every row it writes.</param>
     public static TempBasalOriginEvidence EvidenceOf(
         TempBasalOrigin origin,
         TempBasalOriginEvidence? stored,
         bool? automaticFlag,
-        string? enteredBy,
+        string? uploader,
         string? dataSource,
         string? legacyId) =>
-        stored ?? ((origin is TempBasalOrigin.Manual or TempBasalOrigin.Algorithm && IsAidUploader(enteredBy, app: null)
+        stored ?? ((origin is TempBasalOrigin.Manual or TempBasalOrigin.Algorithm && IsAidUploader(uploader, app: null)
                     || origin is TempBasalOrigin.Manual && legacyId is not null)
                    && automaticFlag is null
                    && !ConnectorSources.Contains(dataSource ?? string.Empty)
             ? TempBasalOriginEvidence.Uploader
             : TempBasalOriginEvidence.Reported);
-
-    /// <summary>
-    /// How near two rates must be to count as the same rate: just under the 0.05 U/h step of the
-    /// coarsest pumps, which deliver a proposed rate rounded to their step, so a rate one whole step
-    /// away is a different rate.
-    /// </summary>
-    public const double RateTolerance = 0.0495;
-
-    /// <summary>Whether two rates are the same rate (<see cref="RateTolerance"/>).</summary>
-    public static bool SameRate(double a, double b) => Math.Abs(a - b) < RateTolerance;
 
     /// <summary>
     /// The origin a write leaves on a stored temp basal. An incoming statement
@@ -87,17 +85,15 @@ public static class TempBasalOriginProvenance
         || stored.Evidence is TempBasalOriginEvidence.Snapshot or TempBasalOriginEvidence.OtherDevice
         && SameTemp(stored, incoming);
 
+    /// <remarks>
+    /// Not <see cref="PumpStep.Same"/>: two rates within a pump step of each other can fall on opposite sides of a
+    /// proposal's tolerance, so any real change is judged again.
+    /// </remarks>
     private static bool SameTemp(TempBasalOriginState stored, TempBasalOriginState incoming) =>
         stored.StartMills == incoming.StartMills
         && (stored.Rate is { } storedRate && incoming.Rate is { } incomingRate
-            ? Math.Abs(storedRate - incomingRate) < SameRateEpsilon
+            ? Math.Abs(storedRate - incomingRate) < PumpStep.Noise
             : stored.Rate is null && incoming.Rate is null);
-
-    /// <summary>
-    /// Floating-point noise only, not <see cref="RateTolerance"/>: two rates within a pump step of each
-    /// other can fall on opposite sides of a proposal's tolerance, so any real change is judged again.
-    /// </summary>
-    private const double SameRateEpsilon = 1e-6;
 
     /// <inheritdoc cref="EvidenceOf(TempBasalOrigin, TempBasalOriginEvidence?, bool?, string?, string?, string?)"/>
     public static TempBasalOriginEvidence EvidenceOf(TempBasal tempBasal) =>
@@ -105,7 +101,7 @@ public static class TempBasalOriginProvenance
             tempBasal.Origin,
             tempBasal.OriginEvidence,
             TempBasalAutomaticFlag.Of(tempBasal.AdditionalProperties),
-            tempBasal.App,
+            UploaderOf(tempBasal.Device, tempBasal.App, tempBasal.LegacyId),
             tempBasal.DataSource,
             tempBasal.LegacyId);
 
@@ -113,6 +109,8 @@ public static class TempBasalOriginProvenance
     /// The connectors that wrote temp basals themselves rather than through the decomposer: a closed
     /// set for rows stored before evidence was recorded. A new connector need not be added, since
     /// every writer now records evidence and no connector sets <see cref="TempBasal.App"/>.
+    /// It describes rows already stored, not today's connectors, so it must not follow the connector
+    /// registry: a connector registered later would change how those rows read.
     /// </summary>
     private static readonly HashSet<string> ConnectorSources = new(StringComparer.OrdinalIgnoreCase)
     {

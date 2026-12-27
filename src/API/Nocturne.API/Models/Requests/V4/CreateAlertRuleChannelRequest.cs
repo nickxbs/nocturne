@@ -20,4 +20,15 @@ public class CreateAlertRuleChannelRequest
     /// </summary>
     [MaxLength(256)]
     public string? Secret { get; set; }
+    /// <summary>
+    /// The lowest escalation level a send goes to this channel at: 0, the default, for every send,
+    /// up to the highest level of the rule's escalation steps.
+    /// </summary>
+    public int FromLevel { get; set; }
+    /// <summary>
+    /// Whether a <c>webhook</c> channel also gets a message when an alert it got ends or is
+    /// acknowledged. Omit to keep the value stored against this channel type and destination, which is
+    /// false for a new channel. Ignored for every other channel type.
+    /// </summary>
+    public bool? SendsFollowUps { get; set; }
 }

@@ -1,6 +1,7 @@
 using System.Globalization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Nocturne.API.Controllers.V4.Base;
 using OpenApi.Remote.Attributes;
 using Nocturne.API.Services.Connectors;
 using Nocturne.Connectors.Core.Models;
@@ -42,10 +43,10 @@ public class ConnectorAdminController : ControllerBase
     }
 
     /// <summary>
-    /// List the connectors a target tenant has configured, with their last-sync and health state.
+    /// List the connectors a target tenant has configured, with their last sync and status.
     /// </summary>
     /// <remarks>
-    /// Lets an admin inspect the data gap (last successful sync, health, last error) before deciding
+    /// Lets an admin inspect the data gap (last successful sync, status, last error) before deciding
     /// to reset cursors.
     /// </remarks>
     /// <param name="tenantId">The target tenant.</param>
@@ -89,7 +90,7 @@ public class ConnectorAdminController : ControllerBase
         CancellationToken ct)
     {
         if (new SyncRequest { From = request.From, To = DateTime.UtcNow }.WindowError() is { } windowError)
-            return Problem(detail: windowError, statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem(windowError);
 
         _logger.LogInformation(
             "Platform admin cursor reset requested for tenant {TenantId} (from {From})",
@@ -155,7 +156,8 @@ public class ConnectorAdminController : ControllerBase
 public class AdminResetCursorsRequest
 {
     /// <summary>
-    /// Optional lower bound for the re-pull. When null, all available history is re-ingested.
+    /// Optional lower bound for the re-pull. When null, it re-pulls from the beginning
+    /// (<see cref="SyncRequest.From"/>).
     /// </summary>
     public DateTime? From { get; init; }
 

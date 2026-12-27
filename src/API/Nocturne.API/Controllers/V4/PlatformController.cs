@@ -4,6 +4,7 @@ using Microsoft.Extensions.Options;
 using Nocturne.API.Authorization;
 using OpenApi.Remote.Attributes;
 using Nocturne.API.Configuration;
+using Nocturne.API.Controllers.V4.Base;
 using Nocturne.API.Multitenancy;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models.Authorization;
@@ -45,7 +46,6 @@ public class PlatformController : ControllerBase
     /// Returns all tenants the authenticated subject is a member of.
     /// </summary>
     [HttpGet("tenants")]
-    [RemoteQuery]
     [ProducesResponseType(typeof(List<TenantDto>), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     public async Task<IActionResult> GetTenants(CancellationToken ct)
@@ -64,7 +64,7 @@ public class PlatformController : ControllerBase
     /// </summary>
     [HttpPost("tenants")]
     [DenyDemoSubject]
-    [RemoteCommand(Invalidates = ["GetTenants"])]
+    [RemoteCommand]
     [ProducesResponseType(typeof(TenantCreatedDto), StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
@@ -79,11 +79,11 @@ public class PlatformController : ControllerBase
             return Unauthorized();
 
         if (string.IsNullOrWhiteSpace(request.Slug) || string.IsNullOrWhiteSpace(request.DisplayName))
-            return Problem(detail: "Slug and display name are required", statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem("Slug and display name are required");
 
         var validation = await _tenantService.ValidateSlugAsync(request.Slug, ct);
         if (!validation.IsValid)
-            return Problem(detail: validation.Message, statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem(validation.Message);
 
         var tenant = await _tenantService.CreateAsync(
             request.Slug, request.DisplayName, authContext.SubjectId.Value, ct: ct);

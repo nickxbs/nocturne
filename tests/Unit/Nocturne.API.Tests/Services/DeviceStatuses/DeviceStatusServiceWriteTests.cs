@@ -2,14 +2,15 @@ using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Nocturne.API.Services.DeviceStatuses;
-using Nocturne.Core.Contracts.Effects;
 using Nocturne.Core.Contracts.Events;
+using Nocturne.Core.Contracts.Legacy;
 using Nocturne.Core.Contracts.Repositories;
 using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Contracts.V4.Repositories;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Queries;
 using Nocturne.Core.Models.V4;
+using Nocturne.Tests.Shared.Mocks;
 using Xunit;
 
 namespace Nocturne.API.Tests.Services.DeviceStatuses;
@@ -25,7 +26,7 @@ public class DeviceStatusServiceWriteTests
 
     private readonly Mock<IDeviceStatusGroupRepository> _groups = new();
     private readonly Mock<IApsSnapshotRepository> _aps = new();
-    private readonly Mock<IWriteSideEffects> _sideEffects = new();
+    private readonly RecordingDocumentChanges<DeviceStatus> _changes = new();
     private readonly Mock<IDataEventSink<DeviceStatus>> _events = new();
 
     [Fact]
@@ -37,15 +38,13 @@ public class DeviceStatusServiceWriteTests
             .ReturnsAsync(new ApsSnapshot { Id = uuid, Timestamp = DateTime.UtcNow });
         var decomposer = new Mock<IDeviceStatusDecomposer>();
         decomposer
-            .Setup(d => d.DeleteStoredAsync(uuid.ToString(), WriteOrigin.Live, It.IsAny<CancellationToken>()))
+            .Setup(d => d.DeleteStoredAsync(uuid.ToString(), WriteOrigin.Live, It.IsAny<CancellationToken>(), uuid, false))
             .ReturnsAsync(2);
 
         var deleted = await Service(decomposer.Object).DeleteDeviceStatusAsync(MongoObjectId.FromGuid(uuid));
 
         deleted.Should().BeTrue();
-        _sideEffects.Verify(s => s.OnDeletedAsync(
-            "devicestatus", It.Is<DeviceStatus>(d => d.Id == uuid.ToString()), It.IsAny<WriteEffectOptions>(),
-            It.IsAny<CancellationToken>()), Times.Once);
+        _changes.Deleted.Should().ContainSingle().Which.Id.Should().Be(uuid.ToString());
         _events.Verify(e => e.OnDeletedAsync(It.Is<DeviceStatus>(d => d.Id == uuid.ToString()), It.IsAny<CancellationToken>()), Times.Once);
     }
 
@@ -56,8 +55,24 @@ public class DeviceStatusServiceWriteTests
             .DeleteDeviceStatusAsync(StoredId);
 
         deleted.Should().BeFalse();
-        _sideEffects.VerifyNoOtherCalls();
+        _changes.Batches.Should().BeEmpty();
         _events.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Delete_WorksTheSuspensionsOutAgain_UnlessNoPersonAskedForIt(bool cleanup)
+    {
+        _aps.Setup(r => r.GetByLegacyIdAsync(StoredId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ApsSnapshot { Id = Guid.CreateVersion7(), LegacyId = StoredId, Timestamp = DateTime.UtcNow });
+        var decomposer = new Mock<IDeviceStatusDecomposer>();
+        decomposer.Setup(d => d.DeleteStoredAsync(StoredId, WriteOrigin.Live, It.IsAny<CancellationToken>(), It.IsAny<Guid?>(), cleanup))
+            .ReturnsAsync(1);
+
+        var service = Service(decomposer.Object);
+
+        (await (cleanup ? service.DeleteDeviceStatusHereAsync(StoredId) : service.DeleteDeviceStatusAsync(StoredId))).Should().BeTrue();
     }
 
     [Fact]
@@ -66,7 +81,7 @@ public class DeviceStatusServiceWriteTests
         _aps.Setup(r => r.GetByLegacyIdAsync(StoredId, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new ApsSnapshot { Id = Guid.CreateVersion7(), LegacyId = StoredId, Timestamp = DateTime.UtcNow });
         var decomposer = new Mock<IDeviceStatusDecomposer>();
-        decomposer.Setup(d => d.DeleteStoredAsync(StoredId, WriteOrigin.Live, It.IsAny<CancellationToken>()))
+        decomposer.Setup(d => d.DeleteStoredAsync(StoredId, WriteOrigin.Live, It.IsAny<CancellationToken>(), It.IsAny<Guid?>(), false))
             .ReturnsAsync(3);
 
         var deleted = await Service(decomposer.Object)
@@ -74,14 +89,14 @@ public class DeviceStatusServiceWriteTests
 
         deleted.Should().Be(1);
         decomposer.Verify(
-            d => d.DeleteStoredAsync(It.IsAny<string>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()),
+            d => d.DeleteStoredAsync(It.IsAny<string>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>(), It.IsAny<Guid?>(), It.IsAny<bool>()),
             Times.Once);
-        _sideEffects.Verify(s => s.OnBulkDeletedAsync("devicestatus", 1, It.IsAny<WriteEffectOptions>(), It.IsAny<CancellationToken>()));
+        _changes.Deleted.Should().ContainSingle().Which.Id.Should().Be(StoredId);
         _events.Verify(e => e.OnBulkDeletedAsync(1, It.IsAny<CancellationToken>()));
     }
 
     [Fact]
-    public async Task BulkDelete_MatchingNothing_StillAnnouncesTheBulkDeleteOfNone()
+    public async Task BulkDelete_MatchingNothing_PublishesNothing_AndTellsTheSinkOfNone()
     {
         _groups
             .Setup(r => r.GetAsync(
@@ -93,8 +108,33 @@ public class DeviceStatusServiceWriteTests
             .DeleteDeviceStatusesAsync(FindQuery.ParseDeviceStatus("find[device]=openaps://rig"));
 
         deleted.Should().Be(0);
-        _sideEffects.Verify(s => s.OnBulkDeletedAsync("devicestatus", 0, It.IsAny<WriteEffectOptions>(), It.IsAny<CancellationToken>()), Times.Once);
+        _changes.Batches.Should().BeEmpty();
         _events.Verify(e => e.OnBulkDeletedAsync(0, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task BulkDelete_AFindNamingIsValid_LeavesTheStatusesAlreadyDeleted()
+    {
+        var live = new UploaderSnapshot { Id = Guid.CreateVersion7(), LegacyId = "live-status", Timestamp = DateTime.UtcNow };
+        var deleted = new UploaderSnapshot { Id = Guid.CreateVersion7(), LegacyId = "deleted-status", Timestamp = DateTime.UtcNow.AddMinutes(-5) };
+        _groups
+            .Setup(r => r.GetIncludingDeletedAsync(
+                It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(),
+                It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([
+                new HistoryRecord<DeviceStatusGroup>(new(null, null, live, null, live.Timestamp), false),
+                new HistoryRecord<DeviceStatusGroup>(new(null, null, deleted, null, deleted.Timestamp), true),
+            ]);
+        var decomposer = new Mock<IDeviceStatusDecomposer>();
+        decomposer.Setup(d => d.DeleteStoredAsync(It.IsAny<string>(), WriteOrigin.Live, It.IsAny<CancellationToken>(), It.IsAny<Guid?>(), true))
+            .ReturnsAsync(1);
+
+        var count = await Service(decomposer.Object)
+            .DeleteDeviceStatusesAsync(FindQuery.ParseDeviceStatus("find[isValid][$ne]=true"));
+
+        count.Should().Be(1);
+        decomposer.Verify(d => d.DeleteStoredAsync("live-status", WriteOrigin.Live, It.IsAny<CancellationToken>(), live.Id, true), Times.Once);
+        decomposer.Verify(d => d.DeleteStoredAsync("deleted-status", It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>(), It.IsAny<Guid?>(), It.IsAny<bool>()), Times.Never);
     }
 
     [Fact]
@@ -104,7 +144,7 @@ public class DeviceStatusServiceWriteTests
             .ReplaceDeviceStatusAsync(StoredId, new DeviceStatus { Device = "loop://iPhone" });
 
         replaced.Should().BeNull();
-        _sideEffects.VerifyNoOtherCalls();
+        _changes.Batches.Should().BeEmpty();
         _events.VerifyNoOtherCalls();
     }
 
@@ -114,18 +154,22 @@ public class DeviceStatusServiceWriteTests
     public async Task Replace_ReadsTheStatusBackUnderTheIdItWasWrittenUnder_ElseServesTheBody(bool readsBack)
     {
         const string writtenId = "5f8d0c1e8a7b4c3d9e5f0002";
+        var row = Guid.CreateVersion7();
         _aps.Setup(r => r.GetByLegacyIdAsync(StoredId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new ApsSnapshot { Id = Guid.CreateVersion7(), LegacyId = StoredId, Timestamp = DateTime.UtcNow });
+            .ReturnsAsync(new ApsSnapshot { Id = row, LegacyId = StoredId, Timestamp = DateTime.UtcNow });
         if (readsBack)
             _aps.Setup(r => r.GetByLegacyIdAsync(writtenId, It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new ApsSnapshot
                 {
-                    Id = Guid.CreateVersion7(), LegacyId = writtenId, Timestamp = DateTime.UtcNow, Device = "served",
+                    Id = Guid.CreateVersion7(),
+                    LegacyId = writtenId,
+                    Timestamp = DateTime.UtcNow,
+                    Device = "served",
                 });
         var decomposer = new Mock<IDeviceStatusDecomposer>();
         decomposer
-            .Setup(d => d.ReplaceAsync(StoredId, It.IsAny<DeviceStatus>(), WriteOrigin.Live, It.IsAny<CancellationToken>()))
-            .Callback<string, DeviceStatus, WriteOrigin, CancellationToken>((_, body, _, _) => body.Id = writtenId)
+            .Setup(d => d.ReplaceAsync(StoredId, It.IsAny<DeviceStatus>(), WriteOrigin.Live, It.IsAny<CancellationToken>(), row))
+            .Callback<string, DeviceStatus, WriteOrigin, CancellationToken, Guid?>((_, body, _, _, _) => body.Id = writtenId)
             .ReturnsAsync(new DecompositionResult());
         var body = new DeviceStatus { Device = "body" };
 
@@ -133,7 +177,7 @@ public class DeviceStatusServiceWriteTests
 
         replaced!.Id.Should().Be(writtenId);
         replaced.Device.Should().Be(readsBack ? "served" : "body");
-        _sideEffects.Verify(s => s.OnUpdatedAsync("devicestatus", replaced, It.IsAny<WriteEffectOptions>(), It.IsAny<CancellationToken>()), Times.Once);
+        _changes.Updated.Should().ContainSingle().Which.Should().BeSameAs(replaced);
         _events.Verify(e => e.OnUpdatedAsync(replaced, It.IsAny<CancellationToken>()), Times.Once);
     }
 
@@ -155,8 +199,9 @@ public class DeviceStatusServiceWriteTests
                 TimeProvider.System,
                 NullLogger<DeviceStatusProjectionService>.Instance),
             decomposer,
-            _sideEffects.Object,
+            _changes,
             _events.Object,
+            Mock.Of<IDocumentProcessingService>(),
             NullLogger<DeviceStatusService>.Instance);
     }
 }

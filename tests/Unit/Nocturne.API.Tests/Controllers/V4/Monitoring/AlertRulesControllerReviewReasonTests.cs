@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging;
 using Moq;
 using Nocturne.API.Controllers.V4.Monitoring;
 using Nocturne.API.Services.Alerts;
+using Nocturne.API.Tests.Services.Relay;
 using Nocturne.API.Tests.TestDoubles;
 using Nocturne.Core.Alerts.Native;
 using Nocturne.Core.Contracts.Alerts;
@@ -15,7 +16,6 @@ using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Infrastructure.Data.Repositories;
 using Nocturne.Infrastructure.Data.Services;
 using Nocturne.Tests.Shared.Infrastructure;
-using Nocturne.Tests.Shared.Mocks;
 using Xunit;
 
 namespace Nocturne.API.Tests.Controllers.V4.Monitoring;
@@ -30,7 +30,7 @@ public class AlertRulesControllerReviewReasonTests
     private static readonly Guid Tenant = Guid.Parse("85385385-aaaa-7aaa-8aaa-aaaaaaaaaaaa");
     private static readonly Guid RuleId = Guid.Parse("85385385-bbbb-7bbb-8bbb-bbbbbbbbbbbb");
 
-    private const string Body = """{"direction":"below","value":54}""";
+    private const string Body = """{"schema_version":2,"operator":"<","value":54}""";
 
     private static readonly RustValidationIssue Issue = new("condition", "threshold", "field_missing", "value");
 
@@ -55,8 +55,8 @@ public class AlertRulesControllerReviewReasonTests
         var validator = new Mock<IAlertRuleConditionValidator>();
         validator
             .Setup(v => v.Validate(
-                It.IsAny<AlertConditionType>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string?>(), It.IsAny<string?>()))
-            .Returns((AlertConditionType _, string body, bool _, string? _, string? _) =>
+                It.IsAny<AlertConditionType>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<AlertRenotify?>()))
+            .Returns((AlertConditionType _, string body, bool _, string? _, string? _, AlertRenotify? _) =>
                 body == Body ? new List<RustValidationIssue> { Issue } : new List<RustValidationIssue>());
 
         var referenceService = new Mock<IAlertReferenceService>();
@@ -65,19 +65,21 @@ public class AlertRulesControllerReviewReasonTests
             .ReturnsAsync(Array.Empty<Guid>());
 
         var controller = new AlertRulesController(
+            TestRelayGate.Off,
             new TestNocturneDbContextFactory(db),
             new TenantMembershipRepository(new TestNocturneDbContextFactory(db), AccountLinkRoutes.Off),
-            new SubjectRepository(new TestNocturneDbContextFactory(db), AccountLinkRoutes.Off),
+            new SubjectRepository(new TestNocturneDbContextFactory(db), AccountLinkRoutes.Off, time: TimeProvider.System),
             new AlertRepository(new TestNocturneDbContextFactory(db)),
             new AlertRuleRepository(new TestNocturneDbContextFactory(db), TimeProvider.System),
-            MockTenantAccessor.Create(db.TenantId).Object,
+            new DndWindowRepository(new TestNocturneDbContextFactory(db), TimeProvider.System),
+            SettableTenantAccessor.Resolved(db.TenantId),
             referenceService.Object,
             Mock.Of<IAlertDeliveryService>(),
             Mock.Of<IRuleScopeClassifier>(),
             validator.Object,
             Mock.Of<ISecretEncryptionService>(),
             Rearms.Unannounced(),
-            new AlertRuleRetirement(Mock.Of<IExcursionTracker>(), Mock.Of<IExcursionResolutionHandler>(), Mock.Of<IUnevaluableRuleNotice>()),
+            new AlertRuleRetirement(Mock.Of<IExcursionTracker>(), Mock.Of<IExcursionResolutionHandler>(), Mock.Of<IUnevaluableRuleNotice>(), Mock.Of<IAlertSupersessionCheck>()),
             Mock.Of<ILogger<AlertRulesController>>(), TimeProvider.System);
 
         return (controller, db);
@@ -93,7 +95,7 @@ public class AlertRulesControllerReviewReasonTests
         var rule = result.Result.Should().BeOfType<OkObjectResult>()
             .Which.Value.Should().BeAssignableTo<List<AlertRuleResponse>>()
             .Which.Should().ContainSingle().Subject;
-        rule.ReviewReason.Should().Be(AlertRuleReviewReasons.LegacyConditionConverted);
+        rule.ReviewReasons.Should().Equal(AlertRuleReviewReasons.LegacyConditionConverted);
         rule.ConditionIssues.Should().Equal(Issue);
     }
 
@@ -106,7 +108,7 @@ public class AlertRulesControllerReviewReasonTests
         {
             Name = "Urgent Low",
             ConditionType = AlertConditionType.Threshold,
-            ConditionParams = JsonSerializer.Deserialize<JsonElement>("""{"direction":"below","value":55}"""),
+            ConditionParams = JsonSerializer.Deserialize<JsonElement>("""{"schema_version":2,"operator":"<","value":55}"""),
             IsEnabled = true,
         }, CancellationToken.None);
 
@@ -114,11 +116,11 @@ public class AlertRulesControllerReviewReasonTests
     }
 
     [Fact]
-    public async Task A_toggle_keeps_the_review_reason()
+    public async Task Turning_a_rule_off_keeps_the_review_reason()
     {
         var (controller, db) = Create();
 
-        await controller.ToggleRule(RuleId, CancellationToken.None);
+        await controller.SetRuleEnabled(RuleId, new() { Enabled = false }, CancellationToken.None);
 
         (await db.AlertRules.AsNoTracking().SingleAsync(r => r.Id == RuleId)).ReviewReason
             .Should().Be(AlertRuleReviewReasons.LegacyConditionConverted);

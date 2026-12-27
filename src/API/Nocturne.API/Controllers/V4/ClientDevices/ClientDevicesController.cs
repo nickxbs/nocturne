@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using OpenApi.Remote.Attributes;
 using Nocturne.API.Attributes;
+using Nocturne.API.Authorization;
 using Nocturne.API.Extensions;
 using Nocturne.Core.Contracts.Alerts;
 using Nocturne.Core.Contracts.ClientDevices;
@@ -51,6 +52,7 @@ public class ClientDevicesController : ControllerBase
     /// </summary>
     [HttpPost]
     [Authorize]
+    [DenyRemoteSession]
     [RequireScope(Scope.DeviceNotify, Scope.DeviceActuate)]
     [ProducesResponseType(typeof(ClientDeviceDto), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -66,30 +68,18 @@ public class ClientDevicesController : ControllerBase
             return Unauthorized();
         }
 
-        try
-        {
-            var device = await _deviceService.RegisterAsync(
-                subjectId.Value,
-                request,
-                HttpContext.GetGrantedScopes(),
-                HttpContext.GetGrantId(),
-                cancellationToken);
+        var device = await _deviceService.RegisterAsync(
+            subjectId.Value,
+            request,
+            HttpContext.GetGrantedScopes(),
+            HttpContext.GetGrantId(),
+            cancellationToken);
 
-            _logger.LogDebug(
-                "Subject {SubjectId} registered device {DeviceId} (install {InstallId}).",
-                subjectId, device.Id, device.InstallId);
+        _logger.LogDebug(
+            "Subject {SubjectId} registered device {DeviceId} (install {InstallId}).",
+            subjectId, device.Id, device.InstallId);
 
-            return Ok(device);
-        }
-        catch (ArgumentException ex)
-        {
-            return Problem(detail: ex.Message, statusCode: 400, title: "Bad Request");
-        }
-        catch (InvalidOperationException ex)
-        {
-            // The install id is already owned by another subject in this tenant.
-            return Problem(detail: ex.Message, statusCode: 409, title: "Conflict");
-        }
+        return Ok(device);
     }
 
     /// <summary>
@@ -173,7 +163,6 @@ public class ClientDevicesController : ControllerBase
     /// action as the acknowledge endpoint will treat it.
     /// </summary>
     [HttpGet("{id:guid}/active-intents")]
-    [RemoteQuery]
     [Authorize]
     [RequireScope(Scope.DeviceNotify, Scope.DeviceActuate)]
     [ProducesResponseType(typeof(List<DeviceActionIntent>), StatusCodes.Status200OK)]

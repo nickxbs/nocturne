@@ -28,7 +28,7 @@ namespace Nocturne.API.Tests.Integration.Auth;
 /// against Postgres under the app role. The controller's audit row and redirect
 /// are not exercised here.
 /// </remarks>
-[Collection(ApiIntegrationShards.Three)]
+[Collection(ApiIntegrationShards.Seven)]
 [Trait("Category", "Integration")]
 public class ProviderSignInAdmissionIntegrationTests : ApiIntegrationTestBase
 {
@@ -85,6 +85,29 @@ public class ProviderSignInAdmissionIntegrationTests : ApiIntegrationTestBase
         result.Tokens.Should().BeNull();
         (await IdentityLinkCountAsync("stranger")).Should().Be(0);
         (await SubjectsNamedAsync("stranger")).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Concurrent_first_sign_ins_of_one_identity_all_succeed_as_one_subject_with_one_link()
+    {
+        const int callbacks = 8;
+        var token = await SeedInviteAsync();
+        using var start = new ManualResetEventSlim(false);
+        var tasks = Enumerable.Range(0, callbacks).Select(_ => Task.Run(async () =>
+        {
+            start.Wait();
+            return await SignInAsync("racer", Fixture.TenantId, returnUrl: $"/join?token={token}");
+        })).ToList();
+        start.Set();
+
+        var results = await Task.WhenAll(tasks);
+
+        results.Should().OnlyContain(r => r.Success, "every admitted callback signs in");
+        var ids = results.Select(r => r.SubjectId!.Value).ToList();
+        ids.Distinct().Should().HaveCount(1);
+        (await IdentityLinkCountAsync("racer")).Should().Be(1);
+        (await SubjectsNamedAsync("racer")).Should().Be(1);
+        (await LinkedSubjectAsync("racer")).Should().Be(ids[0]);
     }
 
     [Fact]

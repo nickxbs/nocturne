@@ -14,6 +14,7 @@ using Nocturne.Connectors.Core.Interfaces;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.API.Tests.Infrastructure;
+using Nocturne.Tests.Shared.Infrastructure;
 using Xunit;
 
 namespace Nocturne.API.Tests.RateLimiting;
@@ -91,6 +92,15 @@ public class DelegatedConnectorSyncLimiterTests : IDisposable
     }
 
     [Fact]
+    public async Task AnUnknownConnector_IsQuotedCutToTheBoundInTheRefusal()
+    {
+        var result = await RunAsync(AuthType.OAuthAccessToken, Guid.CreateVersion7(), new string('c', 500));
+
+        var problem = result.Should().BeOfType<ObjectResult>().Subject.Value.Should().BeOfType<ProblemDetails>().Subject;
+        problem.Detail.Should().Be($"Connector not found: {new string('c', 61)}...");
+    }
+
+    [Fact]
     public async Task UnknownConnectors_TakeNoLease()
     {
         var tenant = Guid.CreateVersion7();
@@ -114,14 +124,13 @@ public class DelegatedConnectorSyncLimiterTests : IDisposable
     /// <returns>The filter's short-circuit result, or null when it let the action run.</returns>
     private async Task<IActionResult?> RunAsync(AuthType authType, Guid tenantId, string connectorId)
     {
-        var tenantAccessor = new Mock<ITenantAccessor>();
-        tenantAccessor.SetupGet(a => a.TenantId).Returns(tenantId);
+        var tenantAccessor = SettableTenantAccessor.Resolved(tenantId);
 
         var http = new DefaultHttpContext
         {
             RequestServices = new ServiceCollection()
                 .AddSingleton(_limiter)
-                .AddSingleton(tenantAccessor.Object)
+                .AddSingleton<ITenantAccessor>(tenantAccessor)
                 .AddSingleton(Executor("dexcom"))
                 .AddSingleton(Executor("glooko"))
                 .BuildServiceProvider(),

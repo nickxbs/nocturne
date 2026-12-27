@@ -1,5 +1,5 @@
 using Nocturne.Core.Contracts.Jobs;
-using Nocturne.Infrastructure.Data.Abstractions;
+using Nocturne.Core.Contracts.Repositories;
 
 namespace Nocturne.API.Services.BackgroundServices;
 
@@ -35,7 +35,7 @@ public class NotificationCleanupJob(ILogger<NotificationCleanupJob> logger) : IS
         {
             logger.LogInformation(
                 "Cleaned up {Count} archived notifications of tenant {TenantId} older than {Cutoff}",
-                deleted, run.Tenant!.TenantId, cutoff);
+                deleted, run.RequiredTenant.TenantId, cutoff);
         }
 
         return JobOutcome.Resume(null, run.StartedAt + Interval);

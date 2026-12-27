@@ -1,6 +1,8 @@
 using Nocturne.Connectors.Core.Extensions;
 using Nocturne.Connectors.Core.Models;
 using Nocturne.Core.Constants;
+using Nocturne.Core.Contracts.Connectors;
+using Nocturne.Core.Models.Services;
 
 namespace Nocturne.Connectors.Eversense.Configurations;
 
@@ -12,14 +14,18 @@ namespace Nocturne.Connectors.Eversense.Configurations;
     DataSources.EversenseConnector,
     "eversense",
     ConnectorCategory.Cgm,
-    "Connect to Eversense Now",
+    "Read glucose through an Eversense NOW account that follows the person who wears the sensor. Nocturne does not read Eversense DMS.",
     "Eversense",
+    Manufacturer = "senseonics", Relay = false,
     SupportsHistoricalSync = true,
-    MaxHistoricalDays = EversenseConnectorConfiguration.MaxHistoryDays,
+    HistoryReachUnit = HistoryReachUnit.Days,
+    HistoryReachAmount = EversenseConnectorConfiguration.MaxHistoryDays,
     SupportsManualSync = true,
     SupportedDataTypes = [SyncDataType.Glucose],
     SensorReadingIntervalSeconds = 300,
-    LegacyIdPrefix = "eversense"
+    LegacyIdPrefix = "eversense",
+    // The vendor state holds only the history still owed, which is not to come back either.
+    KeptOutPurgeClears = ConnectorStateSlots.Resume | ConnectorStateSlots.Vendor
 )]
 public class EversenseConnectorConfiguration : BaseConnectorConfiguration
 {
@@ -29,7 +35,7 @@ public class EversenseConnectorConfiguration : BaseConnectorConfiguration
     }
 
     /// <summary>
-    /// Eversense Now account username (email).
+    /// Username (email) of the Eversense NOW account that follows the sensor wearer.
     /// </summary>
     [ConnectorProperty(ConnectorPropertyKey.Username, Required = true)]
     public string Username { get; init; } = string.Empty;
@@ -54,7 +60,8 @@ public class EversenseConnectorConfiguration : BaseConnectorConfiguration
 
     /// <summary>
     /// Username (email) of the patient to follow. Required when the account follows multiple patients.
-    /// If omitted and only one patient is followed, that patient is auto-selected.
+    /// If omitted and only one patient is followed, that patient is auto-selected. One that is set but not
+    /// followed fails the sync.
     /// </summary>
     [ConnectorProperty(ConnectorPropertyKey.PatientUsername)]
     public string? PatientUsername { get; init; }

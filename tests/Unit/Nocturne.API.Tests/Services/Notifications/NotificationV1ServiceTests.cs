@@ -5,7 +5,7 @@ using Nocturne.API.Services.Notifications;
 using Nocturne.Core.Contracts.Notifications;
 using Nocturne.Core.Contracts.Identity;
 using Nocturne.API.Services.Realtime;
-using Nocturne.Core.Contracts.Multitenancy;
+using Nocturne.Tests.Shared.Infrastructure;
 
 namespace Nocturne.API.Tests.Services.Notifications;
 
@@ -38,7 +38,7 @@ public class NotificationV1ServiceTests
             _mockLogger.Object,
             _mockAuthorizationService.Object,
             _mockSignalRBroadcastService.Object,
-            Mock.Of<ITenantAccessor>(a => a.TenantId == tenantId),
+            SettableTenantAccessor.Resolved(tenantId),
             _snoozes,
             _notifications,
             time ?? TimeProvider.System
@@ -66,6 +66,19 @@ public class NotificationV1ServiceTests
         var result = await CreateService(TenantA, new FakeTimeProvider(now)).AckNotificationAsync(request, CancellationToken.None);
 
         Assert.Equal(now.ToUnixTimeMilliseconds(), result.Timestamp);
+    }
+
+    [Theory]
+    [InlineData(2, "default - Urgent was ack'd")]
+    [InlineData(1, "default - Warning was ack'd")]
+    public async Task AckNotificationAsync_SendsOneAllClearInNightscoutsWords(int level, string message)
+    {
+        await _service.AckNotificationAsync(
+            new NotificationAckRequest { Level = level, Group = "default", Clear = AlarmClearReach.WebOverlay }, CancellationToken.None);
+
+        _mockSignalRBroadcastService.Verify(b => b.BroadcastClearAlarmAsync(It.IsAny<NotificationBase>(), It.IsAny<AlarmClearReach>()), Times.Once);
+        _mockSignalRBroadcastService.Verify(b => b.BroadcastClearAlarmAsync(It.Is<NotificationBase>(n =>
+            n.Clear && n.Title == "All Clear" && n.Message == message && n.Group == "default"), AlarmClearReach.WebOverlay), Times.Once);
     }
 
     [Fact]

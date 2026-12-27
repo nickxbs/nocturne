@@ -10,16 +10,30 @@ import {
   type LoopAnalysisResponse,
   type LoopHealthResponse,
   type PredictionAccuracyResponse,
+  type RecurringEventsReport,
   type SettingsEvidenceReport,
 } from "#lib/api/index.js";
-import { releaseWatercolour, resetWatercolour } from "#lib/test-stubs/watercolour-deferral.svelte.js";
-import { remoteQuery } from "#lib/test-stubs/remote-resource.js";
-import { ALL_SCOPES, profileResponse } from "#lib/components/reports/loop-analysis/daily-profile.test-fixtures.js";
+import {
+  releaseWatercolour,
+  resetWatercolour,
+} from "#lib/test-stubs/watercolour-deferral.svelte.js";
+import { contextQuery, pendingQuery, remoteQuery } from "#lib/test-stubs/remote-resource.js";
+import {
+  ALL_SCOPES,
+  profileResponse,
+} from "#lib/components/reports/loop-analysis/daily-profile.test-fixtures.js";
 import { eventResponse } from "#lib/components/reports/loop-analysis/event-response.test-fixtures.js";
 import { predictionResponse } from "#lib/components/reports/loop-analysis/prediction-accuracy.test-fixtures.js";
 import { loopHealthResponse } from "#lib/components/reports/loop-analysis/loop-health.test-fixtures.js";
 import { settingsEvidenceResponse } from "#lib/components/reports/loop-analysis/settings-evidence.test-fixtures.js";
+import { recurringEventsResponse } from "#lib/components/reports/loop-analysis/recurring-events.test-fixtures.js";
 import Harness from "./LoopAnalysisHarness.test.svelte";
+
+// The exercise picker reads its list only when opened; these tests never open it.
+vi.mock("#lib/api/generated/exerciseAdjustments.generated.remote.js", () => ({
+  getExerciseAdjustments: () => pendingQuery(),
+  saveExerciseAdjustments: async () => ({}),
+}));
 
 const calls = vi.hoisted(() => ({
   /** Every query each remote function was asked for, by page, or `envelope`. */
@@ -31,7 +45,10 @@ const calls = vi.hoisted(() => ({
   navigate: false,
 }));
 
-vi.mock("#lib/watercolour-deferral.svelte.js", () => import("#lib/test-stubs/watercolour-deferral.svelte.js"));
+vi.mock(
+  "#lib/watercolour-deferral.svelte.js",
+  () => import("#lib/test-stubs/watercolour-deferral.svelte.js")
+);
 
 // The pages read `page.url` reactively; the shared stub's is a plain property.
 vi.mock("$app/state", async () => {
@@ -48,6 +65,7 @@ let eventsFor: ((query: Record<string, unknown>) => EventResponseReport) | undef
 let predictions: PredictionAccuracyResponse | undefined;
 let health: LoopHealthResponse;
 let evidence: SettingsEvidenceReport;
+let recurring: RecurringEventsReport;
 let stale = false;
 
 vi.mock("#lib/api/generated/loopAnalysis.generated.remote.js", () => {
@@ -58,18 +76,21 @@ vi.mock("#lib/api/generated/loopAnalysis.generated.remote.js", () => {
   return {
     getEnvelope: remote("envelope", () => envelope),
     getDailyProfile: remote("daily-profile", () => daily),
-    getEventResponse: remote("meals-and-events", (input) => events ?? eventsFor!(input as Record<string, unknown>)),
+    getEventResponse: remote(
+      "meals-and-events",
+      (input) => events ?? eventsFor!(input as Record<string, unknown>)
+    ),
     getPredictionAccuracy: remote("prediction-accuracy", () => predictions),
     getLoopHealth: remote("loop-health", () => health),
     getSettingsEvidence: remote("settings-evidence", () => evidence),
+    getRecurringEvents: remote("recurring-events", () => recurring),
   };
 });
 
-vi.mock("$app/navigation", async () => {
-  const stub = await vi.importActual<typeof import("$app/navigation")>("$app/navigation");
+vi.mock("$app/navigation", async (importOriginal) => {
   const { page: state } = await import("$app/state");
   return {
-    ...stub,
+    ...(await importOriginal<typeof import("$app/navigation")>()),
     goto: (url: string, options?: unknown) => {
       calls.goto.push([url, options]);
       if (calls.navigate) state.url = new URL(url, "http://localhost") as typeof state.url;
@@ -92,17 +113,12 @@ vi.mock("#lib/hooks/date-params.svelte.js", async (importOriginal) => {
 
 vi.mock("#lib/hooks/resource-context.svelte.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("#lib/hooks/resource-context.svelte.js")>()),
-  contextResource: <T>(create: () => { current: T | undefined }, options?: { errorTitle?: string }) => {
+  contextResource: <T>(
+    create: () => { current: T | undefined },
+    options?: { errorTitle?: string }
+  ) => {
     calls.created.push(options?.errorTitle ?? "");
-    return {
-      get current() {
-        return create().current;
-      },
-      get stale() {
-        return stale;
-      },
-      error: null,
-    };
+    return contextQuery(() => create().current, { stale: () => stale });
   },
 }));
 
@@ -112,6 +128,7 @@ const PAGES = {
   "prediction-accuracy": () => import("./prediction-accuracy/+page.svelte"),
   "loop-health": () => import("./loop-health/+page.svelte"),
   "settings-evidence": () => import("./settings-evidence/+page.svelte"),
+  "recurring-events": () => import("./recurring-events/+page.svelte"),
 };
 type PageName = keyof typeof PAGES;
 const PAGE_NAMES: PageName[] = [
@@ -120,6 +137,7 @@ const PAGE_NAMES: PageName[] = [
   "prediction-accuracy",
   "loop-health",
   "settings-evidence",
+  "recurring-events",
 ];
 
 const ENVELOPE_ERROR = "Cannot load Loop analysis";
@@ -129,9 +147,15 @@ async function report(name: PageName): Promise<Component> {
 }
 
 async function open(name: PageName, search = "", data: Record<string, unknown> = {}) {
-  pageState.url = new URL(`http://localhost/reports/loop-analysis/${name}${search}`) as typeof pageState.url;
+  pageState.url = new URL(
+    `http://localhost/reports/loop-analysis/${name}${search}`
+  ) as typeof pageState.url;
   for (const key of Object.keys(pageState.data)) delete pageState.data[key];
-  Object.assign(pageState.data, { effectivePermissions: ALL_SCOPES, user: { id: "member" }, ...data });
+  Object.assign(pageState.data, {
+    effectivePermissions: ALL_SCOPES,
+    user: { id: "member" },
+    ...data,
+  });
   return render(Harness, { report: await report(name) });
 }
 
@@ -175,31 +199,44 @@ describe("Loop Analysis pages", () => {
     predictions = predictionResponse();
     health = loopHealthResponse();
     evidence = settingsEvidenceResponse();
+    recurring = recurringEventsResponse();
     stale = false;
   });
 
-  it.each(PAGE_NAMES)("%s fetches the shared envelope and only its own data, with the shared filters", async (name) => {
-    await open(name, "?days=14&weekdays=6&excludeIllness=false&compare=previous");
+  it.each(PAGE_NAMES)(
+    "%s fetches the shared envelope and only its own data, with the shared filters",
+    async (name) => {
+      await open(name, "?days=14&weekdays=6&excludeIllness=false&compare=previous");
 
-    await expect.element(switcher()).toBeVisible();
-    expect(Object.keys(calls.fetched).sort()).toEqual(["envelope", name].sort());
-    for (const asked of [calls.fetched.envelope.at(-1), calls.fetched[name].at(-1)])
-      expect(asked).toMatchObject({
-        startDate: "2026-10-09",
-        endDate: "2026-10-22",
-        days: [6],
-        excludeIllness: false,
-        compare: "Previous",
-      });
-    expect(calls.created).toEqual([ENVELOPE_ERROR, expect.not.stringMatching(ENVELOPE_ERROR)]);
-  });
+      await expect.element(switcher()).toBeVisible();
+      expect(Object.keys(calls.fetched).sort()).toEqual(["envelope", name].sort());
+      for (const asked of [calls.fetched.envelope.at(-1), calls.fetched[name].at(-1)])
+        expect(asked).toMatchObject({
+          startDate: "2026-10-09",
+          endDate: "2026-10-22",
+          days: [6],
+          excludeIllness: false,
+          compare: "Previous",
+        });
+      expect(calls.created).toEqual([ENVELOPE_ERROR, expect.not.stringMatching(ENVELOPE_ERROR)]);
+    }
+  );
 
   it("links every page under the filters on screen, marking the one open", async () => {
     await open("loop-health", "?days=30&weekdays=6&excludeExercise=true");
     releaseWatercolour();
-    await vi.waitFor(() => expect(document.querySelector("[data-report-root] canvas")).toBeTruthy());
+    await vi.waitFor(() =>
+      expect(document.querySelector("[data-report-root] canvas")).toBeTruthy()
+    );
 
-    const labels = ["Daily profile", "Meals and events", "Prediction accuracy", "Loop health", "Settings evidence"];
+    const labels = [
+      "Daily profile",
+      "Meals and events",
+      "Prediction accuracy",
+      "Loop health",
+      "Settings evidence",
+      "Recurring events",
+    ];
     for (const [i, name] of labels.entries()) {
       const href = hrefOf(switcher().getByRole("link", { name }));
       expect(href.pathname).toBe(`/reports/loop-analysis/${PAGE_NAMES[i]}`);
@@ -209,12 +246,19 @@ describe("Loop Analysis pages", () => {
       const link = switcher().getByRole("link", { name }).element();
       expect(link.contains(hit(link)), name).toBe(true);
     }
-    await expect.element(switcher().getByRole("link", { name: "Loop health" })).toHaveAttribute("aria-current", "page");
-    await expect.element(switcher().getByRole("link", { name: "Daily profile" })).not.toHaveAttribute("aria-current");
+    await expect
+      .element(switcher().getByRole("link", { name: "Loop health" }))
+      .toHaveAttribute("aria-current", "page");
+    await expect
+      .element(switcher().getByRole("link", { name: "Daily profile" }))
+      .not.toHaveAttribute("aria-current");
   });
 
   it("keeps the filters and the envelope across a move to another page, and loads only that page", async () => {
-    const screen = await open("daily-profile", "?days=14&weekdays=6&excludeExercise=true&profile=Default");
+    const screen = await open(
+      "daily-profile",
+      "?days=14&weekdays=6&excludeExercise=true&profile=Default"
+    );
     await expect.element(page.getByRole("slider", { name: "Glucose", exact: true })).toBeVisible();
 
     await follow(screen, "Prediction accuracy");
@@ -240,7 +284,9 @@ describe("Loop Analysis pages", () => {
     await expect.poll(() => pageState.url.searchParams.get("excludeOverrides")).toBe("true");
 
     await follow(screen, "Settings evidence");
-    await expect.element(switcher().getByRole("link", { name: "Settings evidence" })).toHaveAttribute("aria-current", "page");
+    await expect
+      .element(switcher().getByRole("link", { name: "Settings evidence" }))
+      .toHaveAttribute("aria-current", "page");
     expect(calls.fetched["settings-evidence"].at(-1)).toMatchObject({ excludeOverrides: true });
   });
 
@@ -249,8 +295,14 @@ describe("Loop Analysis pages", () => {
     await page.getByRole("button", { name: "Open filters" }).click();
 
     await expect.element(page.getByLabelText("Exercise")).toBeChecked();
-    await expect.element(page.getByRole("button", { name: "Sat" })).toHaveAttribute("aria-pressed", "true");
-    expect(calls.fetched["settings-evidence"].at(-1)).toMatchObject({ days: [6], excludeExercise: true, compare: "Previous" });
+    await expect
+      .element(page.getByRole("button", { name: "Sat" }))
+      .toHaveAttribute("aria-pressed", "true");
+    expect(calls.fetched["settings-evidence"].at(-1)).toMatchObject({
+      days: [6],
+      excludeExercise: true,
+      compare: "Previous",
+    });
   });
 
   it("shows a page's own loading below the shared parts while its first response loads", async () => {
@@ -259,7 +311,9 @@ describe("Loop Analysis pages", () => {
 
     await expect.element(page.getByRole("status", { name: "Loading" })).toBeVisible();
     await expect.element(switcher()).toBeVisible();
-    await expect.element(page.getByText(/compares the glucose predictions of the loop/)).toBeVisible();
+    await expect
+      .element(page.getByText(/compares the glucose predictions of the loop/))
+      .toBeVisible();
   });
 
   it("opens the Filters panel on the filters in force, the API's defaults included", async () => {
@@ -279,7 +333,9 @@ describe("Loop Analysis pages", () => {
     await expect.element(page.getByLabelText("Exercise")).toBeChecked();
     await expect.element(page.getByLabelText("Exercise")).toBeEnabled();
     await expect.element(page.getByLabelText("Illness")).toBeDisabled();
-    await expect.element(page.getByRole("group", { name: "Exclude the time of" })).toHaveAttribute("aria-busy", "true");
+    await expect
+      .element(page.getByRole("group", { name: "Exclude the time of" }))
+      .toHaveAttribute("aria-busy", "true");
   });
 
   it("links the pages the viewer can load from a page it cannot list", async () => {
@@ -306,7 +362,10 @@ describe("Loop Analysis pages", () => {
   });
 
   it("clears every Loop Analysis filter on Reset and keeps the range", async () => {
-    await open("loop-health", "?days=30&weekdays=6&excludeExercise=true&compare=previous&profile=Default");
+    await open(
+      "loop-health",
+      "?days=30&weekdays=6&excludeExercise=true&compare=previous&profile=Default"
+    );
     await page.getByRole("button", { name: "Reset filters" }).click();
 
     const { url } = lastGoto();
@@ -323,8 +382,26 @@ describe("Loop Analysis pages", () => {
     await expect.element(page.getByRole("option", { name: "Weekend" })).toBeVisible();
   });
 
+  it("shows the profile of an old link by the name the API applied", async () => {
+    envelope = {
+      ...envelope,
+      profileNames: ["Base", "Weekend"],
+      appliedFilters: { ...envelope.appliedFilters, profileName: "Base" },
+    };
+    await open("prediction-accuracy", `?profile=${encodeURIComponent("Base@@@@@1700000000000")}`);
+    await page.getByRole("button", { name: "Open filters" }).click();
+
+    const trigger = page.elementLocator(document.getElementById("loop-analysis-profile")!);
+    await expect.element(trigger).toMatchTextContent(/^\s*Base\s*$/);
+    await trigger.click();
+    await expect.element(page.getByRole("option", { name: "Weekend" })).toBeVisible();
+    expect(page.getByRole("option").elements()).toHaveLength(3);
+  });
+
   it("drops from the URL, replacing it, a filter the viewer cannot use", async () => {
-    envelope = profileResponse({ scopes: ["glucose.read", "treatments.read", "therapy.read", "reports.read"] });
+    envelope = profileResponse({
+      scopes: ["glucose.read", "treatments.read", "therapy.read", "reports.read"],
+    });
     await open("daily-profile", "?days=14&excludeOpenLoop=true&excludeIllness=false");
 
     await expect.poll(() => calls.goto.length).toBeGreaterThan(0);
@@ -370,8 +447,14 @@ describe("Loop Analysis pages", () => {
     await open("daily-profile", "?compare=previous", { limitTo24Hours: true });
     await page.getByRole("button", { name: "Open filters" }).click();
 
-    await expect.element(page.getByText(/You cannot compare, because you can see only the most recent history/)).toBeVisible();
-    await expect.element(page.elementLocator(document.getElementById("loop-analysis-compare")!)).toBeDisabled();
+    await expect
+      .element(
+        page.getByText(/You cannot compare, because you can see only the most recent history/)
+      )
+      .toBeVisible();
+    await expect
+      .element(page.elementLocator(document.getElementById("loop-analysis-compare")!))
+      .toBeDisabled();
   });
 
   it("links Daily profile to Insulin Delivery over the same range only", async () => {
@@ -398,7 +481,10 @@ describe("Loop Analysis pages", () => {
   });
 
   it("asks Meals and events for the cohorts in its URL", async () => {
-    await open("meals-and-events", "?anchor1=Meal&fromMinute1=300&toMinute1=600&anchor2=UnannouncedRise&minutesAfter=480");
+    await open(
+      "meals-and-events",
+      "?anchor1=Meal&fromMinute1=300&toMinute1=600&anchor2=UnannouncedRise&minutesAfter=480"
+    );
 
     await expect.element(page.getByLabelText("Cohort 1 from")).toHaveValue("05:00");
     expect(calls.fetched["meals-and-events"].at(-1)).toEqual({
@@ -410,7 +496,10 @@ describe("Loop Analysis pages", () => {
       anchor2: EventAnchorKind.UnannouncedRise,
       minutesAfter: 480,
     });
-    expect(calls.fetched.envelope.at(-1)).toEqual({ startDate: "2026-10-09", endDate: "2026-10-22" });
+    expect(calls.fetched.envelope.at(-1)).toEqual({
+      startDate: "2026-10-09",
+      endDate: "2026-10-22",
+    });
   });
 
   it("writes a cohort change into the Meals and events URL beside the shared filters", async () => {
@@ -427,13 +516,18 @@ describe("Loop Analysis pages", () => {
   it("keeps naming a window outside the limits after the URL drops it", async () => {
     calls.navigate = true;
     events = undefined;
-    eventsFor = (query) => ({ ...eventResponse(), ignoredFilters: query.minutesAfter === 500 ? ["minutesAfter"] : [] });
+    eventsFor = (query) => ({
+      ...eventResponse(),
+      ignoredFilters: query.minutesAfter === 500 ? ["minutesAfter"] : [],
+    });
     await open("meals-and-events", "?anchor1=Meal&minutesAfter=500");
 
     await expect.poll(() => pageState.url.searchParams.has("minutesAfter")).toBe(false);
     expect(calls.fetched["meals-and-events"].at(-1)).not.toHaveProperty("minutesAfter");
     await expect.element(page.getByText(/These values are outside the limits/)).toBeVisible();
-    await expect.element(page.getByText(/These values are outside the limits/)).toHaveTextContent(/After the event/);
+    await expect
+      .element(page.getByText(/These values are outside the limits/))
+      .toMatchTextContent(/After the event/);
   });
 
   it("drops from the URL a cohort whose events the viewer cannot read", async () => {

@@ -10,7 +10,8 @@ public record AlertRuleSnapshot(Guid Id, Guid TenantId, string Name, AlertCondit
     string ConditionParams, AlertRuleSeverity Severity, string ClientConfiguration, int SortOrder,
     bool AutoResolveEnabled, string? AutoResolveParams, bool AllowThroughDnd = false,
     RuleScopeClass ScopeClass = RuleScopeClass.Undirected, string OnUnknown = AlertRuleOnUnknown.Hold,
-    int? GlucoseFreshnessMinutes = null, DateTime? EnabledAt = null);
+    int? GlucoseFreshnessMinutes = null, DateTime? EnabledAt = null, IReadOnlyList<Guid>? Supersedes = null,
+    AlertRenotify? Renotify = null);
 
 /// <summary>
 /// Immutable snapshot of a single delivery channel attached to an <see cref="AlertRule"/>.
@@ -33,6 +34,17 @@ public record AlertRuleSnapshot(Guid Id, Guid TenantId, string Name, AlertCondit
 /// The member a direct message's linked chat account belonged to when the channel was saved, so the
 /// channel can still name them once the link is gone.
 /// </param>
+/// <param name="FromLevel">
+/// The lowest escalation level a send goes to the channel at (<see cref="AlertRenotify"/>): 0 for
+/// every send, the opening included. A send at a lower level also goes to it when no channel at or
+/// below that level delivers and this is the lowest level above it with one that does
+/// (<see cref="AlertPayload.Level"/>).
+/// </param>
+/// <param name="SendsFollowUps">
+/// Whether a <c>webhook</c> channel is also told when an alert it got ends or is acknowledged
+/// (<see cref="AlertPayloadKind.Resolved"/>, <see cref="AlertPayloadKind.Acknowledged"/>). Off unless a member turned
+/// it on, so a receiver that phones somebody does not phone for good news. False for every other channel type.
+/// </param>
 public record AlertRuleChannelSnapshot(
     Guid Id,
     Guid AlertRuleId,
@@ -44,7 +56,9 @@ public record AlertRuleChannelSnapshot(
     string? Secret = null,
     Guid? AddedBySubjectId = null,
     DateTime? StopsAt = null,
-    Guid? RecipientSubjectId = null);
+    Guid? RecipientSubjectId = null,
+    int FromLevel = 0,
+    bool SendsFollowUps = false);
 
 /// <summary>
 /// A channel that carries a signing secret, with the name of the rule it belongs to.
@@ -61,9 +75,10 @@ public sealed record AlertChannelSecret(
 /// A stored <see cref="AlertRule"/>, enabled or not, with what the rule editor reads beside its
 /// evaluated fields.
 /// </summary>
-/// <param name="ReviewReason">The stored review reason, one of <see cref="AlertRuleReviewReasons"/>, or null.</param>
+/// <param name="ReviewReason">The review reasons as stored (<see cref="AlertRuleReviewReasons.Stored"/>), or null.</param>
 /// <param name="Channels">The rule's channels in <see cref="AlertRuleChannelSnapshot.SortOrder"/>.</param>
 /// <param name="Unreadable">The columns <see cref="Rule"/> shows a stand-in for.</param>
+/// <param name="StarterKind">The setup hub's starter rule it was made as, or null.</param>
 public sealed record AlertRuleRecord(
     AlertRuleSnapshot Rule,
     string? Description,
@@ -71,7 +86,25 @@ public sealed record AlertRuleRecord(
     string? ManagedBy,
     string? ReviewReason,
     IReadOnlyList<AlertRuleChannelSnapshot> Channels,
-    AlertRuleUnreadableValues Unreadable = AlertRuleUnreadableValues.None);
+    AlertRuleUnreadableValues Unreadable = AlertRuleUnreadableValues.None,
+    Alerts.StarterAlertKind? StarterKind = null)
+{
+    /// <summary>
+    /// Every review reason the rule's owner is shown: one for each stand-in <see cref="Rule"/> shows,
+    /// then the stored ones. The owner's save clears them all, so none may be left out.
+    /// </summary>
+    public IReadOnlyList<string> ShownReviewReasons =>
+        [.. StandInReviewReasons(Unreadable).Concat(AlertRuleReviewReasons.Read(ReviewReason)).Distinct()];
+
+    /// <summary>The reason for each of <paramref name="standIns"/>. No reason names a scope class.</summary>
+    internal static IEnumerable<string> StandInReviewReasons(AlertRuleUnreadableValues standIns)
+    {
+        if (standIns.HasFlag(AlertRuleUnreadableValues.ConditionType))
+            yield return AlertRuleReviewReasons.ConditionTypeUnrecognized;
+        if (standIns.HasFlag(AlertRuleUnreadableValues.Severity))
+            yield return AlertRuleReviewReasons.SeverityUnrecognized;
+    }
+}
 
 /// <summary>
 /// A tenant's enabled rules, with the enabled rules left out because their stored condition type or
@@ -116,13 +149,7 @@ public record AlertInstanceSnapshot(Guid Id, Guid TenantId, Guid AlertExcursionI
     DateTime? SnoozedUntil, int SnoozeCount);
 
 /// <summary>The instance an excursion's opening raised, and whether Do Not Disturb silenced it.</summary>
-public record OpenedInstance(Guid Id, bool Suppressed);
-
-/// <summary>
-/// Request to update an existing alert instance (snooze, status change).
-/// </summary>
-public record UpdateAlertInstanceRequest(Guid TenantId, Guid Id, string? Status = null,
-    DateTime? SnoozedUntil = null, int? SnoozeCount = null);
+public record OpenedInstance(Guid Id, bool Suppressed, bool Silenced = false);
 
 /// <summary>
 /// Snapshot of an <see cref="AlertExcursion"/> in the hysteresis cooldown period, used to check if cooldown has elapsed.
@@ -132,7 +159,8 @@ public record HysteresisExcursionSnapshot(Guid Id, Guid TenantId, Guid AlertRule
 /// <summary>
 /// The <see cref="AlertRule"/> an <see cref="AlertExcursion"/> belongs to, and whether the
 /// excursion is the row of a notice rather than of its condition: that the rule cannot be
-/// evaluated, or that its hold reached the engine's bound.
+/// evaluated or has no level-0 channel that sends (<see cref="IsUnevaluableNotice"/>), or that its
+/// hold reached the engine's bound.
 /// </summary>
 public record ExcursionRuleSnapshot(
     Guid AlertRuleId, string Name, bool IsUnevaluableNotice = false, bool IsHeldNotice = false)
@@ -142,16 +170,16 @@ public record ExcursionRuleSnapshot(
 
 /// <summary>
 /// A standing notice about a rule (that it cannot be evaluated, or that its hold reached the
-/// bound) and whether it was dispatched.
+/// bound), whether it was dispatched, and the stamp its dispatch is owed at, null when it owes none.
 /// </summary>
-public record NoticeRecorded(Guid ExcursionId, Guid InstanceId, bool Dispatched);
+public record NoticeRecorded(Guid ExcursionId, Guid InstanceId, bool Dispatched, DateTime? OpenedOwedAt);
 
 /// <summary>
 /// A notice that a rule's hold reached the bound that still stands: the rule, the instant the hold
-/// it is for began, and whether it was dispatched.
+/// it is for began, whether it was dispatched, and the stamp its dispatch is owed at.
 /// </summary>
 public record StandingHeldNotice(
-    Guid ExcursionId, Guid InstanceId, Guid AlertRuleId, DateTime HeldSince, bool Dispatched);
+    Guid ExcursionId, Guid InstanceId, Guid AlertRuleId, DateTime HeldSince, bool Dispatched, DateTime? OpenedOwedAt);
 
 /// <summary>
 /// A rule's hold as its stored tracker state records it: when it began, when the state was last
@@ -171,10 +199,12 @@ public record HeldRuleState(Guid AlertRuleId, DateTime HeldSince, DateTime Updat
 
 /// <summary>
 /// A notice that a rule cannot be evaluated that still stands: the rule, the version of its
-/// condition the notice was sent for, and whether it was dispatched.
+/// condition the notice was sent for, when it was recorded, whether it was dispatched, and the stamp
+/// its dispatch is owed at.
 /// </summary>
 public record StandingUnevaluableNotice(
-    Guid ExcursionId, Guid InstanceId, Guid AlertRuleId, string ConditionVersion, bool Dispatched);
+    Guid ExcursionId, Guid InstanceId, Guid AlertRuleId, string ConditionVersion, DateTime StartedAt, bool Dispatched,
+    DateTime? OpenedOwedAt);
 
 /// <summary>
 /// Pairing of an open excursion with its owning rule, restricted to rules
@@ -199,11 +229,13 @@ public record TenantAlertContext(Guid TenantId, string? SubjectName, string? Slu
 }
 
 /// <summary>
-/// Snapshot of a snoozed alert instance, combining instance and rule data for post-snooze re-evaluation.
+/// Snapshot of a snoozed alert instance, combining instance, excursion and rule data for deciding
+/// its lapse (docs/alerts/engine-semantics.md §6.5).
 /// </summary>
 public record SnoozedInstanceSnapshot(Guid InstanceId, Guid TenantId, Guid AlertExcursionId,
-    string Status, int SnoozeCount,
-    Guid AlertRuleId, AlertConditionType ConditionType, string ConditionParams, string ClientConfiguration);
+    string Status, DateTime SnoozedUntil, int SnoozeCount,
+    Guid AlertRuleId, AlertConditionType ConditionType, string ConditionParams, string ClientConfiguration,
+    DateTime? ExcursionEndedAt, DateTime? HysteresisStartedAt, DateTime? AcknowledgedAt);
 
 /// <summary>
 /// Snapshot of the tenant's <c>tenant_alert_settings</c> row used by the enricher to resolve

@@ -13,9 +13,9 @@ using Nocturne.API.Services.Jobs;
 using Nocturne.Core.Contracts.Audit;
 using Nocturne.Core.Contracts.Jobs;
 using Nocturne.Core.Contracts.Multitenancy;
+using Nocturne.Core.Contracts.Repositories;
 using Nocturne.Core.Models;
 using Nocturne.Infrastructure.Data;
-using Nocturne.Infrastructure.Data.Abstractions;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Infrastructure.Data.Entities.V4;
 using Nocturne.Infrastructure.Data.Extensions;
@@ -35,22 +35,14 @@ namespace Nocturne.API.Tests.Services.Jobs;
 public sealed class DailyJobsPostgresTests(DailyJobsPostgresTests.Database database)
     : IClassFixture<DailyJobsPostgresTests.Database>, IAsyncLifetime
 {
-    public sealed class Database : IAsyncLifetime
-    {
-        public TestDatabase Created { get; private set; } = null!;
-
-        public async Task InitializeAsync() =>
-            Created = await SharedPostgres.CreateMigratedDatabaseAsync("daily_jobs");
-
-        public Task DisposeAsync() => Task.CompletedTask;
-    }
+    public sealed class Database() : MigratedDatabase("daily_jobs");
 
     private static readonly DateTimeOffset Start = new(2026, 10, 1, 0, 0, 0, TimeSpan.Zero);
 
     private readonly FakeTimeProvider _clock = new(Start);
     private readonly List<ServiceProvider> _providers = [];
-    private readonly string _app = database.Created.AppConnectionString;
-    private readonly string _migrator = database.Created.MigratorConnectionString;
+    private readonly string _app = database.AppConnectionString;
+    private readonly string _migrator = database.MigratorConnectionString;
 
     public async Task InitializeAsync()
     {
@@ -148,13 +140,21 @@ public sealed class DailyJobsPostgresTests(DailyJobsPostgresTests.Database datab
             case SoftDeleteCleanupJob.JobName:
                 db.BodyWeights.Add(new BodyWeightEntity
                 {
-                    Id = Guid.CreateVersion7(), TenantId = tenant, Mills = 0, WeightKg = 70, DeletedAt = DateTime.UtcNow.AddDays(-40),
+                    Id = Guid.CreateVersion7(),
+                    TenantId = tenant,
+                    Mills = 0,
+                    WeightKg = 70,
+                    DeletedAt = DateTime.UtcNow.AddDays(-40),
                 });
                 break;
             case AuditRetentionJob.JobName:
                 db.ReadAccessLog.Add(new ReadAccessLogEntity
                 {
-                    Id = Guid.CreateVersion7(), TenantId = tenant, Endpoint = "/test", StatusCode = 200, CreatedAt = DateTime.UtcNow.AddDays(-100),
+                    Id = Guid.CreateVersion7(),
+                    TenantId = tenant,
+                    Endpoint = "/test",
+                    StatusCode = 200,
+                    CreatedAt = DateTime.UtcNow.AddDays(-100),
                 });
                 break;
             default:
@@ -200,6 +200,7 @@ public sealed class DailyJobsPostgresTests(DailyJobsPostgresTests.Database datab
         services.AddScoped<IAuditContext, AuditContext>();
         services.AddScoped<ITenantAccessor, HttpContextTenantAccessor>();
         services.AddDataServices();
+        services.AddAuditRepositories();
         services.AddSingleton(AccountLinkRoutes.Off);
         services.AddScoped<IInAppNotificationRepository, InAppNotificationRepository>();
         services.AddSingleton<TimeProvider>(_clock);
@@ -231,11 +232,7 @@ public sealed class DailyJobsPostgresTests(DailyJobsPostgresTests.Database datab
         var tenant = Guid.CreateVersion7();
         await using var conn = new NpgsqlConnection(_migrator);
         await conn.OpenAsync();
-        await using var insert = new NpgsqlCommand(
-            "INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at) VALUES (@id, @slug, 'T', true, now(), now())", conn);
-        insert.Parameters.AddWithValue("id", tenant);
-        insert.Parameters.AddWithValue("slug", tenant.ToString("N"));
-        await insert.ExecuteNonQueryAsync();
+        await conn.SeedTenantAsync(tenant, tenant.ToString("N"), "T");
         return tenant;
     }
 }

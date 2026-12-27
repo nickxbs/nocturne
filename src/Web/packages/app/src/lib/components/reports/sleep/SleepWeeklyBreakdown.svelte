@@ -1,13 +1,18 @@
 <script lang="ts">
   /**
-   * Per-week rollup rows for the trends page, most recent week first. Each
-   * tracked night is a weekday-keyed link to its single-night report.
+   * Per-week rollup rows for the trends page, most recent week first. Each tracked night is a
+   * weekday-keyed link to its single-night report.
    */
   import { resolve } from "$app/paths";
   import type { SleepNightSummary, SleepWeekSummary } from "#lib/api/index.js";
-  import { formatMinutesDuration } from "#lib/utils/duration.js";
-  import { parseCalendarDate, weekdayIndex, weekdayLabels } from "#lib/components/calendar/calendar-date.js";
-  import { formatLocale } from "#lib/utils/formatting.js";
+  import { formatMinutesDuration } from "#lib/utils/duration.svelte.js";
+  import {
+    parseCalendarDate,
+    weekdayIndex,
+    weekdayLabels,
+  } from "#lib/components/calendar/calendar-date.js";
+  import { formatLocale, typedPercent } from "#lib/utils/formatting.js";
+  import { plural } from "#lib/utils/plural.js";
 
   interface Props {
     weeks: SleepWeekSummary[];
@@ -16,7 +21,6 @@
   }
 
   let { weeks, nights }: Props = $props();
-
 
   const nightsBySessionId = $derived(
     new Map(nights.filter((n) => n.sessionId).map((n) => [n.sessionId!, n]))
@@ -39,9 +43,12 @@
     weeks
       .map((week) => {
         const firstDay = parseCalendarDate((week.weekStart ?? "").slice(0, 10)).getDay();
-        const cells: WeekdayCell[] = weekdayLabels(formatLocale(), "narrow", undefined, firstDay).map(
-          (initial) => ({ initial })
-        );
+        const cells: WeekdayCell[] = weekdayLabels(
+          formatLocale(),
+          "narrow",
+          undefined,
+          firstDay
+        ).map((initial) => ({ initial }));
         for (const id of week.sessionIds ?? []) {
           const night = nightsBySessionId.get(id);
           if (!night?.displayDate) continue;
@@ -59,11 +66,21 @@
   );
 
   function statsParts(week: SleepWeekSummary): string[] {
-    const parts: string[] = [`avg ${formatMinutesDuration(week.meanAsleepMinutes ?? 0)}`];
-    if (week.meanScore != null) parts.push(`score ${Math.round(week.meanScore)}`);
+    const nights = plural(week.daysInRange ?? 0, ["# night", "# nights"]);
+    const average = formatMinutesDuration(week.meanAsleepMinutes ?? 0);
+    const tracked = (week.nightCount ?? 0).toLocaleString(formatLocale());
+    // @wc-include
+    const parts: string[] = [`${tracked} of ${nights}`, `avg ${average}`];
+    if (week.meanScore != null) {
+      const score = Math.round(week.meanScore);
+      // @wc-include
+      parts.push(`score ${score}`);
+    }
     if (week.meanTirPct != null) {
-      parts.push(`TIR ${Math.round(week.meanTirPct)}%`);
-      parts.push(`${week.totalHypoCount ?? 0} low${week.totalHypoCount === 1 ? "" : "s"}`);
+      const tir = Math.round(week.meanTirPct);
+      // @wc-include
+      parts.push(`TIR ${typedPercent(tir)}`);
+      parts.push(plural(week.totalHypoCount ?? 0, ["# low", "# lows"]));
     }
     return parts;
   }
@@ -76,8 +93,7 @@
         <div class="text-sm font-medium">{week.label}</div>
         {#if (week.nightCount ?? 0) > 0}
           <div class="text-xs text-muted-foreground">
-            {week.nightCount} of {week.daysInRange} night{week.daysInRange === 1 ? "" : "s"}
-            · {statsParts(week).join(" · ")}
+            {statsParts(week).join(" · ")}
           </div>
         {:else}
           <div class="text-xs text-muted-foreground">No nights tracked</div>
@@ -95,7 +111,9 @@
             </a>
           {:else}
             <!-- On paper a night without data prints as a dash: a paler letter is lost in black and white. -->
-            <span class="flex size-6 items-center justify-center rounded-md text-xs text-muted-foreground/40 print:text-foreground">
+            <span
+              class="flex size-6 items-center justify-center rounded-md text-xs text-muted-foreground/40 print:text-foreground"
+            >
               <span class="print:hidden">{cell.initial}</span>
               <span class="hidden print:inline" aria-hidden="true">–</span>
             </span>

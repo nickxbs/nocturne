@@ -1,19 +1,19 @@
 {
   "schema_version": 1,
   "name": "predicted-curve-absent",
-  "description": "a selector naming a curve the host did not send leaves the leaf unknown by predictions, absent: a min_of with one listed curve missing, and a curve that is missing, while default and the curves that are present read; an empty curve is absent too",
+  "description": "a curve that is not sent, or is empty, leaves a leaf that selects it alone unknown by predictions, absent; a min_of leaves it out and reads the curves that were sent, so it can be true, and it reads the curve again once it is sent",
   "rules": [
     {
       "id": "00000000-0000-0000-0000-000000000001",
       "name": "rule-1",
       "condition_type": "predicted",
       "condition_params": {
+        "schema_version": 2,
         "operator": "<",
         "value": 70,
         "within_minutes": 30,
         "curve": "uam"
       },
-      "hysteresis_minutes": 0,
       "auto_resolve_enabled": false
     },
     {
@@ -21,6 +21,7 @@
       "name": "rule-2",
       "condition_type": "predicted",
       "condition_params": {
+        "schema_version": 2,
         "operator": "<",
         "value": 70,
         "within_minutes": 30,
@@ -29,7 +30,6 @@
           "uam"
         ]
       },
-      "hysteresis_minutes": 0,
       "auto_resolve_enabled": false
     },
     {
@@ -37,6 +37,7 @@
       "name": "rule-3",
       "condition_type": "predicted",
       "condition_params": {
+        "schema_version": 2,
         "operator": "<",
         "value": 70,
         "within_minutes": 30,
@@ -45,7 +46,6 @@
           "zt"
         ]
       },
-      "hysteresis_minutes": 0,
       "auto_resolve_enabled": false
     },
     {
@@ -53,11 +53,11 @@
       "name": "rule-4",
       "condition_type": "predicted",
       "condition_params": {
+        "schema_version": 2,
         "operator": "<",
         "value": 70,
         "within_minutes": 30
       },
-      "hysteresis_minutes": 0,
       "auto_resolve_enabled": false
     },
     {
@@ -65,6 +65,7 @@
       "name": "rule-5",
       "condition_type": "composite",
       "condition_params": {
+        "schema_version": 2,
         "operator": "or",
         "conditions": [
           {
@@ -79,13 +80,12 @@
           {
             "type": "threshold",
             "threshold": {
-              "direction": "below",
-              "value": 70
+              "value": 70,
+              "operator": "<"
             }
           }
         ]
       },
-      "hysteresis_minutes": 0,
       "auto_resolve_enabled": false
     }
   ],

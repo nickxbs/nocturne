@@ -39,8 +39,8 @@ public class SensorGlucoseRepositoryDuplicateProbeTests : IDisposable
         _repo = new SensorGlucoseRepository(
             new TestNocturneDbContextFactory(_context),
             dedup.Object,
-            new Mock<IAuditContext>().Object,
-            NullLogger<SensorGlucoseRepository>.Instance);
+            new TestAuditActor(),
+            NullLogger<SensorGlucoseRepository>.Instance, TimeProvider.System);
     }
 
     public void Dispose()
@@ -92,7 +92,7 @@ public class SensorGlucoseRepositoryDuplicateProbeTests : IDisposable
     [InlineData(1, false)]
     public async Task FindStoredDuplicateAsync_RangeIsHalfOpen(int offsetMillis, bool expectMatch)
     {
-        var now = DateTime.UtcNow;
+        var now = RecordTime.AtMillisecond(DateTime.UtcNow);
         var from = now.AddMilliseconds(offsetMillis);
         SeedReading(now, 134, "Dexcom G7 DXCMRf");
 

@@ -1,0 +1,158 @@
+import type {} from "@vitest/browser-playwright";
+import { render } from "vitest-browser-svelte";
+import { cdp, page, userEvent } from "vitest/browser";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { remoteQuery, remoteQueryError } from "#lib/test-stubs/remote-resource.js";
+
+const remote = vi.hoisted(() => ({
+  availability: undefined as unknown,
+  marks: [] as unknown[],
+  marksFail: false,
+  asked: 0,
+  updateStatus: vi.fn(),
+  goto: vi.fn(),
+}));
+
+vi.mock("#lib/utils/when-idle.js", () => ({
+  whenIdle: (callback: () => void) => {
+    queueMicrotask(callback);
+    return () => {};
+  },
+}));
+
+vi.mock("#lib/api/generated/wrappeds.generated.remote.js", () => ({
+  getAvailability: () => {
+    remote.asked += 1;
+    return remoteQuery(() => remote.availability);
+  },
+}));
+
+vi.mock("#lib/api/generated/coachMarks.generated.remote.js", () => ({
+  getAll: () =>
+    remote.marksFail ? remoteQueryError(new Error("offline")) : remoteQuery(() => remote.marks),
+  updateStatus: (arg: unknown) => remote.updateStatus(arg),
+}));
+
+vi.mock("$app/navigation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("$app/navigation")>()),
+  goto: (url: string) => remote.goto(url),
+}));
+
+import WrappedAnnouncement from "./WrappedAnnouncement.svelte";
+
+const announcement = () => page.getByRole("dialog", { name: "Your year in review is ready" });
+
+beforeEach(() => {
+  remote.availability = {
+    available: true,
+    year: 2026,
+    opensOn: "2026-12-01",
+    closesOn: "2027-01-31",
+  };
+  remote.marks = [];
+  remote.marksFail = false;
+  remote.asked = 0;
+  remote.updateStatus.mockReset().mockResolvedValue(undefined);
+  remote.goto.mockReset().mockResolvedValue(undefined);
+});
+
+describe("WrappedAnnouncement", () => {
+  it("stays off a printed page", async () => {
+    await render(WrappedAnnouncement, { allowed: true });
+    await expect.element(announcement()).toBeVisible();
+
+    await cdp().send("Emulation.setEmulatedMedia", { media: "print" });
+    try {
+      await expect.element(page.getByTestId("wrapped-announcement")).not.toBeVisible();
+    } finally {
+      await cdp().send("Emulation.setEmulatedMedia", { media: "screen" });
+    }
+  });
+
+  it("says once that the year in review is open, and Not now keeps it as seen", async () => {
+    const view = await render(WrappedAnnouncement, { allowed: true });
+
+    await expect.element(announcement()).toBeVisible();
+    await expect.element(announcement()).toHaveAccessibleDescription("See what went well in 2026.");
+    await announcement().getByRole("button", { name: "Not now" }).click();
+
+    await expect.element(announcement()).not.toBeInTheDocument();
+    expect(remote.updateStatus).toHaveBeenCalledExactlyOnceWith({
+      key: "wrapped.announce.2026",
+      request: { status: "dismissed" },
+    });
+
+    // The next page load reads the mark back and says nothing.
+    view.unmount();
+    remote.marks = [{ markKey: "wrapped.announce.2026", status: "dismissed" }];
+    await render(WrappedAnnouncement, { allowed: true });
+    await expect.poll(() => remote.asked).toBeGreaterThan(1);
+    await expect.element(announcement()).not.toBeInTheDocument();
+  });
+
+  it("opens the review and keeps the announcement as seen", async () => {
+    await render(WrappedAnnouncement, { allowed: true });
+
+    await announcement().getByRole("button", { name: "Open" }).click();
+
+    await expect.element(announcement()).not.toBeInTheDocument();
+    expect(remote.updateStatus).toHaveBeenCalledExactlyOnceWith({
+      key: "wrapped.announce.2026",
+      request: { status: "completed" },
+    });
+    expect(remote.goto).toHaveBeenCalledWith("/wrapped");
+  });
+
+  it("counts closing it with Escape as seen", async () => {
+    await render(WrappedAnnouncement, { allowed: true });
+    await expect.element(announcement()).toBeVisible();
+
+    await userEvent.keyboard("{Escape}");
+
+    await expect.element(announcement()).not.toBeInTheDocument();
+    expect(remote.updateStatus).toHaveBeenCalledExactlyOnceWith({
+      key: "wrapped.announce.2026",
+      request: { status: "dismissed" },
+    });
+  });
+
+  it("says nothing when the person opened the review from it before", async () => {
+    remote.marks = [{ markKey: "wrapped.announce.2026", status: "completed" }];
+    await render(WrappedAnnouncement, { allowed: true });
+
+    await expect.poll(() => remote.asked).toBe(1);
+    await expect.element(announcement()).not.toBeInTheDocument();
+  });
+
+  it("says nothing when the review is not open", async () => {
+    remote.availability = { available: false };
+    await render(WrappedAnnouncement, { allowed: true });
+
+    await expect.poll(() => remote.asked).toBe(1);
+    await expect.element(announcement()).not.toBeInTheDocument();
+  });
+
+  it("says nothing while an import is still filling the history", async () => {
+    await render(WrappedAnnouncement, { allowed: true, importing: true });
+
+    await expect.poll(() => remote.asked).toBe(1);
+    await new Promise((done) => setTimeout(done, 50));
+    await expect.element(announcement()).not.toBeInTheDocument();
+  });
+
+  it("asks nothing and says nothing to a viewer who cannot read reports", async () => {
+    await render(WrappedAnnouncement, { allowed: false });
+
+    await new Promise((done) => setTimeout(done, 50));
+    expect(remote.asked).toBe(0);
+    await expect.element(announcement()).not.toBeInTheDocument();
+  });
+
+  it("says nothing when the coach marks cannot be read, so it never shows twice", async () => {
+    remote.marksFail = true;
+    await render(WrappedAnnouncement, { allowed: true });
+
+    await expect.poll(() => remote.asked).toBe(1);
+    await expect.element(announcement()).not.toBeInTheDocument();
+  });
+});

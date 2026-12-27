@@ -6,9 +6,11 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Nocturne.API.Services.Audit;
 using Nocturne.API.Services.BackgroundServices;
 using Nocturne.API.Tests.Services.Jobs;
+using Nocturne.Core.Contracts.Audit;
 using Nocturne.Core.Contracts.Jobs;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
+using Nocturne.Infrastructure.Data.Repositories;
 using Nocturne.Infrastructure.Data.Services;
 
 namespace Nocturne.API.Tests.Services.Audit;
@@ -23,8 +25,10 @@ public class AuditRetentionJobTests
 
     private readonly string _database = Guid.NewGuid().ToString();
 
-    private NocturneDbContext CreateInMemoryContext() =>
-        new(new DbContextOptionsBuilder<NocturneDbContext>().UseInMemoryDatabase(_database).Options);
+    private DbContextOptions<NocturneDbContext> InMemoryOptions =>
+        new DbContextOptionsBuilder<NocturneDbContext>().UseInMemoryDatabase(_database).Options;
+
+    private NocturneDbContext CreateInMemoryContext() => new(InMemoryOptions);
 
     /// <summary>
     /// Column names are relational metadata, which the InMemory provider does not build. The
@@ -60,7 +64,9 @@ public class AuditRetentionJobTests
         var job = new RecordingAuditRetentionJob(
             new ConfigurationBuilder().AddInMemoryCollection(settings ?? []).Build(), purgeFails);
         await using var services = new ServiceCollection()
-            .AddSingleton(new InMemoryContexts(CreateInMemoryContext).AsNocturneFactory(tenantId))
+            .AddSingleton<INocturneDbContextFactory>(TestDbContextFactory.ForOptions(InMemoryOptions, tenantId))
+            .AddSingleton(TimeProvider.System)
+            .AddScoped<IAuditConfigStore, AuditConfigRepository>()
             .BuildServiceProvider();
 
         var started = DateTimeOffset.UtcNow;
@@ -218,10 +224,5 @@ public class AuditRetentionJobTests
             Purges.Add((tenantId, table, minAge));
             return Task.FromResult(0);
         }
-    }
-
-    private sealed class InMemoryContexts(Func<NocturneDbContext> create) : IDbContextFactory<NocturneDbContext>
-    {
-        public NocturneDbContext CreateDbContext() => create();
     }
 }

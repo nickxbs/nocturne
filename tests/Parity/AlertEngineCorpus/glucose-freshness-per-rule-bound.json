@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
   "name": "glucose-freshness-per-rule-bound",
-  "description": "glucose_freshness_minutes replaces the 11-minute default for its rule only: at 20 minutes the default rule is unknown and the 30-minute rule still reads the reading, which it does up to exactly 30 minutes",
+  "description": "glucose_freshness_minutes replaces the 12-minute default for its rule only: at 20 minutes the default rule is unknown and the 30-minute rule still reads the reading, which it does up to exactly 30 minutes",
   "rules": [
     {
       "id": "00000000-0000-0000-0000-000000000001",
       "name": "rule-1",
       "condition_type": "threshold",
       "condition_params": {
-        "direction": "below",
-        "value": 70
+        "schema_version": 2,
+        "value": 70,
+        "operator": "<"
       },
-      "hysteresis_minutes": 0,
       "auto_resolve_enabled": false
     },
     {
@@ -19,10 +19,10 @@
       "name": "rule-2",
       "condition_type": "threshold",
       "condition_params": {
-        "direction": "below",
-        "value": 70
+        "schema_version": 2,
+        "value": 70,
+        "operator": "<"
       },
-      "hysteresis_minutes": 0,
       "auto_resolve_enabled": false,
       "glucose_freshness_minutes": 30
     }

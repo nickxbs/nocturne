@@ -1,3 +1,6 @@
+using System.Text.Json;
+using Microsoft.AspNetCore.Mvc.Infrastructure;
+using NJsonSchema;
 using Nocturne.API.OpenApi;
 using NSwag.Generation.AspNetCore;
 
@@ -12,7 +15,7 @@ public class NSwagDocumentConfigurationTests
     private static AspNetCoreOpenApiDocumentGeneratorSettings ConfiguredSettings()
     {
         var settings = new AspNetCoreOpenApiDocumentGeneratorSettings();
-        NSwagDocumentConfiguration.Configure(settings);
+        NSwagDocumentConfiguration.Configure(settings, Mock.Of<IActionDescriptorCollectionProvider>());
         return settings;
     }
 
@@ -36,5 +39,21 @@ public class NSwagDocumentConfigurationTests
     {
         ConfiguredSettings().OperationProcessors
             .Should().Contain(processor => processor is SummaryToDescriptionOperationProcessor);
+    }
+
+    [Fact]
+    public void Document_DescribesAJsonDocumentAsAnyJson()
+    {
+        var schema = JsonSchema.FromType<HoldsJsonDocument>(ConfiguredSettings().SchemaSettings);
+
+        var property = schema.ActualProperties[nameof(HoldsJsonDocument.Settings)].ActualSchema;
+        property.Type.Should().Be(JsonObjectType.None);
+        property.ActualProperties.Should().BeEmpty();
+        schema.Definitions.Keys.Should().NotContain(nameof(JsonDocument));
+    }
+
+    private sealed class HoldsJsonDocument
+    {
+        public JsonDocument Settings { get; set; } = JsonDocument.Parse("{}");
     }
 }

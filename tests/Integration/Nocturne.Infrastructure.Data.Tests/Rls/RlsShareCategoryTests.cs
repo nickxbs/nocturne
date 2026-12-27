@@ -13,7 +13,8 @@ namespace Nocturne.Infrastructure.Data.Tests.Rls;
 /// Behavioural assertions that the per-category public-share RLS policy
 /// (<see cref="ShareRlsPolicy.PolicyName"/>) actually enforces category visibility in
 /// PostgreSQL: a public share (<c>app.is_share</c>='true') sees a governed table only when
-/// its scope is in <c>app.visible_categories</c>, a hidden table is never visible to a share,
+/// its scope is in <c>app.visible_categories</c>, a hidden table is never visible to a share, a partly
+/// shared one only in the rows <see cref="ShareDataCategories.PartlySharedTables"/> names,
 /// a share with no/empty CSV is denied all categorized data (fail-closed), and a non-share
 /// owner sees everything. Uses raw Npgsql so the assertions cover what Postgres does, not EF.
 /// </summary>
@@ -268,17 +269,39 @@ public class RlsShareCategoryTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Share_SeesNoStateSpans(bool fullHistory)
+    public async Task Share_WithGlucose_SeesOnlyTheMarkedPeriodsOfItsWindow(bool fullHistory)
     {
         var tenant = Guid.NewGuid();
         await SeedStateSpansAsync(tenant);
+        await SeedMarkedPeriodsAsync(tenant);
 
         await using var conn = await _fx.OpenAppConnectionAsync();
         await SetShareContextAsync(conn, tenant, isShare: true,
             visibleCategories: "glucose.read,treatments.read,stepcount.read,devices.read", fullHistory: fullHistory);
 
-        (await StateSpanStatesAsync(conn, tenant)).Should().BeEmpty(
-            "state_spans has no governing scope, so no share sees it, running or not");
+        string[] inWindow = ["marked-running", "marked-ended-1-hour-ago"];
+        (await StateSpanStatesAsync(conn, tenant)).Should().BeEquivalentTo(
+            fullHistory ? [.. inWindow, "marked-ended-2-days-ago"] : inWindow,
+            "a profile or an override is never a share's, running or not");
+    }
+
+    [Theory]
+    [InlineData("treatments.read,stepcount.read,devices.read")]
+    [InlineData("")]
+    [InlineData(null)]
+    public async Task Share_WithoutGlucose_SeesNoStateSpan(string? visibleCategories)
+    {
+        var tenant = Guid.NewGuid();
+        await SeedStateSpansAsync(tenant);
+        await SeedMarkedPeriodsAsync(tenant);
+
+        await using var conn = await _fx.OpenAppConnectionAsync();
+        await SetShareContextAsync(
+            conn, tenant, isShare: true, visibleCategories: visibleCategories ?? string.Empty, fullHistory: true);
+        if (visibleCategories is null)
+            await conn.ExecuteAsync("RESET app.visible_categories");
+
+        (await StateSpanStatesAsync(conn, tenant)).Should().BeEmpty();
     }
 
     /// <summary>
@@ -366,7 +389,7 @@ public class RlsShareCategoryTests
     private async Task SeedSensorStateReportsAsync(Guid tenantId)
     {
         await using var conn = await _fx.OpenMigratorConnectionAsync();
-        await InsertTenantAsync(conn, tenantId);
+        await conn.SeedTenantAsync(tenantId, $"rls-{tenantId:N}", "rls-test");
         await conn.PinTenantAsync(tenantId);
         await ExecuteAsync(conn,
             "INSERT INTO sensor_state_reports (id, tenant_id, timestamp, state, reported_field, reported_value, data_source, device) VALUES " +
@@ -378,7 +401,7 @@ public class RlsShareCategoryTests
     private async Task SeedProfileActivationsAsync(Guid tenantId)
     {
         await using var conn = await _fx.OpenMigratorConnectionAsync();
-        await InsertTenantAsync(conn, tenantId);
+        await conn.SeedTenantAsync(tenantId, $"rls-{tenantId:N}", "rls-test");
         await conn.PinTenantAsync(tenantId);
         await ExecuteAsync(conn,
             "INSERT INTO profile_activations (id, tenant_id, start_timestamp, end_timestamp, phase, origin, base_profile_name, percentage, timeshift_ms, snapshot_is_customized) VALUES " +
@@ -403,13 +426,25 @@ public class RlsShareCategoryTests
     private async Task SeedStateSpansAsync(Guid tenantId)
     {
         await using var conn = await _fx.OpenMigratorConnectionAsync();
-        await InsertTenantAsync(conn, tenantId);
+        await conn.SeedTenantAsync(tenantId, $"rls-{tenantId:N}", "rls-test");
         await conn.PinTenantAsync(tenantId);
         await ExecuteAsync(conn,
             "INSERT INTO state_spans (id, tenant_id, category, state, start_timestamp, end_timestamp, created_at, updated_at) VALUES " +
             "(gen_random_uuid(), @tid, 'Profile', 'running-since-3-days', now() - interval '3 days', NULL, now(), now()), " +
             "(gen_random_uuid(), @tid, 'Profile', 'ended-2-days-ago', now() - interval '4 days', now() - interval '2 days', now(), now()), " +
             "(gen_random_uuid(), @tid, 'Override', 'ended-1-hour-ago', now() - interval '30 hours', now() - interval '1 hour', now(), now())",
+            tenantId);
+    }
+
+    private async Task SeedMarkedPeriodsAsync(Guid tenantId)
+    {
+        await using var conn = await _fx.OpenMigratorConnectionAsync();
+        await conn.PinTenantAsync(tenantId);
+        await ExecuteAsync(conn,
+            "INSERT INTO state_spans (id, tenant_id, category, state, start_timestamp, end_timestamp, created_at, updated_at) VALUES " +
+            "(gen_random_uuid(), @tid, 'DataExclusion', 'marked-running', now() - interval '3 days', NULL, now(), now()), " +
+            "(gen_random_uuid(), @tid, 'DataExclusion', 'marked-ended-2-days-ago', now() - interval '4 days', now() - interval '2 days', now(), now()), " +
+            "(gen_random_uuid(), @tid, 'DataExclusion', 'marked-ended-1-hour-ago', now() - interval '30 hours', now() - interval '1 hour', now(), now())",
             tenantId);
     }
 
@@ -455,8 +490,17 @@ public class RlsShareCategoryTests
             var scope = ShareDataCategories.GoverningScopeFor(table);
             if (scope is null)
             {
-                usingExpr.Should().NotContain("visible_categories",
-                    $"{table} is hidden from shares, so its policy must not be unlockable by any category");
+                if (ShareDataCategories.SharedRowsFor(table) is { } shared)
+                {
+                    usingExpr.Should().Contain($"'{shared.Category}'", $"a share reads only those rows of {table}")
+                        .And.Contain($"'{shared.Scope}'", $"{table}'s shared rows take {shared.Scope}");
+                }
+                else
+                {
+                    usingExpr.Should().NotContain("visible_categories",
+                        $"{table} is hidden from shares, so its policy must not be unlockable by any category");
+                }
+
                 if (ShareDataCategories.SpanEndColumnFor(table) is { } end)
                 {
                     usingExpr.Should().Contain("history_clamped",
@@ -514,6 +558,27 @@ public class RlsShareCategoryTests
     }
 
     [Fact]
+    public async Task EveryTenantScopedTable_ReadsTheShareSettingsOncePerQuery()
+    {
+        await using var conn = await _fx.OpenAppConnectionAsync();
+        await conn.PinTenantAsync(Guid.NewGuid());
+
+        _fx.TenantScopedTableNames.Should().NotBeEmpty();
+        foreach (var table in _fx.TenantScopedTableNames)
+        {
+            await using var read = new NpgsqlCommand($"SELECT * FROM {table}");
+            var plan = await QueryPlans.ExplainAsync(conn, read);
+
+            plan.Descendants("Subplan Name").Should().Contain(
+                name => name.StartsWith("InitPlan"), $"{table}'s policy tests the settings before the scan: {plan}");
+            plan.Descendants("Filter").Should().NotContain(
+                filter => filter.Contains("app.is_share") || filter.Contains("app.visible_categories")
+                    || filter.Contains("app.share_full_history") || filter.Contains("app.history_clamped"),
+                $"a setting in a filter is read again for every row of {table}: {plan}");
+        }
+    }
+
+    [Fact]
     public async Task Reconciler_IsIdempotent()
     {
         // Re-running the reconciler (every startup does) must not throw or change the policy set.
@@ -537,7 +602,7 @@ public class RlsShareCategoryTests
     private async Task SeedAsync(Guid tenantId)
     {
         await using var conn = await _fx.OpenMigratorConnectionAsync();
-        await InsertTenantAsync(conn, tenantId);
+        await conn.SeedTenantAsync(tenantId, $"rls-{tenantId:N}", "rls-test");
         await conn.PinTenantAsync(tenantId);
 
         await ExecuteAsync(conn,
@@ -569,18 +634,6 @@ public class RlsShareCategoryTests
             "VALUES (gen_random_uuid(), @tid, now() - interval '30 hours', 1.0, false, 'Manual', now(), now())", tenantId);
     }
 
-    private static async Task InsertTenantAsync(NpgsqlConnection conn, Guid tenantId)
-    {
-        await using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-            VALUES (@id, @slug, 'rls-test', true, now(), now())
-            """;
-        AddParam(cmd, "@id", tenantId);
-        AddParam(cmd, "@slug", $"rls-{tenantId:N}");
-        await cmd.ExecuteNonQueryAsync();
-    }
-
     private static Task ExecuteAsync(NpgsqlConnection conn, string sql, Guid tenantId) =>
         conn.ExecuteAsync(sql, ("tid", tenantId));
 
@@ -589,14 +642,13 @@ public class RlsShareCategoryTests
         NpgsqlConnection conn, Guid tenantId, bool isShare, string visibleCategories, bool fullHistory = false,
         string? historyClamped = null)
     {
+        await conn.PinTenantAsync(tenantId);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText =
-            "SELECT set_config('app.current_tenant_id', @tid, false), " +
-            "set_config('app.is_share', @share, false), " +
+            "SELECT set_config('app.is_share', @share, false), " +
             "set_config('app.visible_categories', @cats, false), " +
             "set_config('app.share_full_history', @full_history, false)" +
             (historyClamped is null ? "" : ", set_config('app.history_clamped', @history_clamped, false)");
-        AddParam(cmd, "@tid", tenantId.ToString());
         AddParam(cmd, "@share", isShare ? "true" : "false");
         AddParam(cmd, "@cats", visibleCategories);
         AddParam(cmd, "@full_history", fullHistory ? "true" : "false");

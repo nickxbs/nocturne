@@ -1,3 +1,5 @@
+using Nocturne.Services.Demo.Services;
+
 namespace Nocturne.Services.Demo.Configuration;
 
 /// <summary>
@@ -23,6 +25,12 @@ public class DemoModeConfiguration
     public int ResetIntervalMinutes { get; set; } = 0;
 
     /// <summary>
+    /// Interval in minutes between visitor resets, which return the clinic persona's saved views and flag rules to
+    /// their seeds. Set to 0 to disable.
+    /// </summary>
+    public int VisitorResetIntervalMinutes { get; set; } = 60;
+
+    /// <summary>
     /// Initial glucose value in mg/dL.
     /// </summary>
     public int InitialGlucose { get; set; } = 120;
@@ -45,12 +53,13 @@ public class DemoModeConfiguration
     /// <summary>
     /// Device identifier for demo entries.
     /// </summary>
-    public string Device { get; set; } = "demo-cgm";
+    public string Device { get; set; } = DemoCoverageSeeds.PrimaryCgmSerial;
 
     /// <summary>
-    /// Number of days of historical data to generate on startup.
+    /// Number of days of historical data the demo host is seeded with. The clinic's people hold
+    /// <see cref="Nocturne.Core.Models.Demo.DemoClinic.PersonBackfillDays"/>.
     /// </summary>
-    public int BackfillDays { get; set; } = 90;
+    public int BackfillDays { get; set; } = 365;
 
     /// <summary>
     /// Seeds the generator's randomness so a timeline is reproducible. Unset in
@@ -59,12 +68,20 @@ public class DemoModeConfiguration
     public int? RandomSeed { get; set; }
 
     /// <summary>
+    /// The person the generator shapes its data for, with its own seed, scenario weights, therapy and
+    /// behaviour (<see cref="Nocturne.Services.Demo.Services.DemoArchetype.ConfigurationFor"/> sets the rest
+    /// of this configuration to match). Null for the demo host.
+    /// </summary>
+    public Nocturne.Services.Demo.Services.DemoArchetype? Archetype { get; set; }
+
+    /// <summary>
     /// Base basal rate for insulin calculations (U/hr).
     /// </summary>
     public double BasalRate { get; set; } = 1.0;
 
     /// <summary>
-    /// Target glucose level in mg/dL for the AID system to aim for.
+    /// Target glucose level in mg/dL for the AID system to aim for. The demo's alarm thresholds do not
+    /// follow it: they are the consensus ones of <see cref="Nocturne.Core.Models.Configuration.AlarmProfileConfiguration.DefaultFor"/>.
     /// </summary>
     public double TargetGlucose { get; set; } = 110.0;
 

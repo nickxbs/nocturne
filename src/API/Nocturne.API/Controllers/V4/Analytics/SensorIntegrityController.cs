@@ -4,7 +4,6 @@ using Nocturne.API.Controllers.V4.Base;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Contracts.Analytics;
 using Nocturne.Core.Models.Analytics;
-using OpenApi.Remote.Attributes;
 
 namespace Nocturne.API.Controllers.V4.Analytics;
 
@@ -46,7 +45,6 @@ public class SensorIntegrityController : ControllerBase
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The sensor-integrity report for the window.</returns>
     [HttpGet]
-    [RemoteQuery]
     [ResponseCache(Duration = 60, Location = ResponseCacheLocation.Client)]
     public async Task<ActionResult<SensorIntegrityReport>> Analyze(
         [FromQuery] DateTime startDate,
@@ -59,11 +57,8 @@ public class SensorIntegrityController : ControllerBase
         [FromQuery] double windowHours = 3.0,
         CancellationToken cancellationToken = default)
     {
-        if (startDate == default || endDate == default)
-            return Problem(detail: "startDate and endDate must be later than 0001-01-01.", statusCode: 400, title: "Bad Request");
-
-        if (endDate <= startDate)
-            return Problem(detail: "endDate must be after startDate.", statusCode: 400, title: "Bad Request");
+        if (this.RejectEmptyDateRange(startDate, endDate) is { } empty)
+            return empty;
 
         if (this.RejectDateSpan(startDate, endDate) is { } overlong)
             return overlong;
@@ -80,5 +75,30 @@ public class SensorIntegrityController : ControllerBase
             startDate, endDate, source, bySource, hypoOptions, config: null, cancellationToken);
 
         return Ok(report);
+    }
+
+    /// <summary>
+    /// The glucose readings of a UTC window that <see cref="Analyze"/> looks for clusters in, oldest first, for the
+    /// chart the clusters are drawn on. Each reading says whether readings are missing before it.
+    /// </summary>
+    /// <param name="startDate">Inclusive UTC start of the window.</param>
+    /// <param name="endDate">Exclusive UTC end of the window.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The readings of the window.</returns>
+    [HttpGet("trace")]
+    [RequireScope(Scope.GlucoseRead)]
+    [ResponseCache(Duration = 60, Location = ResponseCacheLocation.Client)]
+    public async Task<ActionResult<IReadOnlyList<SensorIntegrityReading>>> GetTrace(
+        [FromQuery] DateTime startDate,
+        [FromQuery] DateTime endDate,
+        CancellationToken cancellationToken = default)
+    {
+        if (this.RejectEmptyDateRange(startDate, endDate) is { } empty)
+            return empty;
+
+        if (this.RejectDateSpan(startDate, endDate) is { } overlong)
+            return overlong;
+
+        return Ok(await _sensorIntegrityService.ReadTraceAsync(startDate, endDate, cancellationToken));
     }
 }

@@ -1,5 +1,3 @@
-using System.Data.Common;
-using Microsoft.EntityFrameworkCore;
 using Nocturne.Core.Alerts.Native;
 using Nocturne.Core.Contracts.Alerts;
 using Nocturne.Core.Contracts.Multitenancy;
@@ -29,6 +27,13 @@ namespace Nocturne.API.Services.Alerts;
 /// Each run also resolves every standing notice whose rule is no longer enabled or no longer
 /// holds since the instant it was sent for: the hold ended at a known root, or a new hold began.
 /// A rule disabled while held is never sent one, since only enabled rules are.
+/// </para>
+/// <para>
+/// A hold that closed no alert and waits only for the forecast is not sent while the rule has a standing
+/// <see cref="AlertPayloadKind.ForecastOff"/> notice, which already names the cause. The hold and
+/// the engine's close of an open alert at the bound are not changed by it, and once that notice is
+/// taken back a hold that goes on is sent as any other. A hold that waits only for state spans is treated
+/// the same while an <see cref="AlertPayloadKind.OpenState"/> notice stands.
 /// </para>
 /// </remarks>
 public interface IHeldRuleNotice
@@ -86,7 +91,8 @@ internal sealed class HeldRuleNotice(
                      || !held.TryGetValue(n.AlertRuleId, out var h)
                      || h.HeldSince != n.HeldSince))
         {
-            await IsolatedAsync(notice.AlertRuleId, "resolving", () => ResolveNoticeAsync(notice.ExcursionId, ct));
+            await IsolatedAsync(notice.AlertRuleId, "resolving", () => RuleNoticeDispatch.ResolveAsync(
+                notice.ExcursionId, ExcursionCloseReason.Manual, tenantId, repository, resolutionHandler, timeProvider, ct));
         }
 
         foreach (var hold in held.Values.Where(h => h.UpdatedAt >= h.HeldSince + bound && !h.WrittenOver(bound)))
@@ -94,13 +100,34 @@ internal sealed class HeldRuleNotice(
             if (!enabledById.TryGetValue(hold.AlertRuleId, out var rule)
                 || standing.Any(n => n.AlertRuleId == rule.Id && n.HeldSince == hold.HeldSince && n.Dispatched))
                 continue;
-            await IsolatedAsync(rule.Id, "sending", () => NotifyAsync(rule, hold, tenantId, bound, ct));
+            await IsolatedAsync(rule.Id, "sending", async () =>
+            {
+                var closedAlert = await repository.HadExcursionOpenAtAsync(rule.Id, hold.HeldSince + bound, ct);
+                if (closedAlert || !await ToldTheCauseAsync(rule.Id, hold, ct))
+                    await NotifyAsync(rule, hold, closedAlert, tenantId, ct);
+            });
         }
     }
 
     /// <summary>
-    /// Runs one rule's notice work, logging a data or provider failure so that it never stops the
-    /// other rules' notices; the next run tries it again.
+    /// Whether the rule has a standing notice, one that owes no dispatch, that names the cause of every fact
+    /// <paramref name="hold"/> waits for.
+    /// </summary>
+    private async Task<bool> ToldTheCauseAsync(Guid ruleId, HeldRuleState hold, CancellationToken ct)
+    {
+        if (HeldFacts.Parse(hold.HeldFacts) is not { Count: > 0 } facts
+            || !facts.All(f => f.Fact is ContextFactWrites.Predictions or ContextFactWrites.StateSpans))
+            return false;
+
+        var standing = (await repository.GetStandingUnevaluableNoticesAsync(ruleId, ct)).Where(n => n.Dispatched).ToList();
+        return facts.All(f => standing.Any(n => f.Fact == ContextFactWrites.Predictions
+            ? UnevaluableRuleNotice.IsForecastOffVersion(n.ConditionVersion)
+            : UnevaluableRuleNotice.IsOpenStateVersion(n.ConditionVersion)));
+    }
+
+    /// <summary>
+    /// Runs one rule's notice work, logging a data or provider failure (<see cref="ProviderFailure"/>)
+    /// so that it never stops the other rules' notices; the next run tries it again.
     /// </summary>
     private async Task IsolatedAsync(Guid ruleId, string what, Func<Task> work)
     {
@@ -108,19 +135,7 @@ internal sealed class HeldRuleNotice(
         {
             await work();
         }
-        catch (DbException ex)
-        {
-            Failed(ex, ruleId, what);
-        }
-        catch (DbUpdateException ex)
-        {
-            Failed(ex, ruleId, what);
-        }
-        catch (HttpRequestException ex)
-        {
-            Failed(ex, ruleId, what);
-        }
-        catch (TimeoutException ex)
+        catch (Exception ex) when (ProviderFailure.Is(ex))
         {
             Failed(ex, ruleId, what);
         }
@@ -132,37 +147,23 @@ internal sealed class HeldRuleNotice(
             what, ruleId);
 
     private async Task NotifyAsync(
-        AlertRuleSnapshot rule, HeldRuleState hold, Guid tenantId, TimeSpan bound, CancellationToken ct)
+        AlertRuleSnapshot rule, HeldRuleState hold, bool closedAlert, Guid tenantId, CancellationToken ct)
     {
         var now = timeProvider.GetUtcNow().UtcDateTime;
         if (await repository.RecordHeldNoticeAsync(rule.Id, hold.HeldSince, now, ct) is not { Dispatched: false } notice)
             return;
 
-        var closedAlert = await repository.HadExcursionOpenAtAsync(rule.Id, hold.HeldSince + bound, ct);
-        await RuleNoticeDispatch.DispatchAsync(
+        var sent = await RuleNoticeDispatch.DispatchAsync(
             NoticeRule.Of(rule),
             notice,
             (tenant, activeExcursionCount) => AlertPayloads.Held(
                 rule.Name, rule.ConditionType, rule.Severity, closedAlert, HeldFacts.Parse(hold.HeldFacts),
                 tenantId, notice.ExcursionId, notice.InstanceId, tenant, activeExcursionCount, now),
-            tenantId, repository, ruleRepository, deliveryService, contextEnricher, logger, ct);
+            tenantId, repository, ruleRepository, deliveryService, contextEnricher, resolutionHandler, logger, ct);
 
-        logger.LogInformation(
-            "Notice {InstanceId} sent that alert rule {AlertRuleId} has waited for usable data since {HeldSince}",
-            notice.InstanceId, rule.Id, hold.HeldSince);
-
-        // A retirement or the hold's end during the dispatch resolved the notice before a provider
-        // made what the resolution clears (an in-app notification), so resolve it again.
-        if (!(await repository.GetStandingHeldNoticesAsync(rule.Id, ct)).Any(n => n.ExcursionId == notice.ExcursionId))
-            await ResolveNoticeAsync(notice.ExcursionId, ct);
-    }
-
-    private async Task ResolveNoticeAsync(Guid excursionId, CancellationToken ct)
-    {
-        await repository.EndNoticeAsync(excursionId, timeProvider.GetUtcNow().UtcDateTime, ct);
-        await resolutionHandler.HandleClosedAsync(
-            new ExcursionTransition(ExcursionTransitionType.ExcursionClosed, excursionId, ExcursionCloseReason.Manual),
-            tenantAccessor.TenantId,
-            ct);
+        if (sent)
+            logger.LogInformation(
+                "Notice {InstanceId} sent that alert rule {AlertRuleId} has waited for usable data since {HeldSince}",
+                notice.InstanceId, rule.Id, hold.HeldSince);
     }
 }

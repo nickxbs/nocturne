@@ -1,3 +1,6 @@
+using System.Collections.Frozen;
+using System.Diagnostics.CodeAnalysis;
+
 namespace Nocturne.Core.Constants;
 
 /// <summary>
@@ -99,6 +102,36 @@ public static class DataSources
     public const string Spike = "spike";
 
     /// <summary>
+    /// Data from xDrip4iOS (xdripswift).
+    /// </summary>
+    public const string XDrip4iOS = "xdrip4ios";
+
+    /// <summary>
+    /// Data from Juggluco Android app.
+    /// </summary>
+    public const string Juggluco = "juggluco";
+
+    /// <summary>
+    /// Data from GlucoTracker Android app.
+    /// </summary>
+    public const string GlucoTracker = "glucotracker";
+
+    /// <summary>
+    /// Data an Omnipod pump's own uploader reported, which no connector pulls.
+    /// </summary>
+    public const string Omnipod = "omnipod";
+
+    /// <summary>
+    /// Data from the Nightscout Android uploader (nightscout/android-uploader).
+    /// </summary>
+    public const string NightscoutUploader = "nightscout-uploader";
+
+    /// <summary>
+    /// Data from the Prelude Android app.
+    /// </summary>
+    public const string Prelude = "prelude";
+
+    /// <summary>
     /// Data fetched from MyFitnessPal via the MyFitnessPal connector.
     /// </summary>
     public const string MyFitnessPalConnector = "myfitnesspal-connector";
@@ -159,6 +192,11 @@ public static class DataSources
     public const string MongoDbImport = "mongodb-import";
 
     /// <summary>
+    /// Data imported from a live Nightscout site over its API during migration.
+    /// </summary>
+    public const string NightscoutApiImport = "nightscout-api-import";
+
+    /// <summary>
     /// Data imported from a CSV file.
     /// </summary>
     public const string CsvImport = "csv-import";
@@ -167,6 +205,17 @@ public static class DataSources
     /// Data imported from Tidepool export.
     /// </summary>
     public const string TidepoolImport = "tidepool-import";
+
+    /// <summary>
+    /// Sources that name a whole Nightscout site, not one uploader: Careportal entries and every
+    /// uploader's records arrive under one value.
+    /// </summary>
+    public static readonly IReadOnlySet<string> NamesNoSingleUploader =
+        new[] { MongoDbImport, NightscoutApiImport }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Whether a source is present and is not one of <see cref="NamesNoSingleUploader"/>.</summary>
+    public static bool NamesOneUploader([NotNullWhen(true)] string? dataSource) =>
+        !string.IsNullOrEmpty(dataSource) && !NamesNoSingleUploader.Contains(dataSource);
 
     /// <summary>
     /// Data imported from an unknown or unspecified source.
@@ -218,9 +267,14 @@ public static class DataSources
 
     public const string Trio = "trio";
 
+    public const string Rockit = "rockit";
+
     // ============================================================================
     // Helper Methods
     // ============================================================================
+
+    /// <summary>The sources <see cref="IsEphemeral"/> names, for a query that cannot call it.</summary>
+    public static readonly IReadOnlyList<string> EphemeralSources = [DemoService, Testing];
 
     /// <summary>
     /// Returns <see langword="true"/> if the data source represents demo/test data that can be safely deleted.
@@ -230,6 +284,62 @@ public static class DataSources
     /// <returns><see langword="true"/> if <paramref name="dataSource"/> is ephemeral; otherwise <see langword="false"/>.</returns>
     public static bool IsEphemeral(string? dataSource)
     {
-        return dataSource is DemoService or Testing;
+        return dataSource is not null && EphemeralSources.Contains(dataSource);
     }
+
+    /// <summary>
+    /// The connectors and imports that copy records another server, service or export already holds. A
+    /// record one of them stored names that copy, not the device that took the reading or gave the dose,
+    /// so a copy of the same record from the device's own source is the one that stands for it.
+    /// </summary>
+    public static readonly FrozenSet<string> RelayConnectors = FrozenSet.Create(
+        StringComparer.OrdinalIgnoreCase,
+        NightscoutConnector,
+        NocturneRemoteConnector,
+        TidepoolConnector,
+        GlookoConnector,
+        GlurooConnector,
+        MongoDbImport,
+        NightscoutApiImport,
+        CsvImport,
+        TidepoolImport);
+
+    /// <summary>
+    /// The connectors whose glucose readings are the person's CGM relayed through another system, while
+    /// their other records are their own. A glucose copy from one of them ranks below the CGM's own copy
+    /// (<see cref="IsGlucoseRelay"/>); the rest of their records are first-party.
+    /// </summary>
+    public static readonly FrozenSet<string> GlucoseOnlyRelayConnectors = FrozenSet.Create(
+        StringComparer.OrdinalIgnoreCase,
+        TwiistConnector);
+
+    /// <summary>
+    /// The sources whose copy of a glucose reading ranks below the CGM's own:
+    /// <see cref="RelayConnectors"/> and <see cref="GlucoseOnlyRelayConnectors"/>.
+    /// </summary>
+    public static readonly FrozenSet<string> GlucoseRelayConnectors = FrozenSet.Create(
+        StringComparer.OrdinalIgnoreCase,
+        [.. RelayConnectors, .. GlucoseOnlyRelayConnectors]);
+
+    private const string ConnectorSuffix = "-connector";
+
+    /// <summary>
+    /// Whether <paramref name="dataSource"/> is the source of a connector, which every connector's
+    /// registered source id ends as.
+    /// </summary>
+    public static bool IsConnector([NotNullWhen(true)] string? dataSource) =>
+        dataSource?.EndsWith(ConnectorSuffix, StringComparison.OrdinalIgnoreCase) == true;
+
+    /// <summary>Whether a record with <paramref name="dataSource"/> was pulled from an upstream Nightscout site by the Nightscout connector. Compared with case, unlike <see cref="IsRelay"/>.</summary>
+    public static bool IsNightscoutConnector(string? dataSource) => dataSource == NightscoutConnector;
+
+    /// <summary>Whether <paramref name="dataSource"/> is a relay connector (<see cref="RelayConnectors"/>).</summary>
+    public static bool IsRelay(string? dataSource) => dataSource is not null && RelayConnectors.Contains(dataSource);
+
+    /// <summary>
+    /// Whether a glucose reading from <paramref name="dataSource"/> is a copy of one the CGM's own source
+    /// holds (<see cref="GlucoseRelayConnectors"/>).
+    /// </summary>
+    public static bool IsGlucoseRelay(string? dataSource) =>
+        dataSource is not null && GlucoseRelayConnectors.Contains(dataSource);
 }

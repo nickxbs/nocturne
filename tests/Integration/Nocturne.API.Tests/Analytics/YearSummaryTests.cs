@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Nocturne.API.Services.Analytics;
 using Nocturne.API.Tests.Integration.Infrastructure;
@@ -13,7 +14,7 @@ using Xunit.Abstractions;
 
 namespace Nocturne.API.Tests.Integration.Analytics;
 
-[Collection(ApiIntegrationShards.One)]
+[Collection(ApiIntegrationShards.Eight)]
 [Trait("Category", "Integration")]
 public class YearSummaryTests(ApiIntegrationTestFixture fixture, ITestOutputHelper output)
     : ApiIntegrationTestBase(fixture, output)
@@ -28,7 +29,7 @@ public class YearSummaryTests(ApiIntegrationTestFixture fixture, ITestOutputHelp
     [InlineData("UTC", null, "", false)]
     [InlineData("UTC", null, null, true)]
     [InlineData("UTC", null, "glucose.read", true)]
-    public async Task Combined_metrics_match_standalone_reports_and_read_each_projection_once(
+    public async Task Combined_metrics_match_standalone_reports_and_share_common_projections(
         string timezone, string? source, string? categories, bool clamped)
     {
         using var scope = Fixture.Services.CreateScope();
@@ -44,7 +45,7 @@ public class YearSummaryTests(ApiIntegrationTestFixture fixture, ITestOutputHelp
                 context.Boluses.AddRange(
                     new BolusEntity { Id = Guid.NewGuid(), Timestamp = timestamp, Insulin = 2.345, BolusKind = "Manual", DataSource = "vendor-a" },
                     new BolusEntity { Id = Guid.NewGuid(), Timestamp = timestamp, Insulin = 0.117, BolusKind = "Algorithm", DataSource = "vendor-a" });
-                context.TempBasals.Add(new TempBasalEntity { Id = Guid.NewGuid(), Timestamp = timestamp, Rate = 1.13, Origin = "Pump", DataSource = "vendor-a" });
+                context.TempBasals.Add(new TempBasalEntity { Id = Guid.NewGuid(), Timestamp = timestamp, EndTimestamp = timestamp.AddMinutes(2), Rate = 1.13, Origin = "Pump", DataSource = "vendor-a" });
                 context.CarbIntakes.Add(new CarbIntakeEntity { Id = Guid.NewGuid(), Timestamp = timestamp, Carbs = 30.257, DataSource = "vendor-a" });
             }
             await context.SaveChangesAsync();
@@ -63,10 +64,14 @@ public class YearSummaryTests(ApiIntegrationTestFixture fixture, ITestOutputHelp
         using var commands = new MetricCommands(Fixture.TenantId);
         var daily = await service.GetDailySummaryAsync(2024, sources);
         var gri = await service.GetGriTimelineAsync(2024, sources);
-        commands.Count.Should().Be(12);
+        var standaloneCommands = commands.Count;
+        standaloneCommands.Should().Be(14);
+        commands.TempBasalReads.Should().HaveCount(2)
+            .And.OnlyContain(sql => !sql.Contains("additional_properties"), "a year of temp basals is read without the columns no total needs");
         commands.Reset();
+        ((MemoryCache)Fixture.Services.GetRequiredService<IMemoryCache>()).Clear();
         var combined = await service.GetYearSummaryAsync(2024, sources);
-        commands.Count.Should().Be(6);
+        commands.Count.Should().Be(standaloneCommands / 2, "each projection is read once for both reports");
         JsonSerializer.Serialize(combined.DailySummary).Should().Be(JsonSerializer.Serialize(daily));
         JsonSerializer.Serialize(combined.GriTimeline).Should().Be(JsonSerializer.Serialize(gri));
         if (clamped || categories == "")
@@ -92,19 +97,27 @@ public class YearSummaryTests(ApiIntegrationTestFixture fixture, ITestOutputHelp
     {
         private readonly Guid _tenantId;
         private readonly List<IDisposable> _subscriptions = [];
-        public int Count { get; private set; }
+        private readonly System.Collections.Concurrent.ConcurrentQueue<string> _tempBasalReads = new();
+        private int _count;
+        public IReadOnlyCollection<string> TempBasalReads => _tempBasalReads;
+        public int Count => Volatile.Read(ref _count);
 
         public MetricCommands(Guid tenantId)
         {
             _tenantId = tenantId;
-            _subscriptions.Add(DiagnosticListener.AllListeners.Subscribe(this));
+            var all = DiagnosticListener.AllListeners.Subscribe(this);
+            lock (_subscriptions)
+                _subscriptions.Add(all);
         }
 
-        public void Reset() => Count = 0;
+        public void Reset() => Interlocked.Exchange(ref _count, 0);
         public void OnNext(DiagnosticListener listener)
         {
-            if (listener.Name == "Microsoft.EntityFrameworkCore")
-                _subscriptions.Add(listener.Subscribe(this));
+            if (listener.Name != "Microsoft.EntityFrameworkCore")
+                return;
+            var subscription = listener.Subscribe(this);
+            lock (_subscriptions)
+                _subscriptions.Add(subscription);
         }
 
         public void OnNext(KeyValuePair<string, object?> value)
@@ -113,17 +126,25 @@ public class YearSummaryTests(ApiIntegrationTestFixture fixture, ITestOutputHelp
                 || data.Context is not Nocturne.Infrastructure.Data.NocturneDbContext context || context.TenantId != _tenantId)
                 return;
             var sql = data.Command.CommandText;
-            if (sql.StartsWith("SELECT", StringComparison.Ordinal)
-                && new[] { ".mgdl", ".insulin", ".rate", ".carbs" }.Any(sql.Contains))
-                Count++;
+            // The schedule read is cached for a few seconds, so how often it reaches the database varies.
+            if (!sql.StartsWith("SELECT", StringComparison.Ordinal)
+                || sql.Contains("therapy_settings")
+                || !new[] { ".mgdl", ".insulin", ".rate", ".carbs" }.Any(sql.Contains))
+                return;
+            Interlocked.Increment(ref _count);
+            if (sql.Contains("FROM temp_basals"))
+                _tempBasalReads.Enqueue(sql);
         }
 
         public void OnCompleted() { }
         public void OnError(Exception error) { }
         public void Dispose()
         {
-            foreach (var subscription in _subscriptions)
-                subscription.Dispose();
+            lock (_subscriptions)
+            {
+                foreach (var subscription in _subscriptions)
+                    subscription.Dispose();
+            }
         }
     }
 }

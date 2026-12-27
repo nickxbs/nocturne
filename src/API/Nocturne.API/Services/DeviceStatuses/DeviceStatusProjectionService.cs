@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Collections.Frozen;
 using System.Text.Json;
 using Nocturne.API.Configuration;
@@ -75,11 +74,8 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
     /// </summary>
     internal int MaxFilterFetch { get; set; } = LegacyReadLimits.MaxMergedCount;
 
-    /// <summary>
-    /// Most ids an <c>_id</c> find resolves one by one. Each lookup costs several queries, so a longer
-    /// list reads through the budgeted scan instead.
-    /// </summary>
-    private const int MaxIdLookups = 100;
+    /// <summary>The statuses one page of a count whose conditions only the projected document can answer reads.</summary>
+    internal int CountPageSize { get; set; } = FindFilteredFetch.CountPageSize;
 
     private async Task<IReadOnlyList<DeviceStatus>> GetModifiedAfterAsync(
         FindQuery find, int count, int skip, long after, ReadSortField sort, bool descending, CancellationToken ct)
@@ -109,14 +105,19 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
         FindQuery find, int count, int skip, CancellationToken ct,
         bool descending = true, ReadSortField sort = ReadSortField.Time)
     {
+        find = find.WithStoredDevice();
         if (ModifiedSearch.CursorFor(find, sort, descending) is { } after)
             return await GetModifiedAfterAsync(find, count, skip, after, sort, descending, ct);
 
-        if (!TryGetStoreWindow(find, out var from, out var to))
+        if (!find.TryGetTimeWindow(out var from, out var to, UpperBoundPadding))
             return [];
 
-        if (find.GetEqualityValues("_id") is { Count: <= MaxIdLookups } ids)
-            return (await ResolveByIdAsync(find, ids, descending, ct)).Skip(skip).Take(count).ToList();
+        if (FindById.NamedIds(find) is { } ids)
+        {
+            var named = await FindById.ResolveAsync(find, ids, GetByIdAsync, status => status.Id, ct);
+            return (descending ? named.OrderByDescending(status => status.Mills) : named.OrderBy(status => status.Mills))
+                .Skip(skip).Take(count).ToList();
+        }
 
         var device = StoreDevice(find);
         if (!HasResidual(find, device))
@@ -126,7 +127,7 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
         }
 
         var (matching, truncated) = await FindFilteredFetch.MatchAsync<DeviceStatus>(
-            async (limit, offset) => await ProjectAsync(await _groupRepo.GetAsync(from, to, device, limit, offset, descending, ct), ct),
+            async (limit, offset) => await ReadWindowAsync(from, to, device, limit, offset, descending, find.ReadsDeleted, ct),
             find.Matches, status => status.Id, (long)count + skip, MaxFilterFetch);
 
         if (truncated)
@@ -140,38 +141,39 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
         return matching.Skip(skip).Take(count).ToList();
     }
 
+    /// <summary>
+    /// The statuses of one window. With <paramref name="includeDeleted"/> it reads the statuses stored
+    /// deleted as well, each served with <c>isValid: false</c> (<see cref="FindQuery.ReadsDeleted"/>).
+    /// </summary>
+    private async Task<IReadOnlyList<DeviceStatus>> ReadWindowAsync(
+        DateTime? from, DateTime? to, string? device, int limit, int offset, bool descending, bool includeDeleted,
+        CancellationToken ct) =>
+        includeDeleted
+            ? await ProjectAsync(await _groupRepo.GetIncludingDeletedAsync(from, to, device, limit, offset, descending, ct), ct)
+            : await ProjectAsync(await _groupRepo.GetAsync(from, to, device, limit, offset, descending, ct), ct);
+
     /// <inheritdoc />
     public async Task<long> CountMatchingAsync(FindQuery find, CancellationToken ct)
     {
-        if (!TryGetStoreWindow(find, out var from, out var to))
+        find = find.WithStoredDevice();
+        if (!find.TryGetTimeWindow(out var from, out var to, UpperBoundPadding))
             return 0;
 
         var device = StoreDevice(find);
-        if (find.GetEqualityValues("_id") is { Count: <= MaxIdLookups } || HasResidual(find, device))
-            return (await GetMatchingAsync(find, MaxFilterFetch, 0, ct)).Count;
+        if (FindById.NamedIds(find) is not null)
+            return (await GetMatchingAsync(find, int.MaxValue, 0, ct)).Count;
 
-        return await _groupRepo.CountAsync(from, to, device, ct);
-    }
+        if (!HasResidual(find, device))
+            return await _groupRepo.CountAsync(from, to, device, ct);
 
-    /// <summary>
-    /// The statuses an <c>_id</c> find names, each resolved as <see cref="GetByIdAsync"/> resolves an
-    /// id, in time order. A status is named by its stored id as well as by the ObjectId its wire form
-    /// carries, so an uploader's own id finds its status even when it is not an ObjectId.
-    /// </summary>
-    private async Task<List<DeviceStatus>> ResolveByIdAsync(
-        FindQuery find, IReadOnlyList<string> ids, bool descending, CancellationToken ct)
-    {
-        var found = new Dictionary<string, DeviceStatus>(StringComparer.Ordinal);
-        foreach (var id in ids)
-        {
-            if (await GetByIdAsync(id, ct) is not { Id: { } storedId } status || found.ContainsKey(storedId))
-                continue;
+        var count = await FindFilteredFetch.CountAsync(
+            (bound, limit) => ReadWindowAsync(from, bound, device, limit, 0, descending: true, find.ReadsDeleted, ct),
+            status => status.Mills, find.Matches, to, CountPageSize);
 
-            if (storedId == id ? find.MatchesAs(status, "_id", id) : find.Matches(status))
-                found[storedId] = status;
-        }
+        if (find.HasAbandonedRegex)
+            _logger.LogWarning("A find $regex ran out of its time budget; the device status count may be too low");
 
-        return (descending ? found.Values.OrderByDescending(status => status.Mills) : found.Values.OrderBy(status => status.Mills)).ToList();
+        return count;
     }
 
     /// <summary>
@@ -185,68 +187,49 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
     private static bool HasResidual(FindQuery find, string? storeDevice) =>
         find.HasFieldFiltersExcept(storeDevice is null ? null : "device", StringComparison.Ordinal);
 
-    /// <summary>
-    /// The store's inclusive window for the find's bounds, or false when no instant falls in it. A
-    /// bound is a whole millisecond and a stored time can carry more, so the upper end runs to the
-    /// last microsecond, the store's precision, of its millisecond.
-    /// </summary>
-    private static bool TryGetStoreWindow(FindQuery find, out DateTime? from, out DateTime? to)
-    {
-        from = null;
-        to = null;
-        var earliest = DateTimeOffset.MinValue.ToUnixTimeMilliseconds();
-        var latest = DateTimeOffset.MaxValue.ToUnixTimeMilliseconds();
-        if (find.FromMills > latest || find.ToMills < earliest || find.FromMills > find.ToMills)
-            return false;
-
-        if (find.FromMills > earliest)
-            from = find.FromMills.Value.ToUtcDateTime();
-        if (find.ToMills < latest)
-            to = find.ToMills.Value.ToUtcDateTime()
-                .AddTicks(TimeSpan.TicksPerMillisecond - TimeSpan.TicksPerMicrosecond);
-        return true;
-    }
+    /// <summary>Carries the upper end as <see cref="FindFilteredFetch.LastInstantOf"/> does.</summary>
+    private static readonly TimeSpan UpperBoundPadding = FindFilteredFetch.MillisecondRest;
 
     /// <inheritdoc />
-    public async Task<DeviceStatus?> GetByIdAsync(string id, CancellationToken ct)
+    public async Task<IReadOnlyList<StoredTombstone>> GetTombstonesAsync(string id, CancellationToken ct) =>
+    [
+        .. await _apsRepo.GetTombstonesAsync(id, ct),
+        .. await _pumpRepo.GetTombstonesAsync(id, ct),
+        .. await _uploaderRepo.GetTombstonesAsync(id, ct),
+        .. await _extrasRepo.GetTombstonesAsync(id, ct),
+    ];
+
+    /// <inheritdoc />
+    public Task<DeviceStatus?> GetByIdAsync(string id, CancellationToken ct) =>
+        GetByKeysAsync(LegacyRecordKey.For(id), ct);
+
+    /// <inheritdoc />
+    public Task<DeviceStatus?> GetByUploadedIdAsync(string id, CancellationToken ct) =>
+        GetByKeysAsync(LegacyRecordKey.For(id).Where(key => key is not LegacyRecordKey.LegacyIdHash), ct);
+
+    private async Task<DeviceStatus?> GetByKeysAsync(IEnumerable<LegacyRecordKey> keys, CancellationToken ct)
     {
         ApsSnapshot? aps = null;
         PumpSnapshot? pump = null;
         UploaderSnapshot? uploader = null;
         DeviceStatusExtras? extras = null;
 
-        if (Guid.TryParse(id, out var uuid))
+        foreach (var key in keys)
         {
-            aps = await _apsRepo.GetByIdAsync(uuid, ct);
+            aps = await key.FindInAsync(_apsRepo, ct);
             if (aps == null)
-                pump = await _pumpRepo.GetByIdAsync(uuid, ct);
+                pump = await key.FindInAsync(_pumpRepo, ct);
             if (aps == null && pump == null)
-                uploader = await _uploaderRepo.GetByIdAsync(uuid, ct);
+                uploader = await key.FindInAsync(_uploaderRepo, ct);
             if (aps == null && pump == null && uploader == null)
-                extras = await _extrasRepo.GetByIdAsync(uuid, ct);
-        }
-
-        // Fallback to legacy ID
-        if (aps == null && pump == null && uploader == null && extras == null)
-        {
-            aps = await _apsRepo.GetByLegacyIdAsync(id, ct);
-            if (aps == null)
-                pump = await _pumpRepo.GetByLegacyIdAsync(id, ct);
-            if (aps == null && pump == null)
-                uploader = await _uploaderRepo.GetByLegacyIdAsync(id, ct);
-        }
-
-        // Fallback to a 24-hex ObjectId derived from the record's UUID (resolved via prefix range).
-        if (aps == null && pump == null && uploader == null && extras == null
-            && MongoObjectId.TryGetGuidPrefixRange(id, out var low, out var high))
-        {
-            aps = await _apsRepo.GetByGuidRangeAsync(low, high, ct);
-            if (aps == null)
-                pump = await _pumpRepo.GetByGuidRangeAsync(low, high, ct);
-            if (aps == null && pump == null)
-                uploader = await _uploaderRepo.GetByGuidRangeAsync(low, high, ct);
-            if (aps == null && pump == null && uploader == null)
-                extras = await _extrasRepo.GetByGuidRangeAsync(low, high, ct);
+                extras = key switch
+                {
+                    LegacyRecordKey.RecordId k => await _extrasRepo.GetByIdAsync(k.Id, ct),
+                    LegacyRecordKey.RecordIdPrefix k => await _extrasRepo.GetByGuidRangeAsync(k.Low, k.High, ct),
+                    _ => null,
+                };
+            if (aps != null || pump != null || uploader != null || extras != null)
+                break;
         }
 
         if (aps == null && pump == null && uploader == null && extras == null)
@@ -295,11 +278,17 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
         long lastModified, int limit, CancellationToken ct)
     {
         var page = await _groupRepo.GetModifiedSinceAsync(lastModified, limit, ct);
-        var statuses = await ProjectAsync(page.Select(r => r.Record).ToList(), ct);
+        return await ProjectAsync(page, ct);
+    }
 
-        for (var i = 0; i < page.Count; i++)
+    /// <summary>Projects each status as the overload over groups does, a deleted one served with <c>isValid: false</c>.</summary>
+    private async Task<List<DeviceStatus>> ProjectAsync(
+        IReadOnlyList<HistoryRecord<DeviceStatusGroup>> rows, CancellationToken ct)
+    {
+        var statuses = await ProjectAsync(rows.Select(r => r.Record).ToList(), ct);
+        for (var i = 0; i < rows.Count; i++)
         {
-            if (page[i].Deleted)
+            if (rows[i].Deleted)
                 statuses[i].IsValid = false;
         }
 
@@ -336,7 +325,8 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
     /// <summary>
     /// Projects V4 snapshots into a legacy <see cref="DeviceStatus"/> document, identified by the first
     /// of <paramref name="aps"/>, <paramref name="pump"/>, <paramref name="uploader"/> and
-    /// <paramref name="extras"/> present. At least one must be.
+    /// <paramref name="extras"/> present. At least one must be. Its <c>srvModified</c> is the newest change to
+    /// any of them, as a group's <see cref="DeviceStatusGroup.ModifiedAt"/> is.
     /// </summary>
     internal static DeviceStatus ProjectFromSnapshots(
         ApsSnapshot? aps,
@@ -348,12 +338,14 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
     {
         var anchor = (IV4Record?)aps ?? (IV4Record?)pump ?? uploader;
         var ds = anchor is not null
-            ? NewStatus(anchor.LegacyId ?? anchor.Id.ToString(), anchor.Timestamp, anchor.CreatedAt,
-                anchor.ModifiedAt, anchor.UtcOffset, anchor.Device)
+            ? NewStatus(anchor.Id, anchor.LegacyId ?? anchor.Id.ToString(), anchor.Timestamp, anchor.CreatedAt,
+                anchor.UtcOffset, anchor.Device)
             : extras is not null
-                ? NewStatus(extras.Id.ToString(), extras.Timestamp, extras.CreatedAt, extras.ModifiedAt,
-                    utcOffset: null, device: null)
+                ? NewStatus(extras.Id, extras.Id.ToString(), extras.Timestamp, extras.CreatedAt,
+                    extras.UtcOffset, extras.Device)
                 : throw new ArgumentException("At least one snapshot must be non-null");
+
+        ds.SrvModified = new[] { aps?.ModifiedAt, pump?.ModifiedAt, uploader?.ModifiedAt, extras?.ModifiedAt }.Max()!.Value.ToMills();
 
         // Project APS data
         if (aps != null)
@@ -366,6 +358,9 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
             {
                 ProjectOpenApsData(ds, aps, logger);
             }
+
+            if (!string.IsNullOrEmpty(aps.OverrideJson))
+                ds.Override = DeserializeOrNull<OverrideStatus>(aps.OverrideJson, logger);
         }
 
         // Project pump data
@@ -396,19 +391,19 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
     }
 
     private static DeviceStatus NewStatus(
-        string id, DateTime timestamp, DateTime createdAt, DateTime modifiedAt, int? utcOffset, string? device)
+        Guid anchorId, string id, DateTime timestamp, DateTime createdAt, int? utcOffset, string? device)
     {
         var mills = timestamp.ToMills();
         return new DeviceStatus
         {
             Id = id,
+            AnchorId = anchorId,
             Mills = mills,
             Date = mills,
-            SrvModified = modifiedAt.ToMills(),
             SrvCreated = createdAt.ToMills(),
             // Nightscout clients place a status on the timeline by created_at, so it is the event
             // time; the server clock is srvCreated.
-            CreatedAt = timestamp.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture),
+            CreatedAt = IsoTimestamp.Format(timestamp),
             UtcOffset = utcOffset,
             Device = device ?? string.Empty,
         };
@@ -436,9 +431,6 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
                 RecommendedBolus = aps.RecommendedBolus,
             };
         }
-
-        if (!string.IsNullOrEmpty(aps.OverrideJson))
-            ds.Override = DeserializeOrNull<OverrideStatus>(aps.OverrideJson, logger);
     }
 
     private static void ProjectOpenApsData(DeviceStatus ds, ApsSnapshot aps, ILogger? logger = null)
@@ -491,6 +483,13 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
 
     private static void ProjectUploaderData(DeviceStatus ds, UploaderSnapshot uploaderSnapshot)
     {
+        ds.IsCharging = uploaderSnapshot.IsCharging;
+        if (!uploaderSnapshot.HasUploaderBlock)
+        {
+            ds.UploaderBattery = uploaderSnapshot.Battery;
+            return;
+        }
+
         ds.Uploader = new UploaderStatus
         {
             Battery = uploaderSnapshot.Battery,
@@ -499,12 +498,8 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
             Name = uploaderSnapshot.Name,
             Type = uploaderSnapshot.Type,
             IsCharging = uploaderSnapshot.IsCharging,
-            ExtensionData = uploaderSnapshot.AdditionalProperties?.ToDictionary(
-                kvp => kvp.Key,
-                kvp => JsonSerializer.SerializeToElement(kvp.Value)),
         };
-
-        ds.IsCharging = uploaderSnapshot.IsCharging;
+        UploadedExtras.RestoreUploader(ds, uploaderSnapshot.AdditionalProperties);
     }
 
     internal static void ProjectOverrideData(DeviceStatus ds, StateSpan overrideSpan)
@@ -513,7 +508,7 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
         {
             // The span contains the status time. IsActive would say whether it has ended since.
             Active = true,
-            Timestamp = overrideSpan.StartTimestamp.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture),
+            Timestamp = IsoTimestamp.Format(overrideSpan.StartTimestamp),
         };
 
         if (overrideSpan.Metadata != null)
@@ -521,22 +516,17 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
             if (overrideSpan.Metadata.TryGetValue("name", out var name))
                 ds.Override.Name = name.ToString();
 
-            if (overrideSpan.Metadata.TryGetValue("multiplier", out var multiplier) &&
-                double.TryParse(multiplier.ToString(), out var multiplierValue))
-                ds.Override.Multiplier = multiplierValue;
+            if (overrideSpan.Metadata.TryReadDouble("multiplier") is { } multiplier)
+                ds.Override.Multiplier = multiplier;
 
-            if (overrideSpan.Metadata.TryGetValue("currentCorrectionRange.minValue", out var minVal) &&
-                overrideSpan.Metadata.TryGetValue("currentCorrectionRange.maxValue", out var maxVal))
+            if (overrideSpan.Metadata.TryReadDouble("currentCorrectionRange.minValue") is { } min &&
+                overrideSpan.Metadata.TryReadDouble("currentCorrectionRange.maxValue") is { } max)
             {
-                if (double.TryParse(minVal.ToString(), out var min) &&
-                    double.TryParse(maxVal.ToString(), out var max))
+                ds.Override.CurrentCorrectionRange = new CorrectionRange
                 {
-                    ds.Override.CurrentCorrectionRange = new CorrectionRange
-                    {
-                        MinValue = min,
-                        MaxValue = max,
-                    };
-                }
+                    MinValue = min,
+                    MaxValue = max,
+                };
             }
         }
 
@@ -578,6 +568,15 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
                     break;
                 case "mmtune":
                     ds.MmTune = DeserializeValue<OpenApsMmTune>(value, logger);
+                    break;
+                // A re-send can store an uploader beside the extras of the first upload, and then its snapshot answers.
+                case "isCharging" when ds is { Uploader: null, UploaderBattery: null, IsCharging: null }:
+                    ds.IsCharging = JsonSerializer.SerializeToElement(value).ValueKind switch
+                    {
+                        JsonValueKind.True => true,
+                        JsonValueKind.False => false,
+                        _ => null,
+                    };
                     break;
                 // An NS v3 uploader sends its own identifier and it is stored verbatim.
                 // DeviceStatus has no member to absorb it, so re-emitting it would put a
@@ -627,7 +626,7 @@ internal class DeviceStatusProjectionService : IDeviceStatusStore
             (!o.EndTimestamp.HasValue || o.EndTimestamp.Value > timestamp));
     }
 
-    private static T? DeserializeOrNull<T>(string? json, ILogger? logger = null) where T : class
+    internal static T? DeserializeOrNull<T>(string? json, ILogger? logger = null) where T : class
     {
         if (string.IsNullOrEmpty(json))
             return null;

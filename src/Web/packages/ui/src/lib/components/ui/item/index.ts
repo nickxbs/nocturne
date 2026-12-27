@@ -30,6 +30,8 @@ export const itemVariants = tv({
       default: "p-3",
       sm: "p-2 gap-2",
       lg: "p-4 gap-4",
+      // A row of a flush card, aligned with that card's other rows (Card size="flush").
+      flush: "px-4 py-3 @md:px-6",
     },
     // Set by Item from href or onclick; callers do not pass it.
     interactive: {
@@ -38,13 +40,21 @@ export const itemVariants = tv({
     },
   },
   compoundVariants: [
-    { interactive: true, variant: ["default", "outline", "ghost", "row"], class: "hover:not-disabled:bg-accent/50" },
+    {
+      interactive: true,
+      variant: ["default", "outline", "ghost", "row"],
+      class: "hover:not-disabled:bg-accent/50",
+    },
     { interactive: true, variant: "outline", class: "hover:not-disabled:border-primary/50" },
     { interactive: true, variant: "muted", class: "hover:not-disabled:bg-muted/80" },
     { interactive: true, variant: "success", class: "hover:not-disabled:bg-success/10" },
     { interactive: true, variant: "destructive", class: "hover:not-disabled:bg-destructive/10" },
     { interactive: true, variant: "demo", class: "hover:not-disabled:bg-demo/10" },
-    { interactive: true, variant: "dashed", class: "hover:not-disabled:border-primary hover:not-disabled:bg-accent" },
+    {
+      interactive: true,
+      variant: "dashed",
+      class: "hover:not-disabled:border-primary hover:not-disabled:bg-accent",
+    },
   ],
   defaultVariants: {
     variant: "default",
@@ -71,24 +81,22 @@ export const itemMediaVariants = tv({
   },
 });
 
-export type ItemMediaVariant = VariantProps<
-  typeof itemMediaVariants
->["variant"];
+export type ItemMediaVariant = VariantProps<typeof itemMediaVariants>["variant"];
 
 export {
-	Root,
-	Content,
-	Title,
-	Description,
-	Media,
-	Actions,
-	Group,
-	//
-	Root as Item,
-	Content as ItemContent,
-	Title as ItemTitle,
-	Description as ItemDescription,
-	Media as ItemMedia,
-	Actions as ItemActions,
-	Group as ItemGroup,
+  Root,
+  Content,
+  Title,
+  Description,
+  Media,
+  Actions,
+  Group,
+  //
+  Root as Item,
+  Content as ItemContent,
+  Title as ItemTitle,
+  Description as ItemDescription,
+  Media as ItemMedia,
+  Actions as ItemActions,
+  Group as ItemGroup,
 };

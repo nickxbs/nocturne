@@ -1,6 +1,5 @@
 using System.Data.Common;
 using Microsoft.Extensions.DependencyInjection;
-using Nocturne.Infrastructure.Data.Configuration;
 using Nocturne.Infrastructure.Data.Interceptors;
 using Nocturne.Infrastructure.Data.Services;
 using Nocturne.Tests.Shared.Infrastructure;
@@ -47,10 +46,7 @@ public class SubjectPinRlsTests : IAsyncLifetime
         await using var conn = await _fx.OpenMigratorConnectionAsync();
         foreach (var tenant in _tenants.Append(_otherTenant))
         {
-            await conn.ExecuteAsync("""
-                INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-                VALUES (@id, @slug, 'subject-pin', true, now(), now())
-                """, ("id", tenant), ("slug", $"pin-{tenant:N}"));
+            await conn.SeedTenantAsync(tenant, $"pin-{tenant:N}", "subject-pin");
         }
 
         foreach (var subject in Subjects)
@@ -332,8 +328,7 @@ public class SubjectPinRlsTests : IAsyncLifetime
     [Fact]
     public async Task PooledConnection_AfterASubjectPin_IsUnrestricted()
     {
-        await using var dataSource = PostgresRuntimeOptions.BuildRuntimeDataSource(
-            new PostgreSqlConfiguration { ConnectionString = _fx.AppConnectionString, MaxPoolSize = 1 });
+        await using var dataSource = TestContexts.RuntimePool(_fx.AppConnectionString);
         var options = TestContexts.Options(dataSource);
 
         int pinnedPid;

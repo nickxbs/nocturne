@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
+using Nocturne.Core.Constants;
 using Nocturne.Core.Models.Alerts;
 
 namespace Nocturne.Infrastructure.Data.Entities;
@@ -27,14 +28,14 @@ public class AlertRuleEntity : ITenantScoped, IAuditable
     /// Display name of the alert rule
     /// </summary>
     [Column("name")]
-    [MaxLength(128)]
+    [MaxLength(ColumnLengths.AlertRule.Name)]
     public string Name { get; set; } = string.Empty;
 
     /// <summary>
     /// Detailed description of the alert rule
     /// </summary>
     [Column("description")]
-    [MaxLength(512)]
+    [MaxLength(ColumnLengths.AlertRule.Description)]
     public string? Description { get; set; }
 
     /// <summary>
@@ -84,8 +85,7 @@ public class AlertRuleEntity : ITenantScoped, IAuditable
     public AlertRuleSeverity Severity { get; set; } = AlertRuleSeverity.Warning;
 
     /// <summary>
-    /// Client-side presentation config (audio, visual, snooze). Stored as JSONB.
-    /// The server stores this but does not make decisions based on it.
+    /// The snooze settings of the rule. Stored as JSONB.
     /// </summary>
     [Column("client_configuration", TypeName = "jsonb")]
     public string ClientConfiguration { get; set; } = "{}";
@@ -126,7 +126,8 @@ public class AlertRuleEntity : ITenantScoped, IAuditable
     /// Owner tag for rules synthesised from another feature's configuration, e.g.
     /// <c>tracker:{definitionId}</c> for tracker notification thresholds. Null for
     /// user-authored rules. The owning feature overwrites the condition/name/severity
-    /// on every sync and deletes the rule with its source config; deletion through the
+    /// on every sync and deletes the rule with its source config, or clears this tag and
+    /// turns the rule off when another rule names it; deletion through the
     /// alert-rules API is rejected so the source config stays authoritative. Channels
     /// and client configuration are user-editable and survive syncs.
     /// </summary>
@@ -143,11 +144,35 @@ public class AlertRuleEntity : ITenantScoped, IAuditable
     public StarterAlertKind? StarterKind { get; set; }
 
     /// <summary>
-    /// Why the rule needs its owner to look at it, one of <see cref="AlertRuleReviewReasons"/>:
+    /// The <see cref="AlertPreset.Id"/> the rule was created from, or null for a rule made without
+    /// one. Only creation reads it, to link the preset's <see cref="AlertPreset.Supersedes"/>.
+    /// </summary>
+    [Column("preset")]
+    [MaxLength(ColumnLengths.AlertRule.Preset)]
+    public string? Preset { get; set; }
+
+    /// <summary>
+    /// The rules this rule silences while its alert is open (docs/alerts/engine-semantics.md
+    /// §6.5.6); null on a rule that has never had any. Each is another rule of the tenant, and the
+    /// relation has no cycle; a rule deleted since stays listed and names nothing.
+    /// </summary>
+    [Column("supersedes")]
+    public List<Guid>? Supersedes { get; set; }
+
+    /// <summary>
+    /// How often the rule's open alert is sent again and the level each repeat reaches
+    /// (docs/alerts/engine-semantics.md §6.5.7), as <c>AlertRenotify</c> stores it; null repeats
+    /// nothing. Every save is validated by the engine.
+    /// </summary>
+    [Column("renotify", TypeName = "jsonb")]
+    public string? Renotify { get; set; }
+
+    /// <summary>
+    /// Why the rule needs its owner to look at it, as <see cref="AlertRuleReviewReasons.Stored"/> writes it:
     /// a data repair changed or disabled it. Null otherwise; an edit clears it.
     /// </summary>
     [Column("review_reason")]
-    [MaxLength(64)]
+    [MaxLength(AlertRuleReviewReasons.MaxStoredLength)]
     public string? ReviewReason { get; set; }
 
     /// <summary>
@@ -169,14 +194,14 @@ public class AlertRuleEntity : ITenantScoped, IAuditable
     /// </summary>
     [AuditIgnored]
     [Column("created_at")]
-    public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+    public DateTime CreatedAt { get; set; }
 
     /// <summary>
     /// When the alert rule was last updated
     /// </summary>
     [AuditIgnored]
     [Column("updated_at")]
-    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+    public DateTime UpdatedAt { get; set; }
 
     // Navigation
 

@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Mvc;
 using OpenApi.Remote.Attributes;
 using Nocturne.API.Attributes;
 using Nocturne.API.Authorization;
+using Nocturne.API.Controllers.V4.Base;
 using Nocturne.API.Extensions;
 using Nocturne.Core.Contracts.Alerts;
 using Nocturne.Core.Models.Alerts;
@@ -39,24 +40,12 @@ public class AlertReplayController : ControllerBase
     [RemoteCommand]
     [ProducesResponseType(typeof(AlertReplayResult), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status422UnprocessableEntity)]
     public async Task<ActionResult<AlertReplayResult>> Replay(
         [FromBody] AlertReplayRequest request, CancellationToken ct)
     {
-        try
-        {
-            var result = await _replayService.ReplayAsync(
-                request.Date, request.Timezone, request.From, request.To, ct);
-            return Ok(AlertReplayReadScopeGuard.Redact(result, HttpContext.GetGrantedScopes()));
-        }
-        catch (ReplayWindowTooLargeException ex)
-        {
-            return Problem(detail: ex.Message, statusCode: 400, title: "Bad Request");
-        }
-        catch (ReplayStepLimitException ex)
-        {
-            return StepLimit(ex);
-        }
+        var result = await _replayService.ReplayAsync(
+            request.Date, request.Timezone, request.From, request.To, request.ExcludedRuleIds ?? [], ct);
+        return Ok(AlertReplayReadScopeGuard.Redact(result, HttpContext.GetGrantedScopes()));
     }
 
     /// <summary>
@@ -68,26 +57,15 @@ public class AlertReplayController : ControllerBase
     [RemoteCommand]
     [ProducesResponseType(typeof(AlertReplayResult), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status422UnprocessableEntity)]
     public async Task<ActionResult<AlertReplayResult>> ReplayDryRun(
         [FromBody] AlertReplayDryRunRequest request, CancellationToken ct)
     {
         if (Invalid(request.Rule) is { } invalid)
             return invalid;
-        try
-        {
-            var result = await _replayService.ReplayDryRunAsync(
-                request.Date, request.Timezone, request.From, request.To, ToOverride(request.Rule), ct);
-            return Ok(AlertReplayReadScopeGuard.Redact(result, HttpContext.GetGrantedScopes()));
-        }
-        catch (ReplayWindowTooLargeException ex)
-        {
-            return Problem(detail: ex.Message, statusCode: 400, title: "Bad Request");
-        }
-        catch (ReplayStepLimitException ex)
-        {
-            return StepLimit(ex);
-        }
+
+        var result = await _replayService.ReplayDryRunAsync(
+            request.Date, request.Timezone, request.From, request.To, ToOverride(request.Rule), request.ExcludedRuleIds ?? [], ct);
+        return Ok(AlertReplayReadScopeGuard.Redact(result, HttpContext.GetGrantedScopes()));
     }
 
     /// <summary>
@@ -98,25 +76,14 @@ public class AlertReplayController : ControllerBase
     [RemoteCommand]
     [ProducesResponseType(typeof(AlertFiringSearchResult), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status422UnprocessableEntity)]
     public async Task<ActionResult<AlertFiringSearchResult>> FindFirings(
         [FromBody] AlertFiringSearchRequest request, CancellationToken ct)
     {
         if (Invalid(request.Rule) is { } invalid)
             return invalid;
-        try
-        {
-            return Ok(await _replayService.FindFiringsAsync(ToOverride(request.Rule), HttpContext.IsCallerHistoryClamped(), ct));
-        }
-        catch (ReplayStepLimitException ex)
-        {
-            return StepLimit(ex);
-        }
-    }
 
-    /// <summary>A 422 naming the rule the replay stopped at.</summary>
-    private ObjectResult StepLimit(ReplayStepLimitException ex) =>
-        Problem(detail: ex.Message, statusCode: 422, title: "Unprocessable Entity");
+        return Ok(await _replayService.FindFiringsAsync(ToOverride(request.Rule), HttpContext.IsCallerHistoryClamped(), ct));
+    }
 
     /// <summary>
     /// A 400 for an <c>on_unknown</c> naming none of <see cref="AlertRuleOnUnknown"/>, or a
@@ -125,9 +92,9 @@ public class AlertReplayController : ControllerBase
     private ObjectResult? Invalid(ReplayRuleDefinition rule)
     {
         if (rule.OnUnknown is not null && !AlertRuleOnUnknown.IsKnown(rule.OnUnknown))
-            return Problem(detail: AlertRuleOnUnknown.InvalidMessage, statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem(AlertRuleOnUnknown.InvalidMessage);
         if (!AlertRuleGlucoseFreshness.IsValid(rule.GlucoseFreshnessMinutes))
-            return Problem(detail: AlertRuleGlucoseFreshness.InvalidMessage, statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem(AlertRuleGlucoseFreshness.InvalidMessage);
         return null;
     }
 
@@ -151,26 +118,29 @@ public record AlertFiringSearchRequest(ReplayRuleDefinition Rule);
 /// Request body for the alerts replay endpoint. <paramref name="From"/> and
 /// <paramref name="To"/> are absolute UTC instants and take precedence over
 /// <paramref name="Date"/> + <paramref name="Timezone"/> when set, allowing replay of an
-/// arbitrary window (not just a calendar day).
+/// arbitrary window (not just a calendar day). The rules <paramref name="ExcludedRuleIds"/> names
+/// are replayed as if they were off.
 /// </summary>
 public record AlertReplayRequest(
     DateOnly? Date,
     string? Timezone,
     DateTime? From = null,
-    DateTime? To = null);
+    DateTime? To = null,
+    IReadOnlyList<Guid>? ExcludedRuleIds = null);
 
 /// <summary>
 /// Request body for the dry-run replay endpoint. <see cref="ReplayRuleDefinition.Id"/> is
 /// optional: when present and matching an existing rule it replaces it for the simulation;
-/// otherwise the rule is appended for the call. <paramref name="From"/>/<paramref name="To"/>
-/// behave the same as on <see cref="AlertReplayRequest"/>.
+/// otherwise the rule is appended for the call. <paramref name="From"/>/<paramref name="To"/> and
+/// <paramref name="ExcludedRuleIds"/>, which can name the rule itself, behave the same as on <see cref="AlertReplayRequest"/>.
 /// </summary>
 public record AlertReplayDryRunRequest(
     DateOnly? Date,
     string? Timezone,
     ReplayRuleDefinition Rule,
     DateTime? From = null,
-    DateTime? To = null);
+    DateTime? To = null,
+    IReadOnlyList<Guid>? ExcludedRuleIds = null);
 
 /// <summary>
 /// In-memory rule definition used by the dry-run endpoint. Mirrors the editor's pre-save

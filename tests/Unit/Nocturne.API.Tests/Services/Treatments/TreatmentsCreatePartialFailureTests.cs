@@ -1,4 +1,3 @@
-using Nocturne.API.Tests.TestDoubles;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.AspNetCore.Http;
@@ -6,6 +5,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using Nocturne.API.Tests.TestDoubles;
 using Npgsql;
 using Nocturne.API.Controllers.V1;
 using Nocturne.API.Helpers;
@@ -38,17 +38,11 @@ public class TreatmentsCreatePartialFailureTests
     public TreatmentsCreatePartialFailureTests()
     {
         var store = new TreatmentReadService(
-            Mock.Of<IV4ToLegacyProjectionService>(),
+            new Mock<IV4ToLegacyProjectionService>().AnswersNoDuplicateGroups().Object,
             _decomposer.Object,
-            Mock.Of<ITempBasalRepository>(),
-            Mock.Of<IBolusRepository>(),
-            Mock.Of<ICarbIntakeRepository>(),
-            Mock.Of<IBGCheckRepository>(),
-            Mock.Of<INoteRepository>(),
-            Mock.Of<IDeviceEventRepository>(),
-            Mock.Of<IBolusCalculationRepository>(),
-            Mock.Of<IProfileActivationRepository>(),
+            TestLegacyRepositories.Of(),
             Mock.Of<IStateSpanService>(),
+            new NothingSentRecords(),
             NullLogger<TreatmentReadService>.Instance);
 
         var service = new TreatmentService(
@@ -56,8 +50,8 @@ public class TreatmentsCreatePartialFailureTests
             _decomposer.Object,
             _cache.Object,
             _events.Object,
-            Mock.Of<IPatientInsulinRepository>(),
-            NullLogger<TreatmentService>.Instance);
+            NullLogger<TreatmentService>.Instance,
+            new DocumentProcessingService(TimeProvider.System, NullLogger<DocumentProcessingService>.Instance));
 
         _controller = new TreatmentsController(
             service,
@@ -95,6 +89,20 @@ public class TreatmentsCreatePartialFailureTests
         body.GetProperty("status").GetInt32().Should().Be(500);
         body.GetProperty("message").GetString().Should().Be("Mongo Error");
         body.GetProperty("description").GetString().Should().NotBeNullOrWhiteSpace();
+    }
+
+    [Fact]
+    public async Task Post_WhenATreatmentHitsADefect_LeavesItToTheExceptionHandlerInsteadOfAnsweringAPartialBatch()
+    {
+        var defect = new InvalidOperationException("a second operation was started on this context");
+        _decomposer
+            .Setup(d => d.DecomposeAsync(
+                It.Is<Treatment>(t => t.Notes == "second"), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(defect);
+
+        var act = () => _controller.CreateTreatments(Batch());
+
+        (await act.Should().ThrowAsync<InvalidOperationException>()).Which.Should().BeSameAs(defect);
     }
 
     [Fact]

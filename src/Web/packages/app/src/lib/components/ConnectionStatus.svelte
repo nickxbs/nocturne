@@ -2,13 +2,11 @@
   import { Badge } from "#lib/components/ui/badge/index.js";
   import { Button } from "#lib/components/ui/button/index.js";
   import { getRealtimeStore } from "#lib/stores/realtime-store.svelte.js";
+  import { serverTime } from "#lib/stores/server-clock.svelte.js";
   import { relativeAge, time } from "#lib/utils/formatting.js";
 
   interface Props {
-    /**
-     * Adds the reconnect count, the error heading "Connection error:" and the
-     * error time
-     */
+    /** Adds the reconnect count, the error heading "Connection error:" and the error time */
     detailed?: boolean;
   }
 
@@ -57,9 +55,10 @@
   });
 
   const lastUpdateText = $derived(
-    realtimeStore.timeSinceUpdate
-      ? relativeAge(realtimeStore.lastUpdated, { now: realtimeStore.now })
-      : "Never"
+    relativeAge(realtimeStore.lastUpdated, {
+      now: serverTime(realtimeStore.now),
+      fallback: "Unknown",
+    })
   );
 </script>
 
@@ -72,13 +71,7 @@
   </div>
 
   {#if connection === "unavailable"}
-    <Button
-      variant="outline"
-      size="xs"
-      onclick={() => realtimeStore.reconnect()}
-    >
-      Retry
-    </Button>
+    <Button variant="outline" size="xs" onclick={() => realtimeStore.reconnect()}>Retry</Button>
   {/if}
 </div>
 

@@ -16,7 +16,14 @@ public static class TenantCacheFamily
     public const string Statistics = "statistics";
 
     /// <summary>
-    /// The eHbA1c timeline, keyed by year below this segment; see
+    /// The year-in-review stories, and whether a year has the data for one. Only a change of the schedule in force or of
+    /// the UI settings clears it; every other record waits out <see cref="Nocturne.API.Services.Wrapped.WrappedLimits.StoryLifetime"/>, since a story reads a year.
+    /// </summary>
+    public const string Wrapped = "wrapped";
+
+    /// <summary>
+    /// The eHbA1c timeline, keyed below this segment by year, then the zone its days are cut in, then the sources;
+    /// the zone in the key is why no zone change clears it. See
     /// <see cref="Analytics.DataOverviewService.EHbA1cCacheFamilies"/>.
     /// </summary>
     public const string EHbA1c = "ehba1c";
@@ -27,6 +34,13 @@ public static class TenantCacheFamily
     /// <summary>Every stored version of a profile's schedules, as the profile resolvers read them.</summary>
     public const string ProfileVersions = "profile-versions";
 
+    /// <summary>
+    /// The patient's own timezone, as the profile resolvers read it. A change of it clears the family
+    /// (<see cref="LegacyReadCacheInvalidation"/>); the patient record announces a write only when its
+    /// timezone changed, so nothing else of the record may be cached under it.
+    /// </summary>
+    public const string PatientRecord = "patient-record";
+
     /// <summary>The span and data sources of everything the tenant holds, for the data overview.</summary>
     public const string DataOverview = "data-overview";
 
@@ -35,4 +49,10 @@ public static class TenantCacheFamily
     /// uploads by (<see cref="Alerts.ImportedHistory"/>).
     /// </summary>
     public const string GlucoseFirstArrivals = "glucose-first-arrivals";
+
+    /// <summary>
+    /// The tenant's goals as the People overview reads them (<see cref="Identity.TenantOverviewService"/>). Every goal
+    /// write clears it: the goals controller, and the daily judging when it records a goal reached.
+    /// </summary>
+    public const string Goals = "goals";
 }

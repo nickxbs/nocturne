@@ -51,7 +51,11 @@ public interface ITenantRepository
     /// <summary>Whether any tenant other than the demo exists.</summary>
     Task<bool> AnyNonDemoAsync(CancellationToken ct);
 
-    /// <summary>The demo tenant, with its demo configuration; null when none is provisioned.</summary>
+    /// <summary>
+    /// The demo host (<see cref="Nocturne.Core.Models.Demo.DemoTenantKind.Host"/>), with its demo configuration; null when
+    /// none is provisioned. A demo tenant with no configuration counts as the host. Never one of the
+    /// clinic's people.
+    /// </summary>
     Task<TenantRecord?> FindDemoTenantAsync(CancellationToken ct);
 
     /// <summary>Every tenant, or with <paramref name="activeOnly"/> the active ones, oldest first.</summary>
@@ -66,13 +70,17 @@ public interface ITenantRepository
     /// <summary>Writes the share token's three columns together; false when there is no such tenant.</summary>
     Task<bool> SetShareTokenAsync(Guid id, ShareTokenState token, CancellationToken ct);
 
-    /// <summary>Stamps when the share link was last viewed, in one statement; false when there is no such tenant.</summary>
-    Task<bool> RecordShareAccessAsync(Guid id, DateTime at, CancellationToken ct);
+    /// <summary>
+    /// Stamps when the share link was last viewed, in one statement; false when the tenant does not hold
+    /// <paramref name="tokenHash"/>. It waits for a change of the token that is under way, and answers on its outcome.
+    /// </summary>
+    Task<bool> RecordShareAccessAsync(Guid id, string tokenHash, DateTime at, CancellationToken ct);
 
     /// <summary>
     /// Deletes the tenant. Every tenant-scoped row goes with it by the database's cascade from
     /// <c>tenants</c>; false when there is no such tenant.
     /// </summary>
+    /// <exception cref="InvalidOperationException">On a unit of work, no transaction is open.</exception>
     Task<bool> DeleteAsync(Guid id, CancellationToken ct);
 }
 

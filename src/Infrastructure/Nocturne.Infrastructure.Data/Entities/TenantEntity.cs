@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
+using Nocturne.Core.Constants;
 using Nocturne.Core.Models.V4;
 
 namespace Nocturne.Infrastructure.Data.Entities;
@@ -42,8 +43,9 @@ public class TenantEntity : ISystemTimestamped
     public bool IsActive { get; set; } = true;
 
     /// <summary>
-    /// Timestamp of the most recent glucose reading for this tenant.
-    /// Updated on every glucose ingest. Used by signal loss detection.
+    /// When glucose data last arrived, by reading time: the newest reading written that was not dated
+    /// too far ahead to believe, and never later than the clock at that write. It only advances.
+    /// Used by signal loss detection.
     /// </summary>
     [Column("last_reading_at")]
     public DateTime? LastReadingAt { get; set; }
@@ -69,7 +71,7 @@ public class TenantEntity : ISystemTimestamped
 
     /// <summary>The setup hub revision at which the owner dismissed the dashboard strip.</summary>
     [Column("setup_strip_dismissed_revision")]
-    [MaxLength(64)]
+    [MaxLength(ColumnLengths.Tenant.SetupStripDismissedRevision)]
     public string? SetupStripDismissedRevision { get; set; }
 
     /// <summary>

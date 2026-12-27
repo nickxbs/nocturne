@@ -37,6 +37,25 @@ public class ModelConventionTests
                 "a key EF generates has to get a time-ordered v7 value rather than whichever Guid shape the provider happens to default to");
     }
 
+    /// <summary>
+    /// <see cref="Interceptors.MutationAuditInterceptor"/> records each audited change against the row's
+    /// <c>Id</c>, so a save of an audited entity without one throws.
+    /// </summary>
+    [Fact]
+    public void EveryAuditedEntity_HasAGuidId()
+    {
+        var audited = Model().GetEntityTypes()
+            .Where(e => typeof(IAuditable).IsAssignableFrom(e.ClrType))
+            .ToList();
+
+        audited.Select(e => e.ClrType).Should().Contain(
+            [typeof(UISettingsEntity), typeof(MyFitnessPalMatchingSettingsEntity), typeof(ExerciseAdjustmentSettingsEntity)]);
+
+        audited.Where(e => e.FindProperty("Id")?.ClrType != typeof(Guid))
+            .Select(e => e.ShortName())
+            .Should().BeEmpty();
+    }
+
     [Fact]
     public void TheDerivedLists_HoldEveryMappedEntityThatCarriesTheirMarker()
     {
@@ -48,21 +67,38 @@ public class ModelConventionTests
         NocturneDbContext.V4ProfileNamedEntities.Should().BeEquivalentTo(Marked<IProfileScopedEntity>(mapped));
     }
 
+    /// <summary>
+    /// Read off the model's timestamped tables, not off the registry the lists are derived from, so a
+    /// timestamped table the registry lacks is reported here rather than left without an index.
+    /// </summary>
     [Fact]
-    public void TheTimestampIndexedRecords_AreEveryV4RecordButTheTwoSpanTables() =>
-        NocturneDbContext.V4TimeSeriesRecordEntities.Should().BeEquivalentTo(
-            NocturneDbContext.V4LegacyIdRecordEntities.Except([typeof(TempBasalEntity), typeof(ProfileActivationEntity)]),
-            "a new V4 record table gets its legacy id index by its marker, and has to be listed here to get its timestamp and watermark indexes");
+    public void EveryTimestampedTable_IsIndexedByTimeWithItsTenant()
+    {
+        var model = Model();
+        foreach (var type in Marked<IObservationTimestamped>(model.GetEntityTypes().Select(e => e.ClrType)))
+        {
+            model.FindEntityType(type)!.GetIndexes().Select(i => Columns(i).ToArray()).Should().Contain(
+                c => c.Take(2).SequenceEqual(new[] { nameof(ITenantScoped.TenantId), nameof(IObservationTimestamped.Timestamp) }),
+                $"{type.Name} needs an index its time ranges are read off");
+        }
+    }
 
+    /// <summary>
+    /// An index that does not lead with the tenant holds the rows of every tenant, and the planner can walk the others'
+    /// to reach one tenant's. A foreign key's own index is exempt: a delete of the row it points at probes it by a uuid.
+    /// So is one on <c>sys_created_at</c>, which no read of a tenant's records orders or filters by alone.
+    /// </summary>
     [Fact]
-    public void EveryV4RecordTable_HasANewestFirstTimestampIndex() =>
-        AssertFamily(
-            NocturneDbContext.V4TimeSeriesRecordEntities,
-            "_timestamp",
-            i => Columns(i).SequenceEqual([nameof(IV4TimeSeriesEntity.Timestamp)])
-                && !i.IsUnique
-                && i.IsDescending is { Count: 0 }
-                && i.GetFilter() is null);
+    public void NoIndexOfARecordTable_LeavesOutTheTenant()
+    {
+        var model = Model();
+        V4RecordTables.All.Select(t => t.Entity).Append(typeof(StateSpanEntity)).Distinct()
+            .SelectMany(type => model.FindEntityType(type)!.GetIndexes()
+                .Where(i => Columns(i).First() is not (nameof(ITenantScoped.TenantId) or nameof(ISystemCreated.SysCreatedAt)))
+                .Where(i => !i.Properties.Any(p => p.IsForeignKey() || p.ClrType == typeof(Guid?)))
+                .Select(i => i.GetDatabaseName()))
+            .Should().BeEmpty();
+    }
 
     [Fact]
     public void EveryLegacyIdKeyedTable_HasTheLiveLegacyIdUniqueIndex() =>
@@ -82,6 +118,19 @@ public class ModelConventionTests
                 && !i.IsUnique
                 && i.GetFilter() == $"{i.Properties[1].GetColumnName()} IS NOT NULL AND deleted_by_user");
 
+    /// <summary>
+    /// The isValid:false upload paths look up every soft-deleted row under a legacy id, whoever
+    /// deleted it, so the index they probe has to hold system-swept rows as well as user tombstones.
+    /// </summary>
+    [Fact]
+    public void EveryDeletedLegacyIdLookupTable_HasTheDeletedRowLegacyIdIndex() =>
+        AssertFamily(
+            NocturneDbContext.DeletedLegacyIdLookupEntities,
+            "_tenant_legacy_id_deleted",
+            i => Columns(i).SequenceEqual([nameof(ITenantScoped.TenantId), nameof(ILegacyIdentified.LegacyId)])
+                && !i.IsUnique
+                && i.GetFilter() == $"{i.Properties[1].GetColumnName()} IS NOT NULL AND deleted_at IS NOT NULL");
+
     [Fact]
     public void EverySyncDedupedTable_HasTheUserTombstoneSyncKeyIndex() =>
         AssertFamily(
@@ -95,23 +144,53 @@ public class ModelConventionTests
                 && i.GetFilter() == "sync_identifier IS NOT NULL AND deleted_by_user");
 
     /// <summary>
+    /// Every sourced record table with a timestamp has the tenant, source and timestamp index. Of those,
     /// <see cref="Nocturne.Infrastructure.Data.Repositories.V4.V4RepositoryBase{TModel,TEntity}"/>
-    /// watermarks each connector sync on the newest timestamp for one tenant and data source. The
+    /// and the health series repository watermark each connector sync on the newest timestamp for one
+    /// tenant and data source, and the rest (therapy settings, the profile schedules, sensor state
+    /// reports, profile activations) share the index for a source's count. The
     /// filter is load-bearing rather than a size saving: soft-deleted rows left in the index have
     /// to be skipped a heap fetch at a time, which costs the index-only scan.
     /// </summary>
     [Fact]
-    public void EveryWatermarkedTable_HasTheTenantSourceWatermarkIndex() =>
+    public void EverySourceTimestampIndexedTable_HasTheTenantSourceTimestampIndex() =>
         AssertFamily(
-            NocturneDbContext.V4WatermarkedEntities,
+            NocturneDbContext.SourceTimestampIndexedEntities,
             "_tenant_source_timestamp",
             i => Columns(i).SequenceEqual([
                     nameof(ITenantScoped.TenantId),
-                    nameof(IV4TimeSeriesEntity.DataSource),
-                    nameof(IV4TimeSeriesEntity.Timestamp)])
+                    nameof(ISourcedEntity.DataSource),
+                    nameof(IObservationTimestamped.Timestamp)])
                 && !i.IsUnique
                 && i.IsDescending is not null
                 && i.IsDescending.SequenceEqual([false, false, true])
+                && i.GetFilter() == "deleted_at IS NULL");
+
+    [Fact]
+    public void EverySourceCountedTableWithoutATimestamp_HasTheTenantSourceIndex() =>
+        AssertFamily(
+            NocturneDbContext.SourceCountedWithoutTimestampEntities,
+            "_tenant_source",
+            i => Columns(i).SequenceEqual([
+                    nameof(ITenantScoped.TenantId),
+                    nameof(ISourcedEntity.DataSource)])
+                && !i.IsUnique
+                && i.GetFilter() == "deleted_at IS NULL");
+
+    /// <summary>
+    /// A source's count and stats read the rows only their device names (SourceFilter.Parts) off this
+    /// index, on every sourced table the record registry holds.
+    /// </summary>
+    [Fact]
+    public void EverySourcedRecordTable_HasTheTenantDeviceSourceIndex() =>
+        AssertFamily(
+            [.. V4RecordTables.All.Select(t => t.Entity).Where(typeof(ISourcedEntity).IsAssignableFrom)],
+            "_tenant_device_source",
+            i => Columns(i).SequenceEqual([
+                    nameof(ITenantScoped.TenantId),
+                    nameof(ISourcedEntity.Device),
+                    nameof(ISourcedEntity.DataSource)])
+                && !i.IsUnique
                 && i.GetFilter() == "deleted_at IS NULL");
 
     /// <summary>
@@ -146,6 +225,92 @@ public class ModelConventionTests
                 && i.IsDescending.SequenceEqual([false, true, true])
                 && i.GetFilter() == "deleted_at IS NULL AND NOT is_duplicate");
 
+    /// <summary>
+    /// A filter on <c>deleted_at</c> would leave the deleted rows these reads take out of the index.
+    /// </summary>
+    [Fact]
+    public void EveryDeletedInclusiveWindowTable_HasAnUnfilteredTenantTimestampIndex()
+    {
+        NocturneDbContext.V4DeletedInclusiveWindowEntities.Should().NotBeEmpty();
+        var model = Model();
+
+        NocturneDbContext.V4DeletedInclusiveWindowEntities.Select(model.FindEntityType)
+            .Where(e => e is null || !e.GetIndexes().Any(i => IsDeletedInclusiveWindowIndex(e, i)))
+            .Select(e => e?.ShortName() ?? "<unmapped>")
+            .Should().BeEmpty("a window read over deleted rows needs a tenant-led timestamp index that holds them");
+    }
+
+    [Fact]
+    public void TheTenantTimestampIndexedTables_AreTheTimestampedRecordsWithoutAListIndex()
+    {
+        NocturneDbContext.TenantTimestampIndexedEntities.Should().BeEquivalentTo(
+            new[]
+            {
+                typeof(SensorGlucoseEntity), typeof(BolusEntity), typeof(CarbIntakeEntity),
+                typeof(BolusCalculationEntity), typeof(DeviceEventEntity), typeof(BGCheckEntity),
+                typeof(NoteEntity), typeof(TempBasalEntity), typeof(ProfileActivationEntity),
+                typeof(HeartRateEntity), typeof(StepCountEntity), typeof(TherapySettingsEntity),
+                typeof(DeviceStatusExtrasEntity), typeof(FluidIntakeEntity), typeof(SitePlacementEntity),
+                typeof(BasalInjectionEntity), typeof(BasalScheduleEntity), typeof(CarbRatioScheduleEntity),
+                typeof(SensitivityScheduleEntity), typeof(TargetRangeScheduleEntity),
+            },
+            "a timestamped record table that takes no list index gets the unfiltered index by the registry, not by where its author declared it");
+
+        NocturneDbContext.TenantTimestampIndexedEntities.Should().NotContain(
+            NocturneDbContext.V4SortedListEntities,
+            "a table with a list index takes the list index's columns in its _id_any twin");
+
+        NocturneDbContext.TenantTimestampAscending.Keys.Should().BeEquivalentTo(
+            [typeof(HeartRateEntity), typeof(StepCountEntity)]);
+    }
+
+    [Fact]
+    public void EveryTenantTimestampIndexedTable_HasTheUnfilteredTenantTimestampIndex()
+    {
+        NocturneDbContext.TenantTimestampIndexedEntities.Should().NotBeEmpty();
+        var model = Model();
+
+        NocturneDbContext.TenantTimestampIndexedEntities.Select(model.FindEntityType)
+            .Where(e => e is null || !e.GetIndexes().Any(i => IsTenantTimestampIndex(e, i)))
+            .Select(e => e?.ShortName() ?? "<unmapped>")
+            .Should().BeEmpty("each is named for its timestamp column, newest first unless listed ascending");
+    }
+
+    private static bool IsTenantTimestampIndex(IEntityType entity, IIndex index)
+    {
+        var column = entity.FindProperty(nameof(IObservationTimestamped.Timestamp))!.GetColumnName();
+        var ascending = NocturneDbContext.TenantTimestampAscending.ContainsKey(entity.ClrType);
+        return index.GetDatabaseName() == $"ix_{entity.GetTableName()}_tenant_{column}"
+            && Columns(index).SequenceEqual([nameof(ITenantScoped.TenantId), nameof(IObservationTimestamped.Timestamp)])
+            && !index.IsUnique
+            && index.GetFilter() is null
+            && (ascending
+                ? index.IsDescending is not { Count: > 0 }
+                : index.IsDescending is not null && index.IsDescending.SequenceEqual([false, true]));
+    }
+
+    /// <summary>
+    /// A table with a list index takes that index's columns, so the partial list index stays the
+    /// smaller for a live read; see <see cref="ModelConventions"/>.
+    /// </summary>
+    private static bool IsDeletedInclusiveWindowIndex(IEntityType entity, IIndex index)
+    {
+        var prefix = $"ix_{entity.GetTableName()}_tenant_{entity.FindProperty(nameof(IObservationTimestamped.Timestamp))!.GetColumnName()}";
+        var (name, columns, descending) = NocturneDbContext.V4SortedListEntities.Contains(entity.ClrType)
+            ? ($"{prefix}_id_any",
+                new[] { nameof(ITenantScoped.TenantId), nameof(IObservationTimestamped.Timestamp), nameof(IIdentified.Id) },
+                new[] { false, true, true })
+            : (prefix,
+                new[] { nameof(ITenantScoped.TenantId), nameof(IObservationTimestamped.Timestamp) },
+                new[] { false, true });
+        return index.GetDatabaseName() == name
+            && Columns(index).SequenceEqual(columns)
+            && !index.IsUnique
+            && index.IsDescending is not null
+            && index.IsDescending.SequenceEqual(descending)
+            && index.GetFilter() is null;
+    }
+
     [Fact]
     public void EveryCorrelatedTable_HasACorrelationIdIndex() =>
         AssertFamily(
@@ -158,8 +323,8 @@ public class ModelConventionTests
     /// <summary>
     /// A list, not the model, drives the loop above, so a new correlated table would ship without
     /// the lookup index. Discovery is by property name, which only the decomposition correlation
-    /// bears — the request-trace identifier the audit and compatibility-proxy tables carry in
-    /// their own <c>correlation_id</c> columns is <c>TraceId</c> in the model.
+    /// bears — the request-trace identifier the audit tables carry in their own
+    /// <c>correlation_id</c> columns is <c>TraceId</c> in the model.
     /// </summary>
     [Fact]
     public void EveryTableCarryingTheDecompositionCorrelation_IsInTheCorrelationIndexFamily()
@@ -173,8 +338,24 @@ public class ModelConventionTests
             "an empty set would let the assertion below pass vacuously");
 
         declared.Except(NocturneDbContext.V4CorrelationIndexedEntities)
+            .Except(NocturneDbContext.V4CorrelationUnindexedEntities)
             .Select(t => t.Name)
-            .Should().BeEmpty("every table carrying the decomposition correlation needs its lookup index");
+            .Should().BeEmpty("every table carrying the decomposition correlation needs its lookup index, or a stated reason to go without");
+    }
+
+    [Fact]
+    public void TheUnindexedCorrelatedTables_HaveNoCorrelationIdIndex()
+    {
+        NocturneDbContext.V4CorrelationUnindexedEntities.Should().NotBeEmpty();
+        NocturneDbContext.V4CorrelationUnindexedEntities.Should().NotIntersectWith(
+            NocturneDbContext.V4CorrelationIndexedEntities);
+
+        Model().GetEntityTypes()
+            .Where(e => NocturneDbContext.V4CorrelationUnindexedEntities.Contains(e.ClrType))
+            .SelectMany(e => e.GetIndexes())
+            .Where(i => Columns(i).SequenceEqual([nameof(IV4Entity.CorrelationId)]))
+            .Select(i => i.GetDatabaseName())
+            .Should().BeEmpty("these tables dropped the index for disk no read pays back");
     }
 
     /// <summary>
@@ -209,16 +390,9 @@ public class ModelConventionTests
                 && i.GetFilter() == "sync_identifier IS NOT NULL AND deleted_at IS NULL");
 
     [Fact]
-    public void EveryProfileTable_HasAProfileNameIndex() =>
+    public void EveryProfileTable_HasTheTenantProfileOrderingIndex() =>
         AssertFamily(
             NocturneDbContext.V4ProfileNamedEntities,
-            "_profile_name",
-            i => Columns(i).SequenceEqual([nameof(BasalScheduleEntity.ProfileName)]) && !i.IsUnique);
-
-    [Fact]
-    public void EveryProfileScheduleTable_HasTheTenantProfileOrderingIndex() =>
-        AssertFamily(
-            NocturneDbContext.V4ProfileScheduleEntities,
             "_tenant_profile_timestamp",
             i => Columns(i).SequenceEqual([
                     nameof(ITenantScoped.TenantId),

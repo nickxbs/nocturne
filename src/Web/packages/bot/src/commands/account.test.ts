@@ -8,7 +8,13 @@ vi.mock("../lib/logger.js", () => ({
   createLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }),
 }));
 
-async function connect(platform: string, user: Record<string, unknown>, raw: unknown = {}, text = "sleepy") {
+async function connect(
+  platform: string,
+  user: Record<string, unknown>,
+  raw: unknown = {},
+  text = "sleepy",
+  postEphemeral = vi.fn().mockResolvedValue({ id: "ephemeral-1" })
+) {
   const commands = new Map<string, (event: SlashCommandEvent) => Promise<void>>();
   const bot = {
     onSlashCommand: (name: string, fn: (event: SlashCommandEvent) => Promise<void>) => {
@@ -26,7 +32,7 @@ async function connect(platform: string, user: Record<string, unknown>, raw: unk
   };
   const event = {
     adapter: { name: platform },
-    channel: { post: vi.fn(), postEphemeral: vi.fn().mockResolvedValue(null) },
+    channel: { post: vi.fn(), postEphemeral },
     text,
     user: { userId: "4242", ...user },
     raw,
@@ -44,31 +50,47 @@ async function connectedName(platform: string, user: Record<string, unknown>, ra
 
 describe("/connect", () => {
   it("records a Discord account's username", async () => {
-    await expect(connectedName("discord", { userName: "sam_t", fullName: "Sam" })).resolves.toBe("sam_t");
+    await expect(connectedName("discord", { userName: "sam_t", fullName: "Sam" })).resolves.toBe(
+      "sam_t"
+    );
   });
 
   it("records a Telegram account's handle from the platform's own user", async () => {
     await expect(
-      connectedName("telegram", { userName: "sam_tester" }, { from: { id: 4242, username: "sam_tester" } }),
+      connectedName(
+        "telegram",
+        { userName: "sam_tester" },
+        { from: { id: 4242, username: "sam_tester" } }
+      )
     ).resolves.toBe("sam_tester");
   });
 
   it("records no name for a Telegram account without a handle, whatever its first name says", async () => {
     await expect(
-      connectedName("telegram", { userName: "alice_admin" }, { from: { id: 4242, first_name: "alice_admin" } }),
+      connectedName(
+        "telegram",
+        { userName: "alice_admin" },
+        { from: { id: 4242, first_name: "alice_admin" } }
+      )
     ).resolves.toBeNull();
   });
 
   it("records no name for a WhatsApp account, whose profile name anyone can set", async () => {
-    await expect(connectedName("whatsapp", { userName: "alice", fullName: "alice" })).resolves.toBeNull();
+    await expect(
+      connectedName("whatsapp", { userName: "alice", fullName: "alice" })
+    ).resolves.toBeNull();
   });
 
   it("records no name for a Slack account, whose display name anyone can set", async () => {
-    await expect(connectedName("slack", { userName: "alice", fullName: "Alice" })).resolves.toBeNull();
+    await expect(
+      connectedName("slack", { userName: "alice", fullName: "Alice" })
+    ).resolves.toBeNull();
   });
 
   it("records no name that is not a well-formed handle", async () => {
-    await expect(connectedName("discord", { userName: `alice${String.fromCharCode(0x202e)}gnp.exe` })).resolves.toBeNull();
+    await expect(
+      connectedName("discord", { userName: `alice${String.fromCharCode(0x202e)}gnp.exe` })
+    ).resolves.toBeNull();
   });
 
   it("accepts an instance slug of one DNS label, 63 characters", async () => {
@@ -80,5 +102,29 @@ describe("/connect", () => {
     const { create, event } = await connect("discord", { userName: "sam_t" }, {}, "a".repeat(64));
     expect(create).not.toHaveBeenCalled();
     expect(event.channel.postEphemeral).toHaveBeenCalledOnce();
+  });
+});
+
+describe("/connect delivery of the link", () => {
+  it("sends the link to the user alone", async () => {
+    const { event } = await connect("discord", { userName: "sam_t" });
+
+    expect(event.channel.postEphemeral).toHaveBeenCalledWith(
+      event.user,
+      expect.stringContaining("/auth/bot/authorize?state=pending-token"),
+      { fallbackToDM: true }
+    );
+    expect(event.channel.post).not.toHaveBeenCalled();
+  });
+
+  it("never posts the link where others can read it when the private message is refused", async () => {
+    const refused = vi
+      .fn()
+      .mockRejectedValue(new Error("Forbidden: bot can't initiate conversation with a user"));
+    const { event } = await connect("telegram", { userName: "sam_tester" }, {}, "sleepy", refused);
+
+    expect(event.channel.post).toHaveBeenCalledOnce();
+    expect(event.channel.post).toHaveBeenCalledWith(expect.not.stringContaining("authorize"));
+    expect(event.channel.post).toHaveBeenCalledWith(expect.stringContaining("direct message"));
   });
 });

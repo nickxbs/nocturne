@@ -1,4 +1,5 @@
 using FluentAssertions;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Nocturne.API.Controllers.V4.Monitoring;
@@ -216,11 +217,11 @@ public class DndWindowsControllerTests
         }
 
         var controller = new DndWindowsController(
-            new DndWindowRepository(new TestNocturneDbContextFactory(sqlite.CreateContext(Tenant))));
+            new DndWindowRepository(new TestNocturneDbContextFactory(sqlite.CreateContext(Tenant)), time: TimeProvider.System));
 
         var result = await controller.Create(Request(id, DndScope.Lows), CancellationToken.None);
 
-        result.Result.Should().BeOfType<ConflictObjectResult>();
+        result.Result.ShouldBeProblem(StatusCodes.Status409Conflict);
 
         // The other tenant's window is untouched.
         await using var db = sqlite.CreateContext(otherTenant);
@@ -242,7 +243,20 @@ public class DndWindowsControllerTests
                 EndsAt = Now.AddMinutes(-5),
             },
             CancellationToken.None);
-        result.Result.Should().BeOfType<BadRequestObjectResult>();
+        result.Result.ShouldBeProblem(StatusCodes.Status400BadRequest);
+    }
+
+    /// <summary>Stored under the empty id, the next one without an id would read as a retry of it and start no mute.</summary>
+    [Fact]
+    public async Task Create_rejectsAMissingId()
+    {
+        var (controller, options) = NewController();
+
+        var result = await controller.Create(Request(Guid.Empty, DndScope.All), CancellationToken.None);
+
+        result.Result.ShouldBeProblem(StatusCodes.Status400BadRequest);
+        await using var db = new NocturneDbContext(options) { TenantId = Tenant };
+        (await db.DndWindows.AnyAsync()).Should().BeFalse();
     }
 
     [Fact]
@@ -256,7 +270,7 @@ public class DndWindowsControllerTests
             new CreateDndWindowRequest { Id = Guid.NewGuid(), Scope = null, StartedAt = Now },
             CancellationToken.None);
 
-        result.Result.Should().BeOfType<BadRequestObjectResult>();
+        result.Result.ShouldBeProblem(StatusCodes.Status400BadRequest);
     }
 
     [Fact]
@@ -407,7 +421,7 @@ public class DndWindowsControllerTests
             .Options;
         var seed = new NocturneDbContext(options) { TenantId = Tenant };
         var factory = new TestNocturneDbContextFactory(seed);
-        return (new DndWindowsController(new DndWindowRepository(factory)), options);
+        return (new DndWindowsController(new DndWindowRepository(factory, time: TimeProvider.System)), options);
     }
 
     private static List<DndWindowResponse> OkValue(ActionResult<List<DndWindowResponse>> result)

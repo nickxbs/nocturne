@@ -1,21 +1,44 @@
 <script lang="ts">
-  import { Chart, Svg, Axis, Circle, Path, Rect, Tooltip } from "layerchart";
+  import { page } from "$app/state";
+  import {
+    basalMayBeHidden,
+    noBasalScheduleLabel,
+  } from "#lib/components/dashboard/glucose-chart/chart-labels.svelte.js";
+  import { Chart, Svg, Axis, Circle, Path, Pattern, Rect, Tooltip } from "layerchart";
   import { scaleTime, scaleLinear } from "d3-scale";
   import { timeScale } from "#lib/components/charts/scale-guards.js";
   import { getActogramData } from "#lib/api/actogram.remote.js";
   import { getBasalSeries } from "#lib/api/generated/chartDatas.generated.remote.js";
-  import { bg, bgLabel, formatLocale, toDate } from "#lib/utils/formatting.js";
-  import { resolveChartColor } from "@nocturne/charts/core";
-  import { FALLBACK_GLUCOSE_Y_MAX } from "@nocturne/charts/core";
+  import {
+    bgLabel,
+    formatInsulinDisplay,
+    formatLocale,
+    toDate,
+    bgText,
+  } from "#lib/utils/formatting.js";
+  import { basalCountedByBolusText } from "#lib/utils/extended-bolus-text.svelte.js";
+  import { shownGlucoseWithUnit } from "#lib/utils/shown-glucose.svelte.js";
+  import {
+    BasalDeliveryOrigin,
+    basalLayers,
+    drawnBasal,
+    resolveChartColor,
+  } from "@nocturne/charts/core";
+  import { glucoseAxisMax, paddedAxisMax } from "@nocturne/charts/core";
   import {
     laneForStage,
     HYPNOGRAM_LANE_ORDER,
-    HYPNOGRAM_LANE_LABELS,
     laneTexture,
+    type SleepLane,
   } from "#lib/utils/sleep-stages.js";
+  import { sleepLaneLabel } from "#lib/utils/sleep-stage-labels.svelte.js";
   import { patternClass } from "@nocturne/charts/core";
-  import { BasalDeliveryOrigin } from "#lib/api/index.js";
-  import type { SleepStageInterval, SleepDawnPhenomenon } from "#lib/api/index.js";
+  import type {
+    CountedByBolusDto,
+    SleepStageInterval,
+    SleepDawnPhenomenon,
+  } from "#lib/api/index.js";
+  import ChartSummary from "#lib/components/charts/ChartSummary.svelte";
 
   interface Props {
     stages: SleepStageInterval[] | undefined;
@@ -54,27 +77,31 @@
   const glucosePoints = $derived(
     actogramQuery.error ? [] : (actogramQuery.current?.glucoseData ?? [])
   );
-  const glucoseYMax = $derived(actogramQuery.current?.thresholds?.glucoseYMax ?? FALLBACK_GLUCOSE_Y_MAX);
-  const hasGlucose = $derived(glucosePoints.length > 0);
+  const glucoseYMax = $derived(glucoseAxisMax(actogramQuery.current?.glucoseMax));
+  const hasGlucose = $derived(glucosePoints.length > 0 && glucoseYMax !== null);
 
+  // The last point holds to here.
+  const basalUntil = $derived(new Date(Math.min(windowEnd.getTime(), Date.now())));
   const basalPoints = $derived.by(() => {
     if (basalQuery.error) return [];
-    return (basalQuery.current ?? [])
-      .filter((p) => p.timestamp != null)
-      .toSorted((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0));
+    return (basalQuery.current?.points ?? [])
+      .filter((p) => p.timestamp != null && p.timestamp < basalUntil.getTime())
+      .toSorted((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0))
+      .map(drawnBasal);
   });
-  const hasBasal = $derived(basalPoints.length > 0);
+  // A gap beside no rate above 0 still needs a lane to be drawn on.
   const maxBasalRate = $derived.by(() => {
-    if (!hasBasal) return 1;
-    const max = Math.max(...basalPoints.map((p) => Math.max(p.rate ?? 0, p.scheduledRate ?? 0)));
-    return max > 0 ? max : 1;
+    if (basalQuery.error) return undefined;
+    const max = basalQuery.current?.maxBasalRate;
+    return max === 0 && basalPoints.some((p) => p.rate == null) ? 1 : max;
   });
+  const basalAxisMax = $derived(maxBasalRate === undefined ? null : paddedAxisMax(0, maxBasalRate));
+  const hasBasal = $derived(basalPoints.length > 0 && basalAxisMax !== null);
 
   interface StageSpan {
     start: Date;
     end: Date;
-    lane: string;
-    label: string;
+    lane: SleepLane;
   }
 
   const normalizedStages = $derived.by((): StageSpan[] => {
@@ -83,12 +110,10 @@
       const start = toDate(s.startTime);
       const end = toDate(s.endTime);
       if (!start || !end) continue;
-      const stage = s.stage ?? "Unknown";
       spans.push({
         start,
         end,
-        lane: laneForStage(stage),
-        label: stage,
+        lane: laneForStage(s.stage ?? "Unknown"),
       });
     }
     return spans;
@@ -98,8 +123,10 @@
   const hasUnspecified = $derived(normalizedStages.some((s) => s.lane === "unspecified"));
 
   // Classic hypnogram order top-to-bottom; Unspecified only added when it occurs.
-  const lanes = $derived<string[]>(
-    hasStages ? [...HYPNOGRAM_LANE_ORDER, ...(hasUnspecified ? (["unspecified"] as const) : [])] : ["unspecified"]
+  const lanes = $derived<SleepLane[]>(
+    hasStages
+      ? [...HYPNOGRAM_LANE_ORDER, ...(hasUnspecified ? (["unspecified"] as const) : [])]
+      : ["unspecified"]
   );
 
   const laneIndex = $derived(new Map(lanes.map((lane, i) => [lane, i] as const)));
@@ -113,7 +140,6 @@
             start: startTime,
             end: endTime,
             lane: "unspecified",
-            label: "Unspecified",
           },
         ]
   );
@@ -127,45 +153,68 @@
   // Basal lane mapping + rendering, mirroring the glucose chart's BasalTrack:
   // a scheduled-rate step line under the delivered rate, colored by origin.
   const basalFloor = $derived(basalTop + BASAL_LANE_HEIGHT - 2);
-  function basalLaneY(rate: number): number {
-    return basalFloor - (rate / maxBasalRate) * (BASAL_LANE_HEIGHT - 4);
+  function basalLaneY(rate: number, max: number): number {
+    return basalFloor - Math.min(rate / max, 1) * (BASAL_LANE_HEIGHT - 4);
   }
 
   // Matches BasalTrack.getBasalOpacity so temp/manual delivery reads stronger
   // than scheduled and suspended reads faint.
   function basalOpacity(origin: BasalDeliveryOrigin | undefined): number {
     switch (origin) {
-      case BasalDeliveryOrigin.Algorithm: return 0.8;
-      case BasalDeliveryOrigin.Manual: return 0.9;
-      case BasalDeliveryOrigin.Suspended: return 0.5;
-      case BasalDeliveryOrigin.Inferred: return 0.4;
-      default: return 0.6;
+      case BasalDeliveryOrigin.Algorithm:
+        return 0.8;
+      case BasalDeliveryOrigin.Manual:
+      case BasalDeliveryOrigin.ExtendedBolus:
+        return 0.9;
+      case BasalDeliveryOrigin.Suspended:
+        return 0.5;
+      case BasalDeliveryOrigin.Inferred:
+        return 0.4;
+      default:
+        return 0.6;
     }
   }
 
-  /** Step-after path over scheduledRate, held until the next point (last held to windowEnd). */
-  function buildScheduledPath(xScale: (d: Date) => number): string {
+  /**
+   * Step-after path over scheduledRate, held until the next point (last held to basalUntil). A
+   * point with no scheduled rate has no schedule covering it, so it breaks the path.
+   */
+  function buildScheduledPath(xScale: (d: Date) => number, max: number): string {
     let d = "";
+    let inRun = false;
     for (let i = 0; i < basalPoints.length; i++) {
       const p = basalPoints[i];
+      if (p.scheduledRate == null) {
+        inRun = false;
+        continue;
+      }
       const x1 = xScale(new Date(p.timestamp ?? 0));
       const x2 =
-        i < basalPoints.length - 1 ? xScale(new Date(basalPoints[i + 1].timestamp ?? 0)) : xScale(windowEnd);
-      const y = basalLaneY(p.scheduledRate ?? 0);
-      d += `${i === 0 ? "M" : "L"} ${x1} ${y} L ${x2} ${y} `;
+        i < basalPoints.length - 1
+          ? xScale(new Date(basalPoints[i + 1].timestamp ?? 0))
+          : xScale(basalUntil);
+      const y = basalLaneY(p.scheduledRate, max);
+      d += `${inRun ? "L" : "M"} ${x1} ${y} L ${x2} ${y} `;
+      inRun = true;
     }
     return d.trim();
   }
 
-  const hasScheduledBasal = $derived(basalPoints.some((p) => (p.scheduledRate ?? 0) > 0));
+  const hasScheduledBasal = $derived(basalPoints.some((p) => p.scheduledRate != null));
 
   // Glucose overlay spans the stage-lane region.
-  const glucoseScale = $derived(scaleLinear([0, glucoseYMax], [stagesHeight, 0]));
-  const glucoseTicks = $derived(hasGlucose ? glucoseScale.ticks(3).filter((v) => v > 0 && v < glucoseYMax) : []);
+  const glucoseScale = $derived(
+    glucoseYMax === null ? null : scaleLinear([0, glucoseYMax], [stagesHeight, 0])
+  );
+  const glucoseTicks = $derived(
+    glucoseScale === null || glucoseYMax === null
+      ? []
+      : glucoseScale.ticks(3).filter((v) => v > 0 && v < glucoseYMax)
+  );
 
-  function buildGlucosePath(xScale: (d: Date) => number): string {
+  function buildGlucosePath(xScale: (d: Date) => number, scale: (sgv: number) => number): string {
     return glucosePoints
-      .map((p, i) => `${i === 0 ? "M" : "L"} ${xScale(new Date(p.mills))} ${glucoseScale(p.sgv)}`)
+      .map((p, i) => `${i === 0 ? "M" : "L"} ${xScale(new Date(p.mills))} ${scale(p.sgv)}`)
       .join(" ");
   }
 
@@ -181,10 +230,14 @@
 
   interface TooltipData {
     time: Date;
-    glucose: { sgv: number; color: string } | null;
-    stageLane: string | null;
+    glucose: { text: string; color: string } | null;
+    stageLane: SleepLane | null;
     basalRate: number | null;
+    /** The time has a basal lane but no known rate. */
+    basalUnknown: boolean;
     scheduledBasalRate: number | null;
+    extendedBolusRate: number | null;
+    countedByBolus: CountedByBolusDto | null;
   }
 
   function nearestGlucose(at: number): TooltipData["glucose"] {
@@ -198,24 +251,37 @@
       }
     }
     if (!best || bestDist > GLUCOSE_STALENESS_MS) return null;
-    return { sgv: best.sgv, color: best.color };
+    return { text: shownGlucoseWithUnit(best.sgv, best.outsideSensorRange), color: best.color };
   }
 
-  function stageAt(at: number): string | null {
+  function stageAt(at: number): SleepLane | null {
     const span = displaySpans.find((s) => s.start.getTime() <= at && at < s.end.getTime());
     return span ? span.lane : null;
   }
 
-  function basalAt(at: number): { rate: number | null; scheduled: number | null } {
-    if (!hasBasal) return { rate: null, scheduled: null };
+  function basalAt(at: number): {
+    rate: number | null;
+    unknown: boolean;
+    scheduled: number | null;
+    extendedBolus: number | null;
+    countedByBolus: CountedByBolusDto | null;
+  } {
+    let countedByBolus: CountedByBolusDto | null = null;
+    if (!hasBasal)
+      return { rate: null, unknown: false, scheduled: null, extendedBolus: null, countedByBolus };
     let rate: number | null = null;
+    let unknown = false;
     let scheduled: number | null = null;
+    let extendedBolus: number | null = null;
     for (const p of basalPoints) {
       if ((p.timestamp ?? 0) > at) break;
-      rate = p.rate ?? 0;
+      rate = p.rate ?? null;
+      unknown = rate === null;
       scheduled = p.scheduledRate ?? null;
+      extendedBolus = p.extendedBolusRate ?? null;
+      countedByBolus = p.countedByBolus ?? null;
     }
-    return { rate, scheduled };
+    return { rate, unknown, scheduled, extendedBolus, countedByBolus };
   }
 
   function tooltipDataAt(time: Date): TooltipData {
@@ -226,12 +292,18 @@
       glucose: nearestGlucose(at),
       stageLane: stageAt(at),
       basalRate: basal.rate,
+      basalUnknown: basal.unknown,
       scheduledBasalRate: basal.scheduled,
+      extendedBolusRate: basal.extendedBolus,
+      countedByBolus: basal.countedByBolus,
     };
   }
 </script>
 
 <div class="w-full overflow-x-auto print:overflow-visible">
+  <ChartSummary
+    text="Sleep stages through the night, with one lane for each stage. Glucose and basal rate show below when the night has them."
+  />
   <div class="h-(--chart-h) min-w-[480px]" style:--chart-h="{chartHeight + 28}px">
     <Chart
       data={[]}
@@ -248,7 +320,7 @@
             {@const y = i * LANE_HEIGHT}
             <Rect
               x={context.xScale(windowStart)}
-              y={y}
+              {y}
               width={Math.max(context.xScale(windowEnd) - context.xScale(windowStart), 0)}
               height={LANE_HEIGHT - 2}
               fill="var(--muted)"
@@ -259,7 +331,7 @@
               y={y + LANE_HEIGHT / 2 + 4}
               class="text-2xs fill-muted-foreground font-medium"
             >
-              {HYPNOGRAM_LANE_LABELS[lane]}
+              {sleepLaneLabel(lane)}
             </text>
           {/each}
 
@@ -267,7 +339,14 @@
           {#if dawnWindow}
             {@const dx = context.xScale(dawnWindow.start)}
             {@const dw = Math.max(context.xScale(dawnWindow.end) - dx, 0)}
-            <Rect x={dx} y={0} width={dw} height={stagesHeight} fill="var(--chart-4)" class="opacity-10 pointer-events-none" />
+            <Rect
+              x={dx}
+              y={0}
+              width={dw}
+              height={stagesHeight}
+              fill="var(--chart-4)"
+              class="opacity-10 pointer-events-none"
+            />
             <text x={dx + 4} y={10} class="text-2xs fill-muted-foreground pointer-events-none">
               pre-wake window
             </text>
@@ -283,16 +362,16 @@
               y={y + 2}
               width={Math.max(x2 - x1, 1)}
               height={LANE_HEIGHT - 6}
-              data-lane={span.label.toLowerCase()}
+              data-lane={span.lane}
               rx={2}
               class="fill-lane opacity-70 {patternClass(laneTexture(span.lane))}"
             />
           {/each}
 
           <!-- Glucose overlay across the stage-lane region -->
-          {#if hasGlucose}
+          {#if hasGlucose && glucoseScale}
             <Path
-              pathData={buildGlucosePath((d) => context.xScale(d))}
+              pathData={buildGlucosePath((d) => context.xScale(d), glucoseScale)}
               fill="none"
               class="stroke-muted-foreground/50 pointer-events-none"
               strokeWidth={1.5}
@@ -314,7 +393,7 @@
                 y={glucoseScale(tick) + 3}
                 class="text-2xs fill-muted-foreground tabular-nums"
               >
-                {bg(tick)}
+                {bgText(tick)}
               </text>
             {/each}
             <text x={context.width + 6} y={-2} class="text-2xs fill-muted-foreground">
@@ -323,7 +402,7 @@
           {/if}
 
           <!-- Basal swim lane -->
-          {#if hasBasal}
+          {#if hasBasal && basalAxisMax !== null}
             <Rect
               x={context.xScale(windowStart)}
               y={basalTop}
@@ -342,26 +421,48 @@
             <!-- Delivered rate, step area colored by origin -->
             {#each basalPoints as point, i (i)}
               {@const segStart = new Date(point.timestamp ?? 0)}
-              {@const segEnd = i < basalPoints.length - 1 ? new Date(basalPoints[i + 1].timestamp ?? 0) : windowEnd}
-              {@const h = basalFloor - basalLaneY(point.rate ?? 0)}
-              {#if h > 0}
+              {@const segEnd =
+                i < basalPoints.length - 1
+                  ? new Date(basalPoints[i + 1].timestamp ?? 0)
+                  : basalUntil}
+              {#if point.rate == null}
+                {@const x1 = context.xScale(segStart)}
+                <Pattern
+                  size={8}
+                  lines={{ rotate: 45, color: "var(--insulin-basal-unknown)", opacity: 0.6 }}
+                >
+                  {#snippet children({ pattern }: { pattern: string })}
+                    <rect
+                      data-testid="basal-gap"
+                      x={x1}
+                      y={basalTop}
+                      width={Math.max(context.xScale(segEnd) - x1, 1)}
+                      height={BASAL_LANE_HEIGHT}
+                      fill={pattern}
+                    />
+                  {/snippet}
+                </Pattern>
+              {/if}
+              {@const fillColor = resolveChartColor(point.fillColor ?? "insulin-basal")}
+              {#each basalLayers({ ...point, fillColor }) as layer (layer.from)}
                 {@const x1 = context.xScale(segStart)}
                 {@const x2 = context.xScale(segEnd)}
+                {@const top = basalLaneY(layer.to, basalAxisMax)}
                 <Rect
                   x={x1}
-                  y={basalLaneY(point.rate ?? 0)}
+                  y={top}
                   width={Math.max(x2 - x1, 1)}
-                  height={h}
-                  fill={resolveChartColor(point.fillColor ?? "insulin-basal")}
+                  height={basalLaneY(layer.from, basalAxisMax) - top}
+                  fill={layer.fillColor}
                   opacity={basalOpacity(point.origin)}
                 />
-              {/if}
+              {/each}
             {/each}
 
             <!-- Scheduled rate, dashed step line -->
             {#if hasScheduledBasal}
               <Path
-                pathData={buildScheduledPath((d) => context.xScale(d))}
+                pathData={buildScheduledPath((d) => context.xScale(d), basalAxisMax)}
                 fill="none"
                 class="stroke-muted-foreground/50 pointer-events-none [stroke-dasharray:3_3]"
                 strokeWidth={1}
@@ -397,9 +498,7 @@
           />
         </Svg>
 
-        <Tooltip.Root
-          class="print:hidden rounded-lg border border-border px-2.5 py-1.5 shadow-xl"
-        >
+        <Tooltip.Root class="print:hidden rounded-lg border border-border px-2.5 py-1.5 shadow-xl">
           {#snippet children({ data: tooltipData })}
             {@const d: TooltipData | undefined = tooltipData}
             {#if d}
@@ -410,7 +509,7 @@
                     <div class="size-2 rounded-full bg-(--dot)" style:--dot={d.glucose.color}></div>
                     <span class="text-muted-foreground">Glucose</span>
                     <span class="ml-auto pl-3 font-medium tabular-nums">
-                      {bg(d.glucose.sgv)} {bgLabel()}
+                      {d.glucose.text}
                     </span>
                   </div>
                 {/if}
@@ -418,15 +517,41 @@
                   <div class="flex items-center gap-1.5">
                     <div class="size-2 rounded-full bg-lane" data-lane={d.stageLane}></div>
                     <span class="text-muted-foreground">Stage</span>
-                    <span class="ml-auto pl-3 font-medium">{HYPNOGRAM_LANE_LABELS[d.stageLane]}</span>
+                    <span class="ml-auto pl-3 font-medium">{sleepLaneLabel(d.stageLane)}</span>
                   </div>
                 {/if}
-                {#if d.basalRate != null}
+                {#if d.extendedBolusRate != null}
+                  <div class="flex items-center gap-1.5">
+                    <div class="size-2 rounded-full bg-insulin-extended-bolus"></div>
+                    <span class="text-muted-foreground">Extended bolus</span>
+                    <span class="ml-auto pl-3 font-medium tabular-nums">
+                      {d.extendedBolusRate.toFixed(2)} U/h
+                    </span>
+                  </div>
+                {/if}
+                {#if d.countedByBolus}
+                  <div class="max-w-56 text-muted-foreground">
+                    {basalCountedByBolusText(
+                      formatInsulinDisplay(d.countedByBolus.insulin ?? 0),
+                      timeFormatter.format(new Date(d.countedByBolus.time ?? 0))
+                    )}
+                  </div>
+                {/if}
+                {#if d.basalRate != null && d.extendedBolusRate == null}
                   <div class="flex items-center gap-1.5">
                     <div class="size-2 rounded-full bg-insulin-basal"></div>
                     <span class="text-muted-foreground">Basal</span>
                     <span class="ml-auto pl-3 font-medium tabular-nums">
                       {d.basalRate.toFixed(2)} U/h
+                    </span>
+                  </div>
+                {/if}
+                {#if d.basalUnknown}
+                  <div class="flex items-center gap-1.5">
+                    <div class="size-2 rounded-full bg-insulin-basal-unknown"></div>
+                    <span class="text-muted-foreground">Basal</span>
+                    <span class="ml-auto pl-3 font-medium">
+                      {noBasalScheduleLabel(basalMayBeHidden(page.data))}
                     </span>
                   </div>
                 {/if}

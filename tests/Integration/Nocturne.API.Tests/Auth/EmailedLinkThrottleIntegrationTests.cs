@@ -21,7 +21,7 @@ namespace Nocturne.API.Tests.Integration.Auth;
 /// once, as they do from many client addresses, and a request waiting on a redemption's open claim
 /// holds nothing that redemption's recovery session needs.
 /// </summary>
-[Collection(ApiIntegrationShards.Three)]
+[Collection(ApiIntegrationShards.Seven)]
 [Trait("Category", "Integration")]
 public class EmailedLinkThrottleIntegrationTests : ApiIntegrationTestBase
 {
@@ -112,7 +112,9 @@ public class EmailedLinkThrottleIntegrationTests : ApiIntegrationTestBase
                     new AuthAuditActor(null, "test"), cancel.Token);
             });
             await PostgresLockWaits.UntilBlockedByAsync(
-                await GetPostgresConnectionStringAsync(), claimConn.ProcessID, mint);
+                await GetPostgresConnectionStringAsync()
+                    ?? throw new InvalidOperationException("The PostgreSQL resource has no connection string."),
+                claimConn.ProcessID, mint);
 
             session = WithTenantScopeAsync(async services =>
             {

@@ -1,23 +1,22 @@
+using Nocturne.API.Tests.Infrastructure;
+using Nocturne.API.Services.Profiles.Resolvers;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using FluentAssertions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Time.Testing;
-using Moq;
 using Nocturne.API.Configuration;
 using Nocturne.API.Services.Analytics;
 using Nocturne.API.Services.Profiles;
 using Nocturne.API.Tests.Services.Profiles;
 using Nocturne.API.Tests.Services.Profiles.Resolvers;
-using Nocturne.Core.Contracts.Analytics;
 using Nocturne.Core.Contracts.Legacy;
+using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Contracts.Profiles;
 using Nocturne.Core.Contracts.Profiles.Resolvers;
 using Nocturne.Core.Contracts.Treatments;
 using Nocturne.Core.Contracts.V4.Repositories;
-using Nocturne.Core.Models;
 using Nocturne.Core.Models.V4;
-using Xunit;
+using Nocturne.Tests.Shared.Infrastructure;
 
 namespace Nocturne.API.Tests.Services.Analytics;
 
@@ -36,6 +35,7 @@ public class SummaryServiceTests
     private readonly Mock<ICarbRatioScheduleRepository> _mockCarbRatio = new();
     private readonly Mock<ISensitivityScheduleRepository> _mockSensitivity = new();
     private readonly Mock<ITargetRangeScheduleRepository> _mockTargetRange = new();
+    private readonly Mock<IRemoteControlRegistrationRepository> _mockRegistrations = new();
     private readonly Mock<ILogger<SummaryService>> _mockLogger;
     private readonly SummaryService _service;
 
@@ -46,13 +46,10 @@ public class SummaryServiceTests
         _mockActiveProfileResolver = ActiveProfileResolverMock.WithDefault();
         _mockTherapySettings = new Mock<ITherapySettingsRepository>();
         _mockTherapySettings
-            .Setup(x => x.GetDefaultsAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync([]);
-        _mockTherapySettings
             .Setup(x => x.GetStoreIndexAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync([]);
         _mockLogger = new Mock<ILogger<SummaryService>>();
-        Reading(NoInputs(), new IobResult(), new CobResult());
+        Reading(NoInputs(), new IobResult { Iob = 0 }, new CobResult());
         _mockDDataService
             .Setup(x => x.GetDDataAsync(It.IsAny<long>(), It.IsAny<DDataCollections>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new DData());
@@ -87,12 +84,15 @@ public class SummaryServiceTests
             _mockIobCobReader.Object,
             _mockActiveProfileResolver.Object,
             _mockTherapySettings.Object,
+            new ProfileVersionCache(TestTenantCache.Create()),
             new ProfileProjectionService(
                 _mockTherapySettings.Object,
                 _mockBasal.Object,
                 _mockCarbRatio.Object,
                 _mockSensitivity.Object,
-                _mockTargetRange.Object
+                _mockTargetRange.Object,
+                _mockRegistrations.Object,
+                Mock.Of<ITenantAccessor>()
             ),
             time, _mockLogger.Object
         );
@@ -167,6 +167,15 @@ public class SummaryServiceTests
     }
 
     [Fact]
+    public async Task GetSummaryAsync_ReadsTheProfileAsStored_WithoutRankingDocumentsForTheRemoteControlRegistration()
+    {
+        await SummaryJsonAsync(NightAndDay(nightFirst: false), null);
+
+        _mockRegistrations.VerifyNoOtherCalls();
+        _mockTherapySettings.Verify(r => r.GetNewestDocumentIdAsync(It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
     public async Task GetSummaryAsync_ProfileHasNoTimeAsSecondsAtAnyDepth()
     {
         var summary = await SummaryJsonAsync(NightAndDay(nightFirst: true), null);
@@ -185,11 +194,11 @@ public class SummaryServiceTests
     }
 
     [Fact]
-    public async Task GetSummaryAsync_SwitchNamingNoStoredEntryFallsBackToTheDefault()
+    public async Task GetSummaryAsync_AProfileThatIsNotStored_IsLeftEmpty_NotFilledFromTheMarkedOne()
     {
         var summary = await SummaryJsonAsync(NightAndDay(nightFirst: true), "Exercise");
 
-        summary["profile"]!["carbratio"]![0]!["value"]!.GetValue<double>().Should().Be(12);
+        summary["profile"]!.AsObject().Count.Should().Be(0);
     }
 
     [Fact]
@@ -232,6 +241,21 @@ public class SummaryServiceTests
     }
 
     [Fact]
+    public async Task GetSummaryAsync_ReadsTheVersionInForce_NotOneThatStartsLater()
+    {
+        List<TherapySettings> rows =
+        [
+            StoredRow("Day", true, 14, 1.4, Minutes(60)),
+            StoredRow("Day", true, 12, 0.9, Minutes(-60)),
+        ];
+        rows[0].LegacyId = "doc2:Day";
+
+        var summary = await SummaryJsonAsync(rows, "Day");
+
+        summary["profile"]!.ToJsonString().Should().Contain("0.9").And.NotContain("1.4");
+    }
+
+    [Fact]
     public async Task GetSummaryAsync_WithNoProfile_ReturnsAnEmptyObject()
     {
         var summary = await SummaryJsonAsync([], null);
@@ -257,12 +281,8 @@ public class SummaryServiceTests
         _mockPropertiesService
             .Setup(x => x.GetAllPropertiesAsync(It.IsAny<DData>(), It.IsAny<IobCobReading?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(CreateTestProperties());
-        _mockActiveProfileResolver
-            .Setup(x => x.GetActiveProfileNameAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(switchedProfile);
-        _mockTherapySettings
-            .Setup(x => x.GetDefaultsAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(rows.Where(r => r.IsDefault).ToList());
+        var read = switchedProfile ?? rows.FirstOrDefault(r => r.IsDefault)?.ProfileName ?? "Default";
+        _mockActiveProfileResolver.SetupActiveAt(_ => new ActiveProfileAt(read, null));
 
         var result = await _service.GetSummaryAsync(6, CancellationToken.None);
 
@@ -295,13 +315,20 @@ public class SummaryServiceTests
                 .Where(r => TherapySettings.DocumentIdOf(r) == documentId)
                 .ToList());
 
+        _mockTherapySettings.ServeDocuments(rows);
+        _mockTherapySettings
+            .Setup(r => r.GetByIdsAsync(It.IsAny<IReadOnlyCollection<Guid>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IReadOnlyCollection<Guid> ids, CancellationToken _) => rows.Where(r => ids.Contains(r.Id)).ToList());
+        _mockTherapySettings
+            .Setup(r => r.GetNamedRowsAsync(It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Dictionary<string, IReadOnlyList<TherapySettings>>());
+        _mockTherapySettings
+            .Setup(r => r.GetByGuidRangesAsync(It.IsAny<IReadOnlyCollection<(string Id, Guid Low, Guid High)>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Dictionary<string, TherapySettings>());
         foreach (var row in rows)
         {
             var (basalValue, carbRatioValue, low, high) = _storedValues[row.Id];
             var correlationId = row.CorrelationId!.Value;
-            _mockTherapySettings
-                .Setup(r => r.GetByIdAsync(row.Id, It.IsAny<CancellationToken>()))
-                .ReturnsAsync(row);
             basals.Add(new BasalSchedule
             {
                 CorrelationId = correlationId,
@@ -546,7 +573,7 @@ public class SummaryServiceTests
             .ReturnsAsync(properties);
 
         Reading(
-            new IobCobInputs([new Bolus { Timestamp = DateTime.UtcNow, Insulin = 1 }], [], [new CarbIntake { Timestamp = DateTime.UtcNow, Carbs = 10 }]),
+            new IobCobInputs([new Bolus { Timestamp = DateTime.UtcNow, Insulin = 1 }], [], [new CarbIntake { Timestamp = DateTime.UtcNow, Carbs = 10 }], PumpSuspensions.None),
             new IobResult { Iob = 2.5 },
             new CobResult { Cob = 25 }
         );
@@ -580,6 +607,20 @@ public class SummaryServiceTests
         var result = await StateAsync();
 
         result.Bwp.Should().Be(expected, "Nightscout's summary is Math.round(bolusEstimate * 100) / 100, which rounds a half up");
+    }
+
+    [Fact]
+    public async Task SummaryState_ReadsBwpAsANumberOnAServerThatWritesADecimalComma()
+    {
+        using var _ = new CultureScope("de-DE");
+        _mockPropertiesService
+            .Setup(x => x.GetAllPropertiesAsync(It.IsAny<DData>(), It.IsAny<IobCobReading?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Dictionary<string, object>
+            {
+                ["bwp"] = new Dictionary<string, object> { ["bolusEstimate"] = 1.25 },
+            });
+
+        (await StateAsync()).Bwp.Should().Be(1.25);
     }
 
     [Fact]
@@ -620,7 +661,8 @@ public class SummaryServiceTests
             new IobCobInputs(
                 [new Bolus { Timestamp = DateTime.UtcNow, Insulin = 1 }],
                 [],
-                [new CarbIntake { Timestamp = DateTime.UtcNow, Carbs = 10 }]
+                [new CarbIntake { Timestamp = DateTime.UtcNow, Carbs = 10 }],
+                PumpSuspensions.None
             ),
             new IobResult { Iob = 0 },
             new CobResult { Cob = 0 }
@@ -636,7 +678,7 @@ public class SummaryServiceTests
     public async Task SummaryState_WithTempBasalsButNoCarbs_WritesIobAndNullCob()
     {
         Reading(
-            new IobCobInputs([], [new TempBasal { StartTimestamp = DateTime.UtcNow, Rate = 1 }], []),
+            new IobCobInputs([], [new TempBasal { StartTimestamp = DateTime.UtcNow, Rate = 1 }], [], PumpSuspensions.None),
             new IobResult { Iob = -0.4 },
             new CobResult()
         );
@@ -654,7 +696,7 @@ public class SummaryServiceTests
             .Setup(x => x.GetAllPropertiesAsync(It.IsAny<DData>(), It.IsAny<IobCobReading?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new Dictionary<string, object> { ["profile"] = new Dictionary<string, object?>() });
         Reading(
-            new IobCobInputs([new Bolus { Timestamp = DateTime.UtcNow, Insulin = 1 }], [], []),
+            new IobCobInputs([new Bolus { Timestamp = DateTime.UtcNow, Insulin = 1 }], [], [], PumpSuspensions.None),
             new IobResult { Iob = 1 },
             new CobResult()
         );
@@ -670,7 +712,7 @@ public class SummaryServiceTests
         _mockPropertiesService
             .Setup(x => x.GetAllPropertiesAsync(It.IsAny<DData>(), It.IsAny<IobCobReading?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new Dictionary<string, object> { ["profile"] = new Dictionary<string, object?>() });
-        Reading(NoInputs(), new IobResult(), new CobResult());
+        Reading(NoInputs(), new IobResult { Iob = 0 }, new CobResult());
 
         var json = await StateJsonAsync();
 
@@ -681,7 +723,7 @@ public class SummaryServiceTests
     public async Task SummaryState_WithAFailedCobCalculation_WritesNullCob()
     {
         Reading(
-            new IobCobInputs([new Bolus { Timestamp = DateTime.UtcNow, Insulin = 1 }], [], [new CarbIntake { Timestamp = DateTime.UtcNow, Carbs = 10 }]),
+            new IobCobInputs([new Bolus { Timestamp = DateTime.UtcNow, Insulin = 1 }], [], [new CarbIntake { Timestamp = DateTime.UtcNow, Carbs = 10 }], PumpSuspensions.None),
             new IobResult { Iob = 1 },
             null
         );
@@ -709,7 +751,8 @@ public class SummaryServiceTests
             new IobCobInputs(
                 [new Bolus { Timestamp = DateTime.UtcNow, Insulin = 1 }],
                 [],
-                [new CarbIntake { Timestamp = DateTime.UtcNow, Carbs = 10 }]
+                [new CarbIntake { Timestamp = DateTime.UtcNow, Carbs = 10 }],
+                PumpSuspensions.None
             ),
             new IobResult { Iob = iob },
             new CobResult { Cob = cob }
@@ -721,11 +764,11 @@ public class SummaryServiceTests
         json["cob"]!.GetValue<int>().Should().Be(expectedCob);
     }
 
-    private static IobCobInputs NoInputs() => new([], [], []);
+    private static IobCobInputs NoInputs() => new([], [], [], PumpSuspensions.None);
 
     private void Reading(IobCobInputs inputs, IobResult iob, CobResult? cob) =>
         _mockIobCobReader
-            .Setup(r => r.ReadTotalAsync(It.IsAny<long>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .Setup(r => r.ReadFreshTotalAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new IobCobReading(iob, cob, inputs)
             {
                 InsulinInWindow = inputs.Boluses.Count > 0 || inputs.TempBasals.Count > 0,
@@ -735,7 +778,7 @@ public class SummaryServiceTests
     public async Task SummaryState_WhenTheReaderThrows_WritesNullIobAndCobAndKeepsTheSummary()
     {
         _mockIobCobReader
-            .Setup(r => r.ReadTotalAsync(It.IsAny<long>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .Setup(r => r.ReadFreshTotalAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("therapy settings unavailable"));
 
         var json = await StateJsonAsync();
@@ -770,6 +813,44 @@ public class SummaryServiceTests
         var result = _service.ProcessTempBasals(profile, temps, start - 1);
 
         result.Should().Contain(t => t.Start == start).Which.Absolute.Should().Be(0.4);
+    }
+
+    [Fact]
+    public void ProcessTempBasals_TempOfUnknownRate_IsNotASuspension()
+    {
+        var profile = new ProfileData
+        {
+            Basal = new List<TimeValue> { new() { Time = "00:00", Value = 0.6 } },
+        };
+        var start = DateTimeOffset.UtcNow.AddMinutes(-40).ToUnixTimeMilliseconds();
+        var temps = new List<Treatment> { new() { EventType = "Temp Basal", Mills = start, Duration = 30 } };
+
+        var result = _service.ProcessTempBasals(profile, temps, start - 1);
+
+        result.Should().NotContain(t => t.Absolute == 0);
+    }
+
+    [Theory]
+    [InlineData("loop", 10)]
+    [InlineData("mirror", 50)]
+    public void ProcessTempBasals_TempOfUnknownRate_EndsTheTempBeforeItOfItsUploader(string unknownUploader, int minutes)
+    {
+        var profile = new ProfileData
+        {
+            Basal = new List<TimeValue> { new() { Time = "00:00", Value = 0.6 } },
+        };
+        var start = DateTimeOffset.UtcNow.AddMinutes(-60).ToUnixTimeMilliseconds();
+        var temps = new List<Treatment>
+        {
+            new() { EventType = "Temp Basal", Mills = start, Duration = 50, Absolute = 2.0, EnteredBy = "loop" },
+            new() { EventType = "Temp Basal", Mills = start + 10 * 60 * 1000, Duration = 30, EnteredBy = unknownUploader },
+        };
+
+        var result = _service.ProcessTempBasals(profile, temps, start - 1);
+
+        var known = result.Single(t => t.Absolute == 2.0);
+        (known.Start, known.Duration).Should().Be((start, minutes * 60));
+        result.Should().Contain(t => t.Absolute == 0.6).And.NotContain(t => t.Absolute == 0);
     }
 
     [Fact]

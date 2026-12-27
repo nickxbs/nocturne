@@ -13,13 +13,21 @@
   import { Switch } from "#lib/components/ui/switch/index.js";
   import { Badge } from "#lib/components/ui/badge/index.js";
   import * as Alert from "#lib/components/ui/alert/index.js";
+  import { ConfirmRequest, ConfirmRequestDialog } from "#lib/components/ui/confirm-dialog/index.js";
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
+  import Info from "@lucide/svelte/icons/info";
   import Bot from "@lucide/svelte/icons/bot";
   import Trash2 from "@lucide/svelte/icons/trash-2";
   import { toast } from "svelte-sonner";
-  import type { PlatformSettingsSummary } from "#lib/api/index.js";
+  import type {
+    PlatformSettingsSummary,
+    RelayDisconnectResponse,
+    RelayPlanCheckResponse,
+    RelayStatus,
+  } from "#lib/api/index.js";
+  import RelayCard from "./RelayCard.svelte";
   import { describeSubmitError } from "#lib/forms/submit-error.js";
-  import { platformCategoryName } from "#lib/utils/platform-categories.js";
+  import { platformCategoryName } from "#lib/utils/platform-categories.svelte.js";
 
   const TELEGRAM_SET_WEBHOOK =
     'curl "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook" -d "url=https://<your-instance>/api/v4/webhooks/telegram" -d "secret_token=<WEBHOOK_SECRET_TOKEN>"';
@@ -28,14 +36,20 @@
     platforms,
     onSave,
     onDelete,
+    relay,
   }: {
     platforms: PlatformSettingsSummary[];
-    onSave: (
-      category: string,
-      enabled: boolean,
-      fields: Record<string, string>
-    ) => Promise<void>;
+    onSave: (category: string, enabled: boolean, fields: Record<string, string>) => Promise<void>;
     onDelete: (category: string) => Promise<void>;
+    /** Omitted where the relay is not shown. */
+    relay?: {
+      status: RelayStatus | null;
+      onConnect: () => Promise<void>;
+      onCancel: () => Promise<void>;
+      onDisconnect: () => Promise<RelayDisconnectResponse>;
+      onSetSignIn: (on: boolean) => Promise<void>;
+      onCheck: () => Promise<RelayPlanCheckResponse>;
+    };
   } = $props();
 
   type PlatformState = {
@@ -49,7 +63,7 @@
 
   function shownValues(platform: PlatformSettingsSummary): Record<string, string> {
     return Object.fromEntries(
-      (platform.fields ?? []).map((field) => [field.name ?? "", field.defaultValue ?? ""])
+      (platform.fields ?? []).map((field) => [field.name ?? "", field.value ?? ""])
     );
   }
 
@@ -73,13 +87,10 @@
     state.fieldValues = { ...state.shownValues };
   }
 
-  /** A value left as the server showed it is sent blank, which keeps what is stored. */
+  /** A blank value can clear a field, so only what the reader changed is sent. */
   function editedValues(state: PlatformState): Record<string, string> {
     return Object.fromEntries(
-      Object.entries(state.fieldValues).map(([key, value]) => [
-        key,
-        value === state.shownValues[key] ? "" : value,
-      ])
+      Object.entries(state.fieldValues).filter(([key, value]) => value !== state.shownValues[key])
     );
   }
 
@@ -98,9 +109,7 @@
   }
 
   let states = $state<Record<string, PlatformState>>(
-    Object.fromEntries(
-      platforms.map((p) => [p.category ?? "", buildInitialState(p)])
-    )
+    Object.fromEntries(platforms.map((p) => [p.category ?? "", buildInitialState(p)]))
   );
 
   function hasAnyConfiguredFields(platform: PlatformSettingsSummary): boolean {
@@ -129,10 +138,18 @@
     }
   }
 
+  const request = new ConfirmRequest();
+
   async function handleDelete(platform: PlatformSettingsSummary) {
     const category = platform.category ?? "";
     const displayName = platformCategoryName(category);
-    if (!confirm(`Remove all ${displayName} credentials? This cannot be undone.`)) return;
+    const confirmed = await request.ask({
+      title: `Remove all ${displayName} credentials?`,
+      description: "This cannot be undone.",
+      confirmLabel: "Remove",
+      destructive: true,
+    });
+    if (!confirmed) return;
 
     const state = states[category];
     if (!state) return;
@@ -153,6 +170,16 @@
 
 <Tabs.Content value="integrations">
   <div class="space-y-4">
+    {#if relay}
+      <RelayCard
+        status={relay.status}
+        onConnect={relay.onConnect}
+        onCancel={relay.onCancel}
+        onDisconnect={relay.onDisconnect}
+        onSetSignIn={relay.onSetSignIn}
+        onCheck={relay.onCheck}
+      />
+    {/if}
     {#each platforms as platform (platform.category)}
       {@const category = platform.category ?? ""}
       {@const state = states[category]}
@@ -182,16 +209,53 @@
         </CardHeader>
         <CardContent>
           <div class="space-y-4">
-            {#if category === "telegram" && !(platform.configuredFields ?? []).includes("webhookSecretToken")}
+            {#if category === "telegram"}
               <Alert.Root>
                 <TriangleAlert class="h-4 w-4" />
-                <Alert.Title>A webhook secret token is required</Alert.Title>
+                <Alert.Title>Register the webhook</Alert.Title>
                 <Alert.Description>
                   <p>
-                    Telegram webhook calls are refused until one is set. Choose a random value of
-                    letters, digits, <code>_</code> or <code>-</code> (for example from <code>openssl rand -hex 32</code>). Save it here with the bot enabled. Then register the webhook again with the same value:
+                    The bot gets Telegram messages only through a webhook. Nocturne does not support
+                    long polling. The bot gets no messages until you register the webhook.
                   </p>
+                  {#if !(platform.configuredFields ?? []).includes("webhookSecretToken")}
+                    <p>
+                      Telegram webhook calls are refused until a webhook secret token is set. Choose
+                      a random value of letters, digits, <code>_</code> or <code>-</code> (for
+                      example from <code>openssl rand -hex 32</code>). Save it here with the bot
+                      enabled. Then register the webhook with the same value:
+                    </p>
+                  {:else}
+                    <p>
+                      Register the webhook with the same webhook secret token that is saved here:
+                    </p>
+                  {/if}
                   <code class="block whitespace-pre-wrap break-all">{TELEGRAM_SET_WEBHOOK}</code>
+                </Alert.Description>
+              </Alert.Root>
+            {/if}
+            {#if category === "whatsapp"}
+              <Alert.Root>
+                <Info class="h-4 w-4" />
+                <Alert.Title>Alerts outside the 24-hour window</Alert.Title>
+                <Alert.Description>
+                  <p>
+                    WhatsApp lets the bot send a message only for 24 hours after a person last sent
+                    it a message. After that time, WhatsApp delivers only an approved template.
+                  </p>
+                  <p>
+                    To send alerts after that time, create a utility template in WhatsApp Manager
+                    and get approval for it. Its body has three variables: <code>{"{{1}}"}</code> is
+                    the person, <code>{"{{2}}"}</code> is the alert name and
+                    <code>{"{{3}}"}</code> is the glucose reading. Add one quick reply button, for
+                    example Acknowledge. Then enter the template name and language here. If you do
+                    not enter a language, the bot uses <code>en</code>.
+                  </p>
+                  <p>
+                    Meta charges for each template message. If you do not set a template, these
+                    alerts fail. A notice that a rule cannot run or is on hold is not sent as a
+                    template.
+                  </p>
                 </Alert.Description>
               </Alert.Root>
             {/if}
@@ -207,13 +271,21 @@
                 </div>
                 <Input
                   id="field-{category}-{name}"
-                  type={category === "google-health" && name !== "clientSecret" ? "text" : "password"}
+                  type={field.plain ? "text" : "password"}
                   autocomplete="off"
-                  placeholder={fieldConfigured ? "Leave blank to keep current value" : "Not set"}
+                  placeholder={
+                    fieldConfigured && !field.plain
+                      ? "Leave blank to keep current value"
+                      : fieldConfigured && !field.value
+                        ? "The saved value cannot be read. Enter it again."
+                        : "Not set"
+                  }
                   bind:value={state.fieldValues[name]}
-                  aria-describedby={category === "google-health" && name === "redirectUri"
-                    ? "google-health-callback-help"
-                    : undefined}
+                  aria-describedby={
+                    category === "google-health" && name === "redirectUri"
+                      ? "google-health-callback-help"
+                      : undefined
+                  }
                 />
               </div>
             {/each}
@@ -246,3 +318,5 @@
     {/each}
   </div>
 </Tabs.Content>
+
+<ConfirmRequestDialog {request} />

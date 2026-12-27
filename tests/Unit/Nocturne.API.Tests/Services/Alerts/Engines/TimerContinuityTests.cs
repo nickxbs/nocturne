@@ -25,8 +25,7 @@ public class TimerContinuityTests
         Name = "sustained low",
         ConditionType = AlertConditionType.Sustained,
         ConditionParams =
-            """{"minutes":10,"child":{"type":"threshold","threshold":{"direction":"below","value":70}}}""",
-        HysteresisMinutes = 0,
+            """{"schema_version":2,"minutes":10,"child":{"type":"threshold","threshold":{"operator":"<","value":70}}}""",
     };
 
     private static AlertRuleSnapshot ToSnapshot(AlertRule rule) => new(
@@ -73,7 +72,7 @@ public class TimerContinuityTests
     public async Task Snooze_timers_thread_through_their_own_path_root()
     {
         const string conditions =
-            """[{"type":"sustained","sustained":{"minutes":10,"child":{"type":"threshold","threshold":{"direction":"below","value":70}}}}]""";
+            """[{"schema_version":2,"type":"sustained","sustained":{"minutes":10,"child":{"type":"threshold","threshold":{"operator":"<","value":70}}}}]""";
         var rule = BuildSustainedRule();
         rule.ClientConfiguration = $$$"""{"snooze":{"smartSnooze":true,"conditions":{{{conditions}}}}}""";
         var time = new ManualTimeProvider();
@@ -91,5 +90,35 @@ public class TimerContinuityTests
         time.SetUtcNow(T0.AddMinutes(10));
         var done = await rust.EvaluateSnoozeAsync(RuleId, list, LowGlucoseContext(T0.AddMinutes(10)), CancellationToken.None);
         done.Should().BeTrue("10 sustained minutes elapsed since the recorded first-true");
+    }
+
+    /// <summary>
+    /// A loop that went stale at 12:30 is found not stale at 12:29 and next evaluated at 12:45. The wait
+    /// runs from the last not-true instant plus its 5-minute lease (docs/alerts/engine-semantics.md §3),
+    /// so 11 minutes have passed.
+    /// </summary>
+    [NativeFact]
+    public async Task A_snooze_wait_can_start_before_the_evaluation_that_found_its_condition()
+    {
+        const string conditions =
+            """[{"schema_version":2,"type":"sustained","sustained":{"minutes":10,"child":{"type":"loop_stale","loop_stale":{"operator":">","minutes":30}}}}]""";
+        var rule = BuildSustainedRule();
+        rule.ClientConfiguration = $$$"""{"snooze":{"smartSnooze":true,"conditions":{{{conditions}}}}}""";
+        var time = new ManualTimeProvider();
+        time.SetUtcNow(T0);
+        var rust = EngineTestHarness.BuildRustEngine(time, new InMemoryTrackerRepository([rule]));
+        var list = JsonDocument.Parse(conditions).RootElement;
+
+        async Task<bool> HoldsAt(double minutes)
+        {
+            time.SetUtcNow(T0.AddMinutes(minutes));
+            return await rust.EvaluateSnoozeAsync(
+                RuleId, list,
+                LowGlucoseContext(T0.AddMinutes(minutes)) with { LastApsCycleAt = T0, HasEverApsCycled = true },
+                CancellationToken.None);
+        }
+
+        (await HoldsAt(29)).Should().BeFalse();
+        (await HoldsAt(45)).Should().BeTrue();
     }
 }

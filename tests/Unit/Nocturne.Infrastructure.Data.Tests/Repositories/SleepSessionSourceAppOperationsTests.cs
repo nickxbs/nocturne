@@ -1,4 +1,3 @@
-using Nocturne.Core.Contracts.Audit;
 using Nocturne.Core.Contracts.Repositories;
 using Nocturne.Infrastructure.Data.Extensions;
 using Nocturne.Tests.Shared.Infrastructure;
@@ -33,16 +32,17 @@ public class SleepSessionSourceAppOperationsTests : IDisposable
         GC.SuppressFinalize(this);
     }
 
-    private SleepSessionRepository Repository(Guid tenant) => new(_db.CreateContext(tenant).AsFactory());
+    private SleepSessionRepository Repository(Guid tenant) => new(_db.CreateContext(tenant).AsFactory(), time: TimeProvider.System);
 
     private Guid AddSession(Guid tenant, string originalId, DateTime end, string source = "Google", string app = App,
-        DateTime? deletedAt = null, bool deletedByUser = false)
+        DateTime? deletedAt = null, bool deletedByUser = false, string? dataSource = null)
     {
         using var db = _db.CreateContext(tenant);
         var session = new SleepSessionEntity
         {
             Id = Guid.CreateVersion7(), TenantId = tenant, StartTime = end.AddHours(-8), EndTime = end,
             Source = source, SourceApp = app, OriginalId = originalId, DeletedAt = deletedAt,
+            DataSource = dataSource,
         };
         db.SleepSessions.Add(session);
         db.Entry(session).Property<bool>(NocturneDbContext.DeletedByUserProperty).CurrentValue = deletedByUser;
@@ -82,6 +82,34 @@ public class SleepSessionSourceAppOperationsTests : IDisposable
     {
         using var db = _db.CreateContext(tenant);
         return db.SleepStages.IgnoreQueryFilters().Count(s => s.TenantId == tenant);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("another")]
+    public async Task EditingASessionById_KeepsItsSourceSourceAppAndOriginalId_SoTheSourceKeyedRetireStillFindsIt(string? sentOriginalId)
+    {
+        var id = AddSession(_tenant, "edited", From.AddHours(8));
+        var repository = Repository(_tenant);
+
+        var updated = await repository.UpdateSessionAsync(id, new SleepSession
+        {
+            StartTime = From,
+            EndTime = From.AddHours(7),
+            Type = SleepSessionType.Overnight,
+            DetectionMethod = SleepDetectionMethod.Auto,
+            Source = SleepSource.Manual,
+            SourceApp = "someone-else",
+            OriginalId = sentOriginalId,
+            DurationMs = 25_200_000,
+        });
+
+        updated!.Source.Should().Be(SleepSource.Google);
+        updated.SourceApp.Should().Be(App);
+        updated.OriginalId.Should().Be("edited");
+        var keys = await repository.GetSourceAppKeysAsync(SleepSource.Google, App, From, To, 10);
+        keys.Select(k => k.Id).Should().Equal(id);
+        (await repository.RetireAsync(SleepSource.Google, App, [id], From)).Should().Be(1);
     }
 
     [Fact]
@@ -147,19 +175,60 @@ public class SleepSessionSourceAppOperationsTests : IDisposable
         AddNeighbours();
         AddSession(_tenant, "live", From);
         AddSession(_otherTenant, "other-tenant-tombstone", From, deletedAt: From, deletedByUser: true);
-        var owner = new Mock<IAuditContext>();
-        owner.SetupGet(a => a.SubjectId).Returns(Guid.CreateVersion7());
+        var owner = new TestAuditActor { SubjectId = Guid.CreateVersion7() };
         var scope = "data_source=google-health-connector";
 
-        var deleted = await Repository(_tenant).DeleteSourceAppAsync(SleepSource.Google, App, owner.Object, scope);
+        var deleted = await Repository(_tenant).DeleteSourceAppAsync(SleepSource.Google, App, owner, scope);
 
         deleted.Should().Be(1);
         Sessions(_tenant).Should().ContainSingle(s => s.Deleted).Which.Should().Be(("live", true, true));
 
-        var released = await Repository(_tenant).AllowSourceAppReimportAsync(SleepSource.Google, App, owner.Object, scope);
+        var released = await Repository(_tenant).AllowSourceAppReimportAsync(SleepSource.Google, App, owner, scope);
 
         released.Should().Be(1);
         Sessions(_tenant).Should().ContainSingle(s => s.Deleted).Which.Should().Be(("live", true, false));
+        Sessions(_otherTenant).Should().Contain(("other-tenant-tombstone", true, true));
+    }
+
+    private const string Connector = "nightscout-connector";
+
+    [Fact]
+    public async Task DescribeDataSourceAsync_CountsTheLiveSessionsTheConnectorStored()
+    {
+        AddNeighbours();
+        AddSession(_tenant, "older", From, dataSource: Connector);
+        AddSession(_tenant, "newer", To, dataSource: Connector);
+        AddSession(_tenant, "swept", To, deletedAt: From, dataSource: Connector);
+        AddSession(_tenant, "other-connector", To, dataSource: "nocturne-remote-connector");
+        AddSession(_otherTenant, "other-tenant-connector", To, dataSource: Connector);
+
+        var stats = await Repository(_tenant).DescribeDataSourceAsync(Connector, null, To.AddHours(-9));
+
+        stats.Should().Be(new SleepSessionStats(2, 1, To.AddHours(-8), From.AddHours(-8)));
+        (await Repository(_tenant).DescribeDataSourceAsync(Connector, To, To)).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task DeleteAndAllowReimportOfADataSource_TouchOnlyTheConnectorsSessions()
+    {
+        AddNeighbours();
+        AddSession(_tenant, "live", From, dataSource: Connector);
+        AddSession(_tenant, "other-tombstone", From, deletedAt: From, deletedByUser: true);
+        AddSession(_otherTenant, "other-tenant-connector", From, dataSource: Connector);
+        AddSession(_otherTenant, "other-tenant-tombstone", From, deletedAt: From, deletedByUser: true, dataSource: Connector);
+        var owner = new TestAuditActor { SubjectId = Guid.CreateVersion7() };
+        var scope = $"data_source={Connector}";
+
+        (await Repository(_tenant).DeleteDataSourceAsync(Connector, owner, scope)).Should().Be(1);
+
+        Sessions(_tenant).Where(s => s.Deleted).Should().BeEquivalentTo(
+            [("live", true, true), ("other-tombstone", true, true)]);
+        Sessions(_otherTenant).Should().Contain(("other-tenant-connector", false, false));
+
+        (await Repository(_tenant).AllowDataSourceReimportAsync(Connector, owner, scope)).Should().Be(1);
+
+        Sessions(_tenant).Where(s => s.Deleted).Should().BeEquivalentTo(
+            [("live", true, false), ("other-tombstone", true, true)]);
         Sessions(_otherTenant).Should().Contain(("other-tenant-tombstone", true, true));
     }
 }

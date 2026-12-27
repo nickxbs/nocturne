@@ -29,6 +29,8 @@ export const cardVariants = tv({
       sm: "p-4",
       // A panel split into ruled cells that carry their own padding, e.g. a row of figures.
       flush: "gap-0 overflow-hidden py-0",
+      // A section of a report that has to fit one printed page: default on screen, tighter on paper.
+      compactPrint: "print:gap-1.5 print:py-2",
     },
     // A card that is itself a link, wrapped in an <a>.
     interactive: {
@@ -142,19 +144,19 @@ export type CardContentVariant = VariantProps<typeof cardContentVariants>["varia
 export type CardContentSize = VariantProps<typeof cardContentVariants>["size"];
 
 export {
-	Root,
-	Content,
-	Description,
-	Footer,
-	Header,
-	Title,
-	Action,
-	//
-	Root as Card,
-	Content as CardContent,
-	Description as CardDescription,
-	Footer as CardFooter,
-	Header as CardHeader,
-	Title as CardTitle,
-	Action as CardAction,
+  Root,
+  Content,
+  Description,
+  Footer,
+  Header,
+  Title,
+  Action,
+  //
+  Root as Card,
+  Content as CardContent,
+  Description as CardDescription,
+  Footer as CardFooter,
+  Header as CardHeader,
+  Title as CardTitle,
+  Action as CardAction,
 };

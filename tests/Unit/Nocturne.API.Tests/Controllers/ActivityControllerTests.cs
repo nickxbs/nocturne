@@ -132,7 +132,7 @@ public class ActivityControllerTests
         result.Should().NotBeNull();
         result.Result.Should().BeOfType<OkObjectResult>();
         var okResult = result.Result as OkObjectResult;
-        var activities = okResult!.Value as List<Activity>;
+        var activities = okResult!.Value as IReadOnlyList<Activity>;
         activities.Should().BeEmpty();
     }
 
@@ -342,10 +342,11 @@ public class ActivityControllerTests
             .Setup(x =>
                 x.CreateActivitiesAsync(
                     It.IsAny<IEnumerable<Activity>>(),
+                    It.IsAny<WriteOrigin>(),
                     It.IsAny<CancellationToken>()
                 )
             )
-            .ReturnsAsync(new List<Activity> { createdActivity });
+            .ReturnsAsync(new BulkWrite<Activity>(new List<Activity> { createdActivity }, 0));
 
         // Act
         var result = await _controller.CreateActivities(jsonElement, CancellationToken.None);
@@ -354,7 +355,7 @@ public class ActivityControllerTests
         result.Should().NotBeNull();
         result.Result.Should().BeOfType<OkObjectResult>();
         var okResult = result.Result as OkObjectResult;
-        var returnedActivities = okResult!.Value as List<Activity>;
+        var returnedActivities = okResult!.Value as IReadOnlyList<Activity>;
         returnedActivities.Should().ContainSingle();
         returnedActivities![0].Should().BeEquivalentTo(createdActivity);
     }
@@ -377,7 +378,7 @@ public class ActivityControllerTests
         var objectResult = result.Result.Should().BeOfType<ScopeForbiddenResult>().Subject;
         objectResult.StatusCode.Should().Be(StatusCodes.Status403Forbidden);
         _mockActivityService.Verify(
-            x => x.CreateActivitiesAsync(It.IsAny<IEnumerable<Activity>>(), It.IsAny<CancellationToken>()),
+            x => x.CreateActivitiesAsync(It.IsAny<IEnumerable<Activity>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()),
             Times.Never);
     }
 
@@ -389,8 +390,8 @@ public class ActivityControllerTests
             .Setup(d => d.RequiredWriteScope(It.IsAny<Activity>()))
             .Returns(Scope.SleepReadWrite);
         _mockActivityService
-            .Setup(x => x.CreateActivitiesAsync(It.IsAny<IEnumerable<Activity>>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new List<Activity> { new() { Id = "s1", Type = "sleep" } });
+            .Setup(x => x.CreateActivitiesAsync(It.IsAny<IEnumerable<Activity>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new BulkWrite<Activity>([new() { Id = "s1", Type = "sleep" }], 0));
 
         var jsonElement = JsonSerializer.SerializeToElement(
             new Activity { Type = "sleep", Duration = 480 });
@@ -399,7 +400,7 @@ public class ActivityControllerTests
 
         result.Result.Should().BeOfType<OkObjectResult>();
         _mockActivityService.Verify(
-            x => x.CreateActivitiesAsync(It.IsAny<IEnumerable<Activity>>(), It.IsAny<CancellationToken>()),
+            x => x.CreateActivitiesAsync(It.IsAny<IEnumerable<Activity>>(), WriteOrigin.Live, It.IsAny<CancellationToken>()),
             Times.Once);
     }
 
@@ -423,7 +424,7 @@ public class ActivityControllerTests
         var objectResult = result.Result.Should().BeOfType<ScopeForbiddenResult>().Subject;
         objectResult.StatusCode.Should().Be(StatusCodes.Status403Forbidden);
         _mockActivityService.Verify(
-            x => x.UpdateActivityAsync(It.IsAny<string>(), It.IsAny<Activity>(), It.IsAny<CancellationToken>()),
+            x => x.UpdateActivityAsync(It.IsAny<string>(), It.IsAny<Activity>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()),
             Times.Never);
     }
 
@@ -473,10 +474,11 @@ public class ActivityControllerTests
             .Setup(x =>
                 x.CreateActivitiesAsync(
                     It.IsAny<IEnumerable<Activity>>(),
+                    It.IsAny<WriteOrigin>(),
                     It.IsAny<CancellationToken>()
                 )
             )
-            .ReturnsAsync(createdActivities);
+            .ReturnsAsync(new BulkWrite<Activity>(createdActivities, 0));
 
         // Act
         var result = await _controller.CreateActivities(jsonElement, CancellationToken.None);
@@ -485,7 +487,7 @@ public class ActivityControllerTests
         result.Should().NotBeNull();
         result.Result.Should().BeOfType<OkObjectResult>();
         var okResult = result.Result as OkObjectResult;
-        var returnedActivities = okResult!.Value as List<Activity>;
+        var returnedActivities = okResult!.Value as IReadOnlyList<Activity>;
         returnedActivities.Should().HaveCount(2);
         returnedActivities.Should().BeEquivalentTo(createdActivities);
     }
@@ -526,7 +528,7 @@ public class ActivityControllerTests
 
         _mockActivityService
             .Setup(x =>
-                x.UpdateActivityAsync(activityId, inputActivity, It.IsAny<CancellationToken>())
+                x.UpdateActivityAsync(activityId, inputActivity, WriteOrigin.Live, It.IsAny<CancellationToken>())
             )
             .ReturnsAsync(updatedActivity);
 
@@ -566,7 +568,7 @@ public class ActivityControllerTests
         const string activityId = "507f1f77bcf86cd799439011";
         var stored = new Activity { Id = activityId, Type = "Exercise", Duration = 45 };
         _mockActivityService
-            .Setup(x => x.UpdateActivityAsync(activityId, It.IsAny<Activity>(), It.IsAny<CancellationToken>()))
+            .Setup(x => x.UpdateActivityAsync(activityId, It.IsAny<Activity>(), WriteOrigin.Live, It.IsAny<CancellationToken>()))
             .ReturnsAsync(stored);
 
         var result = await _controller.SaveActivities(
@@ -576,10 +578,10 @@ public class ActivityControllerTests
         result.Result.Should().BeOfType<OkObjectResult>().Which.Value.Should().BeSameAs(stored);
         _mockActivityService.Verify(
             x => x.UpdateActivityAsync(
-                activityId, It.Is<Activity>(a => a.Duration == 45), It.IsAny<CancellationToken>()),
+                activityId, It.Is<Activity>(a => a.Duration == 45), WriteOrigin.Live, It.IsAny<CancellationToken>()),
             Times.Once);
         _mockActivityService.Verify(
-            x => x.CreateActivitiesAsync(It.IsAny<IEnumerable<Activity>>(), It.IsAny<CancellationToken>()),
+            x => x.CreateActivitiesAsync(It.IsAny<IEnumerable<Activity>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()),
             Times.Never);
     }
 
@@ -626,7 +628,7 @@ public class ActivityControllerTests
         _mockActivityService.Verify(
             x => x.GetStoredActivitiesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
         _mockActivityService.Verify(
-            x => x.UpdateActivityAsync(It.IsAny<string>(), It.IsAny<Activity>(), It.IsAny<CancellationToken>()),
+            x => x.UpdateActivityAsync(It.IsAny<string>(), It.IsAny<Activity>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()),
             Times.Never);
     }
 
@@ -634,7 +636,7 @@ public class ActivityControllerTests
     public async Task SaveActivities_WhenTheStoreKeepsNothing_LeavesItToTheExceptionHandler()
     {
         _mockActivityService
-            .Setup(x => x.CreateActivitiesAsync(It.IsAny<IEnumerable<Activity>>(), It.IsAny<CancellationToken>()))
+            .Setup(x => x.CreateActivitiesAsync(It.IsAny<IEnumerable<Activity>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([]);
 
         var save = () => _controller.SaveActivities(
@@ -649,7 +651,7 @@ public class ActivityControllerTests
     public async Task SaveActivities_WhenTheServiceThrows_LeavesItToTheExceptionHandler()
     {
         _mockActivityService
-            .Setup(x => x.CreateActivitiesAsync(It.IsAny<IEnumerable<Activity>>(), It.IsAny<CancellationToken>()))
+            .Setup(x => x.CreateActivitiesAsync(It.IsAny<IEnumerable<Activity>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("store down"));
 
         var save = () => _controller.SaveActivities(
@@ -674,7 +676,7 @@ public class ActivityControllerTests
 
         await save.Should().ThrowAsync<RecreationBlockedException>();
         _mockActivityService.Verify(
-            x => x.CreateActivitiesAsync(It.IsAny<IEnumerable<Activity>>(), It.IsAny<CancellationToken>()),
+            x => x.CreateActivitiesAsync(It.IsAny<IEnumerable<Activity>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()),
             Times.Never);
     }
 
@@ -692,7 +694,7 @@ public class ActivityControllerTests
 
         await update.Should().ThrowAsync<RecreationBlockedException>();
         _mockActivityService.Verify(
-            x => x.CreateActivitiesAsync(It.IsAny<IEnumerable<Activity>>(), It.IsAny<CancellationToken>()),
+            x => x.CreateActivitiesAsync(It.IsAny<IEnumerable<Activity>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()),
             Times.Never);
     }
 
@@ -728,18 +730,18 @@ public class ActivityControllerTests
         result.Result.Should().BeOfType<ScopeForbiddenResult>()
             .Which.StatusCode.Should().Be(StatusCodes.Status403Forbidden);
         _mockActivityService.Verify(
-            x => x.UpdateActivityAsync(It.IsAny<string>(), It.IsAny<Activity>(), It.IsAny<CancellationToken>()),
+            x => x.UpdateActivityAsync(It.IsAny<string>(), It.IsAny<Activity>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()),
             Times.Never);
     }
 
     private void CreateEchoesInput()
     {
         _mockActivityService
-            .Setup(x => x.UpdateActivityAsync(It.IsAny<string>(), It.IsAny<Activity>(), It.IsAny<CancellationToken>()))
+            .Setup(x => x.UpdateActivityAsync(It.IsAny<string>(), It.IsAny<Activity>(), WriteOrigin.Live, It.IsAny<CancellationToken>()))
             .ReturnsAsync((Activity?)null);
         _mockActivityService
-            .Setup(x => x.CreateActivitiesAsync(It.IsAny<IEnumerable<Activity>>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((IEnumerable<Activity> a, CancellationToken _) => a.ToList());
+            .Setup(x => x.CreateActivitiesAsync(It.IsAny<IEnumerable<Activity>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IEnumerable<Activity> a, WriteOrigin _, CancellationToken _) => new BulkWrite<Activity>(a.ToList(), 0));
     }
 
     [Fact]
@@ -764,7 +766,7 @@ public class ActivityControllerTests
         var activityId = "507f1f77bcf86cd799439011";
 
         _mockActivityService
-            .Setup(x => x.DeleteActivityAsync(activityId, It.IsAny<CancellationToken>()))
+            .Setup(x => x.DeleteActivityAsync(activityId, WriteOrigin.Live, It.IsAny<CancellationToken>()))
             .ReturnsAsync(deleted);
 
         var result = await _controller.DeleteActivity(activityId, CancellationToken.None);
@@ -809,6 +811,7 @@ public class ActivityControllerTests
             .Setup(x =>
                 x.CreateActivitiesAsync(
                     It.IsAny<IEnumerable<Activity>>(),
+                    It.IsAny<WriteOrigin>(),
                     It.IsAny<CancellationToken>()
                 )
             )

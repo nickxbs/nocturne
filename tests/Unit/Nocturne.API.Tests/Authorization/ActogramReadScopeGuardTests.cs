@@ -2,7 +2,6 @@ using System.Reflection;
 using FluentAssertions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Nocturne.API.Attributes;
 using Nocturne.API.Authorization;
@@ -24,6 +23,7 @@ public class ActogramReadScopeGuardTests
         HeartRates = [new HeartRatePointDto { Time = 1700000000000, Bpm = 64 }],
         StepCounts = [new StepBubbleDto { Time = 1700000000000, Steps = 900 }],
         StepDayTotals = new() { ["2023-11-14"] = 900 },
+        DaysWithUntimedSteps = ["2023-11-14"],
         SleepSpans = [new ActogramSleepSpan { StartMills = 1, EndMills = 2, State = "deep" }],
         HeartRateSummary = new ActogramHeartRateSummary
         {
@@ -49,6 +49,7 @@ public class ActogramReadScopeGuardTests
         data.HeartRates.Should().BeEmpty();
         data.StepCounts.Should().BeEmpty();
         data.StepDayTotals.Should().BeEmpty();
+        data.DaysWithUntimedSteps.Should().BeEmpty();
         data.SleepSpans.Should().BeEmpty();
     }
 
@@ -59,7 +60,9 @@ public class ActogramReadScopeGuardTests
 
         data.StepCounts.Should().HaveCount(1);
         data.StepDayTotals.Should().ContainKey("2023-11-14");
+        data.DaysWithUntimedSteps.Should().Equal("2023-11-14");
         data.Glucose.Should().BeEmpty();
+        data.GlucoseMax.Should().BeNull("the highest reading is a reading");
         data.HeartRates.Should().BeEmpty();
         data.SleepSpans.Should().BeEmpty();
     }
@@ -71,6 +74,7 @@ public class ActogramReadScopeGuardTests
 
         data.HeartRates.Should().HaveCount(1);
         data.Glucose.Should().BeEmpty();
+        data.GlucoseMax.Should().BeNull("the highest reading is a reading");
         data.StepCounts.Should().BeEmpty();
         data.SleepSpans.Should().BeEmpty();
     }
@@ -134,6 +138,7 @@ public class ActogramReadScopeGuardTests
         var data = ActogramReadScopeGuard.Redact(OneRecordPerCategory(), Granted());
 
         data.Glucose.Should().BeEmpty();
+        data.GlucoseMax.Should().BeNull("the highest reading is a reading");
         data.HeartRates.Should().BeEmpty();
         data.StepCounts.Should().BeEmpty();
         data.SleepSpans.Should().BeEmpty();
@@ -163,6 +168,7 @@ public class ActogramReadScopeGuardTests
 
         data.SleepSpans.Should().HaveCount(1);
         data.Glucose.Should().BeEmpty();
+        data.GlucoseMax.Should().BeNull("the highest reading is a reading");
     }
 
     /// <summary>
@@ -214,8 +220,7 @@ public class ActogramReadScopeGuardTests
         var httpContext = new DefaultHttpContext();
         httpContext.Items["GrantedScopes"] = Granted(Scope.StepCountRead);
 
-        var controller = new ActogramController(
-            service.Object, NullLogger<ActogramController>.Instance)
+        var controller = new ActogramController(service.Object)
         {
             ControllerContext = new ControllerContext { HttpContext = httpContext },
         };
@@ -226,6 +231,7 @@ public class ActogramReadScopeGuardTests
             .Which.Value.Should().BeOfType<ActogramReportData>().Subject;
         data.StepCounts.Should().HaveCount(1);
         data.Glucose.Should().BeEmpty();
+        data.GlucoseMax.Should().BeNull("the highest reading is a reading");
         data.HeartRates.Should().BeEmpty();
         data.SleepSpans.Should().BeEmpty();
     }

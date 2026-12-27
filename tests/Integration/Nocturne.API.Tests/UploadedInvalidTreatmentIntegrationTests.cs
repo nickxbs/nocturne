@@ -34,6 +34,35 @@ public class UploadedInvalidTreatmentIntegrationTests : ApiIntegrationTestBase
     public UploadedInvalidTreatmentIntegrationTests(ApiIntegrationTestFixture fixture, ITestOutputHelper output)
         : base(fixture, output) { }
 
+    public override async Task InitializeAsync()
+    {
+        await base.InitializeAsync();
+        await SetPrimaryBolusInsulinAsync();
+        await SetCarbSettingsAsync();
+    }
+
+    /// <summary>The carb ratio and absorption rate COB needs, in a profile that sets nothing else.</summary>
+    private async Task SetCarbSettingsAsync()
+    {
+        var response = await AuthenticatedClient.PostAsJsonAsync("/api/v1/profile", new JsonObject
+        {
+            ["defaultProfile"] = "Default",
+            ["startDate"] = "2024-01-01T00:00:00.000Z",
+            ["units"] = "mg/dl",
+            ["store"] = new JsonObject
+            {
+                ["Default"] = new JsonObject
+                {
+                    ["timezone"] = "UTC",
+                    ["units"] = "mg/dl",
+                    ["carbs_hr"] = 30,
+                    ["carbratio"] = new JsonArray(new JsonObject { ["time"] = "00:00", ["value"] = 10 }),
+                },
+            },
+        });
+        response.EnsureSuccessStatusCode();
+    }
+
     private static readonly string[] Kinds =
     [
         "Correction Bolus", "Meal Bolus", "Temp Basal", "Profile Switch", "Temporary Target",
@@ -261,6 +290,33 @@ public class UploadedInvalidTreatmentIntegrationTests : ApiIntegrationTestBase
         ShouldServeLive(await LiveAsync(client), eventType);
     }
 
+    /// <summary>The carbs of a preBolus meal are a treatment of their own, which goes with the meal.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_v1_preBolus_meal_with_isValid_false_leaves_no_carbs(bool stored)
+    {
+        var client = CreateAuthenticatedClient();
+        var meal = Treatment("Meal Bolus", NewId());
+        meal["preBolus"] = -5;
+        if (stored)
+        {
+            await UploadAsync(client, meal, v3: false);
+            (await LiveAsync(client)).Should().Match<Live>(l => l.Boluses == 1 && l.CarbIntakes == 1 && l.V1 == 2);
+        }
+
+        meal["isValid"] = false;
+        await UploadAsync(client, meal, v3: false);
+
+        (await LiveAsync(client)).Should().Be(Live.None);
+        (await HistoryAsync(client)).Should().HaveCount(2).And.OnlyContain(t => IsDeleted(t));
+
+        meal.Remove("isValid");
+        await UploadAsync(client, meal, v3: false);
+
+        (await LiveAsync(client)).Should().Match<Live>(l => l.Boluses == 1 && l.CarbIntakes == 1 && l.V1 == 2);
+    }
+
     /// <summary>
     /// Two records with the same event type, time, values and uploader share a synthetic id. AAPS sends
     /// <c>isValid: false</c> on a create only for a record it never uploaded, so an invalid upload under
@@ -393,6 +449,20 @@ public class UploadedInvalidTreatmentIntegrationTests : ApiIntegrationTestBase
         IsDeleted(JsonNode.Parse(await put.Content.ReadAsStringAsync())).Should().BeTrue();
         (await LiveAsync(client)).Should().Be(Live.None);
         (await HistoryAsync(client)).Should().Contain(t => IsDeleted(t));
+    }
+
+    [Theory]
+    [InlineData("isValid$eq=false")]
+    [InlineData("filter={\"isValid\":false}")]
+    public async Task A_v3_search_naming_isValid_lists_no_treatment_stored_deleted(string named)
+    {
+        var client = CreateAuthenticatedClient();
+        await UploadAsync(client, Treatment("Correction Bolus", NewId(), isValid: false), v3: false);
+        (await GetAsync(client, "/api/v1/treatments?find[isValid]=false&count=100")).AsArray().Should().ContainSingle();
+
+        var search = await GetAsync(client, $"/api/v3/treatments?{named}&limit=100");
+
+        search["result"]!.AsArray().Should().BeEmpty();
     }
 
     [Theory]

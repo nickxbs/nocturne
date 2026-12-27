@@ -5,7 +5,7 @@
   import Check from "@lucide/svelte/icons/check";
   import AlertTriangle from "@lucide/svelte/icons/triangle-alert";
   import UserPlus from "@lucide/svelte/icons/user-plus";
-  import { Artwork } from "water-ui";
+  import RevealArtwork from "#lib/components/shared/RevealArtwork.svelte";
   import { fingerprintArtwork } from "#lib/watercolour-icons.js";
   import {
     startRegistration,
@@ -18,16 +18,16 @@
     getInviteInfo,
     acceptInvite,
   } from "#lib/api/generated/memberInvites.generated.remote.js";
-  import {
-    inviteOptions,
-    inviteComplete,
-  } from "#lib/api/generated/passkeys.generated.remote.js";
-  import {
-    getOidcProviders,
-    setAuthCookies,
-  } from "#routes/(unauthenticated)/auth/auth.remote.js";
+  import { inviteOptions, inviteComplete } from "#lib/api/generated/passkeys.generated.remote.js";
+  import { getOidcProviders } from "#routes/(unauthenticated)/auth/auth.remote.js";
+  import { validateSession } from "#lib/components/auth/sign-in-result.js";
+  import { inviteRetryMessage } from "#lib/components/auth/redeem-retry.svelte.js";
+  import RetryLinkButton from "#lib/components/auth/RetryLinkButton.svelte";
   import RecoveryCodes from "#lib/components/auth/RecoveryCodes.svelte";
   import OidcProviderButtons from "#lib/components/auth/OidcProviderButtons.svelte";
+  import { choiceKey, choiceSignInAddress } from "#lib/components/auth/provider-choice.js";
+  import { hardNavigate } from "#lib/navigation/hard-navigate.js";
+  import type { OidcProviderInfo } from "@nocturne/api-client";
   import PasskeyRegistrationForm from "#lib/components/auth/PasskeyRegistrationForm.svelte";
   import InviteSummary from "#lib/components/members/InviteSummary.svelte";
   import {
@@ -35,6 +35,7 @@
     parseCeremonyOptions,
   } from "#lib/components/auth/passkey-errors.js";
   import { FormError, describeSubmitError } from "#lib/forms/index.js";
+  import { signInFailedError } from "#lib/forms/submit-messages.svelte.js";
   import { retainQuery } from "#lib/api/retain-query.svelte.js";
   import { withWelcome } from "#lib/components/members/welcome.js";
 
@@ -61,8 +62,10 @@
   // An invite that can no longer be accepted comes back as an error carrying the reason, not as a
   // record with its validity flags set — the details of a spent invite aren't served to whoever
   // holds the link.
+  const retryReason = $derived(inviteRetryMessage(inviteInfoQuery?.error));
   const inviteError = $derived.by(() => {
     if (!token) return "No invite token provided. Check the link you were given.";
+    if (retryReason) return retryReason;
     if (inviteInfoQuery?.error)
       return describeSubmitError(
         inviteInfoQuery.error,
@@ -86,7 +89,10 @@
       acceptError = describeSubmitError(
         err,
         "We could not add you to this instance. Try again in a moment.",
-        { member_invite_own: "You made this invite, so you cannot accept it. Ask another member to invite you." }
+        {
+          member_invite_own:
+            "You made this invite, so you cannot accept it. Ask another member to invite you.",
+        }
       );
     } finally {
       isAccepting = false;
@@ -97,14 +103,10 @@
   let isRedirecting = $state(false);
   let selectedProvider = $state<string | null>(null);
 
-  function loginWithProvider(providerId: string) {
+  function loginWithProvider(provider: OidcProviderInfo) {
     isRedirecting = true;
-    selectedProvider = providerId;
-    const params = new URLSearchParams({
-      provider: providerId,
-      returnUrl: `/join?token=${encodeURIComponent(token)}`,
-    });
-    window.location.href = `/api/auth/oidc/login?${params.toString()}`;
+    selectedProvider = choiceKey(provider);
+    hardNavigate(choiceSignInAddress(provider, `/join?token=${encodeURIComponent(token)}`));
   }
 
   // ── Passkey registration ─────────────────────────────────────────
@@ -137,16 +139,14 @@
         challengeToken,
       });
 
-      if (result.accessToken) {
-        await setAuthCookies({
-          accessToken: result.accessToken,
-          refreshToken: result.refreshToken ?? undefined,
-          expiresIn: result.expiresIn ?? undefined,
-        });
+      const issuedCodes = result.recoveryCodes ?? [];
+      if ((await validateSession(result.accessToken, issuedCodes)) === "refused") {
+        passkeyError = signInFailedError();
+        return;
       }
 
       registrationComplete = true;
-      recoveryCodes = result.recoveryCodes ?? [];
+      recoveryCodes = issuedCodes;
     } catch (err) {
       console.error("Passkey registration from invite failed:", err);
       passkeyError = describePasskeyError(
@@ -182,15 +182,22 @@
   <Card.Root class="w-full max-w-md">
     {#if inviteError}
       <!-- Error state -->
-      <Card.Header class="space-y-1 text-center">
+      <Card.Header class="space-y-1 text-center" aria-live="polite">
         <div
           class="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-destructive/10"
         >
           <AlertTriangle class="h-6 w-6 text-destructive" />
         </div>
-        <Card.Title class="text-2xl font-bold">Invite unavailable</Card.Title>
+        <Card.Title class="text-2xl font-bold">
+          {retryReason ? "Could not open the invite" : "Invite unavailable"}
+        </Card.Title>
         <Card.Description>{inviteError}</Card.Description>
       </Card.Header>
+      {#if retryReason}
+        <Card.Content>
+          <RetryLinkButton query={inviteInfoQuery} class="w-full" size="lg" />
+        </Card.Content>
+      {/if}
     {:else if !inviteInfo}
       <!-- Loading state -->
       <Card.Header class="space-y-1 text-center">
@@ -211,8 +218,11 @@
         </div>
         <Card.Title class="text-2xl font-bold">You are in</Card.Title>
         <Card.Description>
-          We created your account and added you to
-          {inviteInfo.tenantName ?? "the site"}.
+          {#if inviteInfo.tenantName}
+            We created your account and added you to {inviteInfo.tenantName}.
+          {:else}
+            We created your account and added you to the site.
+          {/if}
         </Card.Description>
       </Card.Header>
 
@@ -233,15 +243,16 @@
         </div>
         <Card.Title class="text-2xl font-bold">You are already a member</Card.Title>
         <Card.Description>
-          You already have access to
-          <strong>{inviteInfo.tenantName ?? "this site"}</strong>.
+          {#if inviteInfo.tenantName}
+            You already have access to <strong>{inviteInfo.tenantName}</strong>.
+          {:else}
+            You already have access to this site.
+          {/if}
         </Card.Description>
       </Card.Header>
 
       <Card.Content>
-        <Button class="w-full" size="lg" onclick={() => goHome()}>
-          Continue to Nocturne
-        </Button>
+        <Button class="w-full" size="lg" onclick={() => goHome()}>Continue to Nocturne</Button>
       </Card.Content>
     {:else if isSignedIn}
       <!-- Signed in as someone who is not a member yet — just accept the invite -->
@@ -253,9 +264,7 @@
         </div>
         <Card.Title class="text-2xl font-bold">Accept invite</Card.Title>
         {#if viewer?.name}
-          <Card.Description>
-            You are signed in as <strong>{viewer.name}</strong>
-          </Card.Description>
+          <Card.Description>You are signed in as <strong>{viewer.name}</strong></Card.Description>
         {/if}
       </Card.Header>
 
@@ -266,12 +275,7 @@
           {#if inviteInfo.grantsAccess}
             <FormError issues={acceptError} focusOnShow />
 
-            <Button
-              class="w-full"
-              size="lg"
-              disabled={isAccepting}
-              onclick={handleAcceptInvite}
-            >
+            <Button class="w-full" size="lg" disabled={isAccepting} onclick={handleAcceptInvite}>
               {#if isAccepting}
                 <Loader2 class="mr-2 h-5 w-5 animate-spin" />
                 Joining...
@@ -286,7 +290,7 @@
     {:else}
       <!-- Not authenticated — show OIDC + passkey options -->
       <Card.Header class="space-y-1 text-center">
-        <Artwork
+        <RevealArtwork
           icon={fingerprintArtwork}
           palette="water"
           motion="auto"

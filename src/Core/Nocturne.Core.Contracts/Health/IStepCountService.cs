@@ -1,3 +1,4 @@
+using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Models;
 
 namespace Nocturne.Core.Contracts.Health;
@@ -8,12 +9,11 @@ namespace Nocturne.Core.Contracts.Health;
 public interface IStepCountService
 {
     /// <summary>
-    /// Get step count records with optional pagination, newest first
+    /// Get step count records with optional pagination, newest first. <paramref name="from"/> and
+    /// <paramref name="to"/> are inclusive bounds on the timestamp, or null for none. Each day shows one source
+    /// (<see cref="HealthSourceOrder"/>), here and in every other read of a period but
+    /// <see cref="GetStoredStepCountsAsync"/>.
     /// </summary>
-    /// <param name="count">Maximum number of records to return</param>
-    /// <param name="skip">Number of records to skip for pagination</param>
-    /// <param name="from">Inclusive lower bound on the timestamp, or <see langword="null"/> for none</param>
-    /// <param name="to">Inclusive upper bound on the timestamp, or <see langword="null"/> for none</param>
     Task<IEnumerable<StepCount>> GetStepCountsAsync(
         int count = 10,
         int skip = 0,
@@ -22,11 +22,29 @@ public interface IStepCountService
         CancellationToken cancellationToken = default
     );
 
-    /// <param name="from">Start of date range (inclusive)</param>
-    /// <param name="to">End of date range (exclusive)</param>
-    /// <param name="count">Maximum number of records to return; <see langword="null"/> for every record in the range</param>
-    /// <param name="skip">Number of records to skip for pagination</param>
-    /// <returns>Collection of step count records ordered by timestamp ascending</returns>
+    /// <summary><see cref="GetStepCountsAsync"/> with the records of every source, as uploaded: a sum over them can count a day twice.</summary>
+    Task<IEnumerable<StepCount>> GetStoredStepCountsAsync(
+        int count,
+        int skip,
+        DateTime? from,
+        DateTime? to,
+        CancellationToken cancellationToken = default
+    );
+
+    /// <summary><see cref="GetStepCountsByDateRangeAsync"/> with the records of every source, as <see cref="GetStoredStepCountsAsync"/>.</summary>
+    Task<IEnumerable<StepCount>> GetStoredStepCountsByDateRangeAsync(
+        DateTime from,
+        DateTime to,
+        int count,
+        int skip,
+        CancellationToken cancellationToken = default
+    );
+
+    /// <returns>
+    /// The step count records from <paramref name="from"/> (inclusive) to <paramref name="to"/>
+    /// (exclusive), ordered by timestamp ascending; every one of them when <paramref name="count"/> is
+    /// null.
+    /// </returns>
     Task<IEnumerable<StepCount>> GetStepCountsByDateRangeAsync(
         DateTime from,
         DateTime to,
@@ -36,12 +54,13 @@ public interface IStepCountService
     );
 
     /// <summary>
-    /// Returns the latest step count timestamp written by <paramref name="source"/> (a connector's
-    /// resume watermark), or <c>null</c> when that source has written none.
+    /// Returns the latest step count timestamp written by <paramref name="source"/> (a connector's resume
+    /// watermark), or <c>null</c> when that source has written none at or before
+    /// <paramref name="notAfter"/> (<see cref="DeviceClockSkew.LatestCredible"/>).
     /// </summary>
-    /// <param name="source">The data source to scope to.</param>
     Task<DateTime?> GetLatestTimestampAsync(
         string source,
+        DateTime notAfter,
         CancellationToken cancellationToken = default
     );
 
@@ -49,18 +68,19 @@ public interface IStepCountService
     Task<StepCount?> GetStepCountByIdAsync(string id, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Create new step count records with WebSocket broadcasting
+    /// Create new step count records with WebSocket broadcasting.
+    /// A <see cref="WriteOrigin.Backfill"/> create is not broadcast.
     /// </summary>
     /// <returns>Created records with assigned IDs</returns>
     Task<IEnumerable<StepCount>> CreateStepCountsAsync(
         IEnumerable<StepCount> stepCounts,
+        WriteOrigin origin,
         CancellationToken cancellationToken = default
     );
 
     /// <summary>
     /// Update an existing step count record with WebSocket broadcasting
     /// </summary>
-    /// <param name="stepCount">Updated step count data</param>
     /// <returns>Updated record if successful, null otherwise</returns>
     Task<StepCount?> UpdateStepCountAsync(
         string id,
@@ -73,4 +93,11 @@ public interface IStepCountService
     /// </summary>
     /// <returns>True if deleted successfully, false otherwise</returns>
     Task<bool> DeleteStepCountAsync(string id, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Soft-deletes the live step counts of <paramref name="source"/> under <paramref name="ids"/>, which it deleted, as a
+    /// system delete, so a later sync may store them again.
+    /// </summary>
+    /// <returns>How many were deleted.</returns>
+    Task<int> WithdrawAsync(string source, IReadOnlyCollection<string> ids, CancellationToken cancellationToken = default);
 }

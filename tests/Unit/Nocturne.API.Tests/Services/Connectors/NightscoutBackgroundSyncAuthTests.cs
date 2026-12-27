@@ -10,7 +10,7 @@ using Nocturne.Connectors.Gluroo.Services;
 using Nocturne.Connectors.Nightscout.Configurations;
 using Nocturne.Connectors.Nightscout.Services;
 using Xunit;
-using Nocturne.Tests.Shared.Mocks;
+using Nocturne.Tests.Shared.Infrastructure;
 
 namespace Nocturne.API.Tests.Services.Connectors;
 
@@ -27,9 +27,9 @@ public class NightscoutBackgroundSyncAuthTests
             Mock.Of<ILogger<NightscoutConnectorService>>(),
             Mock.Of<IRetryDelayStrategy>(),
             new ConnectorRegistration<NightscoutConnectorConfiguration>(startupDefaults, "Nightscout"),
-            new NightscoutLookups(),
-            MockTenantAccessor.Create().Object,
-            publisher: null);
+            new RecordLookups(),
+            SettableTenantAccessor.Resolved(),
+            publisher: null, timeProvider: TimeProvider.System);
     }
 
     private static GlurooConnectorService CreateGlurooService(
@@ -43,9 +43,9 @@ public class NightscoutBackgroundSyncAuthTests
             Mock.Of<ILogger<GlurooConnectorService>>(),
             Mock.Of<IRetryDelayStrategy>(),
             new ConnectorRegistration<GlurooConnectorConfiguration>(startupDefaults, "Gluroo"),
-            new NightscoutLookups(),
-            MockTenantAccessor.Create().Object,
-            publisher: null);
+            new RecordLookups(),
+            SettableTenantAccessor.Resolved(),
+            publisher: null, timeProvider: TimeProvider.System);
     }
 
     private static HttpMessageHandler RespondOkJson(string json = "[]") =>

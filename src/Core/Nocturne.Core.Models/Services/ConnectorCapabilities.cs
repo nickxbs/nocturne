@@ -10,11 +10,25 @@ public class ConnectorCapabilities
     [JsonPropertyName("supportsHistoricalSync")]
     public bool SupportsHistoricalSync { get; set; }
 
-    [JsonPropertyName("maxHistoricalDays")]
-    public int? MaxHistoricalDays { get; set; }
+    [JsonPropertyName("historyReach")]
+    public ConnectorHistoryReach HistoryReach { get; set; } = ConnectorHistoryReach.Whole;
 
     [JsonPropertyName("supportsManualSync")]
     public bool SupportsManualSync { get; set; }
+
+    /// <summary>
+    /// Whether the connector asked its source for profiles, none ever came, and the site has no therapy
+    /// profile from anywhere else. Always false for a caller without connectors.read.
+    /// </summary>
+    [JsonPropertyName("noProfileCame")]
+    public bool NoProfileCame { get; set; }
+
+    /// <summary>
+    /// Whether an API secret saved on this connector can be adopted as a working api-secret
+    /// credential, which a handed-off session may not make.
+    /// </summary>
+    [JsonPropertyName("adoptsSecret")]
+    public bool AdoptsSecret { get; set; }
 
     /// <summary>
     /// When an API secret the caller saves on this connector stops working: the end of the caller's

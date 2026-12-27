@@ -26,6 +26,29 @@ public class EntryProjectionTests
     }
 
     [Fact]
+    public void FromSensorGlucose_ServesQualityAndSensorStatus()
+    {
+        var sg = CreateSensorGlucose();
+        sg.Quality = SensorGlucoseQuality.Valid;
+        sg.SensorStatus = "G7:info14";
+
+        var entry = EntryProjection.FromSensorGlucose(sg);
+
+        entry.Quality.Should().Be("Valid");
+        entry.SensorStatus.Should().Be("G7:info14");
+    }
+
+    [Fact]
+    public void FromSensorGlucose_WithoutQuality_ServesNeither()
+    {
+        var entry = EntryProjection.FromSensorGlucose(CreateSensorGlucose());
+
+        entry.Quality.Should().BeNull();
+        entry.SensorStatus.Should().BeNull();
+        entry.AdditionalProperties.Should().BeNullOrEmpty();
+    }
+
+    [Fact]
     public void FromSensorGlucose_UsesLegacyIdWhenPresent()
     {
         var sg = CreateSensorGlucose();
@@ -34,6 +57,22 @@ public class EntryProjectionTests
         var entry = EntryProjection.FromSensorGlucose(sg);
 
         entry.Id.Should().Be("abc123legacy");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("abc123legacy")]
+    public void EveryProjection_NamesTheStoredRecord(string? legacyId)
+    {
+        var sg = CreateSensorGlucose();
+        sg.LegacyId = legacyId;
+        var mg = CreateMeterGlucose();
+        mg.LegacyId = legacyId;
+
+        EntryProjection.FromSensorGlucose(sg).RecordId.Should().Be(TestId);
+        EntryProjection.FromMeterGlucose(mg).RecordId.Should().Be(TestId);
+        EntryProjection.FromCalibration(new Calibration { Id = TestId, LegacyId = legacyId, Timestamp = TestTimestamp })
+            .RecordId.Should().Be(TestId);
     }
 
     [Fact]

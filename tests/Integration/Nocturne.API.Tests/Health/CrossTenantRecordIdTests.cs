@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Nocturne.Core.Contracts.V4;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Nocturne.API.Services.Health;
@@ -34,7 +35,7 @@ public sealed class CrossTenantRecordIdTests(CrossTenantRecordIdFixture fixture)
     public async Task InitializeAsync()
     {
         await using var db = new NocturneDbContext(new DbContextOptionsBuilder<NocturneDbContext>()
-            .UseNpgsql(fixture.Database.SuperuserConnectionString).Options);
+            .UseNpgsql(fixture.SuperuserConnectionString).Options);
         foreach (var tenant in new[] { tenantA, tenantB })
             db.Tenants.Add(new TenantEntity
             {
@@ -55,8 +56,8 @@ public sealed class CrossTenantRecordIdTests(CrossTenantRecordIdFixture fixture)
     [MemberData(nameof(SharedIds))]
     public async Task Both_tenants_keep_a_heart_rate_with_the_same_id(string id)
     {
-        await HeartRates(tenantA).CreateHeartRatesAsync([new HeartRate { Id = id, Timestamp = timestamp, Bpm = 60 }]);
-        await HeartRates(tenantB).CreateHeartRatesAsync([new HeartRate { Id = id, Timestamp = timestamp, Bpm = 90 }]);
+        await HeartRates(tenantA).CreateHeartRatesAsync([new HeartRate { Id = id, Timestamp = timestamp, Bpm = 60 }], WriteOrigin.Live);
+        await HeartRates(tenantB).CreateHeartRatesAsync([new HeartRate { Id = id, Timestamp = timestamp, Bpm = 90 }], WriteOrigin.Live);
 
         Assert.Equal(60, (await Tenant(tenantA).HeartRates.SingleAsync()).Bpm);
         Assert.Equal(90, (await Tenant(tenantB).HeartRates.SingleAsync()).Bpm);
@@ -66,8 +67,8 @@ public sealed class CrossTenantRecordIdTests(CrossTenantRecordIdFixture fixture)
     [MemberData(nameof(SharedIds))]
     public async Task Both_tenants_keep_a_step_count_with_the_same_id(string id)
     {
-        await StepCounts(tenantA).CreateStepCountsAsync([new StepCount { Id = id, Timestamp = timestamp, Metric = 100 }]);
-        await StepCounts(tenantB).CreateStepCountsAsync([new StepCount { Id = id, Timestamp = timestamp, Metric = 900 }]);
+        await StepCounts(tenantA).CreateStepCountsAsync([new StepCount { Id = id, Timestamp = timestamp, Metric = 100 }], WriteOrigin.Live);
+        await StepCounts(tenantB).CreateStepCountsAsync([new StepCount { Id = id, Timestamp = timestamp, Metric = 900 }], WriteOrigin.Live);
 
         Assert.Equal(100, (await Tenant(tenantA).StepCounts.SingleAsync()).Metric);
         Assert.Equal(900, (await Tenant(tenantB).StepCounts.SingleAsync()).Metric);
@@ -77,8 +78,8 @@ public sealed class CrossTenantRecordIdTests(CrossTenantRecordIdFixture fixture)
     [MemberData(nameof(SharedIds))]
     public async Task Both_tenants_keep_a_body_weight_with_the_same_id(string id)
     {
-        await BodyWeights(tenantA).CreateBodyWeightsAsync([new BodyWeight { Id = id, Mills = 1_756_713_600_000, WeightKg = 70m }]);
-        await BodyWeights(tenantB).CreateBodyWeightsAsync([new BodyWeight { Id = id, Mills = 1_756_713_600_000, WeightKg = 90m }]);
+        await BodyWeights(tenantA).CreateBodyWeightsAsync([new BodyWeight { Id = id, Mills = 1_756_713_600_000, WeightKg = 70m }], WriteOrigin.Live);
+        await BodyWeights(tenantB).CreateBodyWeightsAsync([new BodyWeight { Id = id, Mills = 1_756_713_600_000, WeightKg = 90m }], WriteOrigin.Live);
 
         Assert.Equal(70m, (await Tenant(tenantA).BodyWeights.SingleAsync()).WeightKg);
         Assert.Equal(90m, (await Tenant(tenantB).BodyWeights.SingleAsync()).WeightKg);
@@ -110,8 +111,8 @@ public sealed class CrossTenantRecordIdTests(CrossTenantRecordIdFixture fixture)
     [MemberData(nameof(SharedIds))]
     public async Task Both_tenants_keep_a_food_with_the_same_id(string id)
     {
-        await Foods(tenantA).CreateFoodAsync([new Food { Id = id, Name = "toast", Carbs = 15 }]);
-        await Foods(tenantB).CreateFoodAsync([new Food { Id = id, Name = "rice", Carbs = 45 }]);
+        await Foods(tenantA).CreateFoodAsync([new Food { Id = id, Name = "toast", Carbs = 15 }], WriteOrigin.Live);
+        await Foods(tenantB).CreateFoodAsync([new Food { Id = id, Name = "rice", Carbs = 45 }], WriteOrigin.Live);
 
         Assert.Equal("toast", (await Tenant(tenantA).Foods.SingleAsync()).Name);
         Assert.Equal("rice", (await Tenant(tenantB).Foods.SingleAsync()).Name);
@@ -126,7 +127,7 @@ public sealed class CrossTenantRecordIdTests(CrossTenantRecordIdFixture fixture)
             [
                 TemporaryTarget($"{id}:older", state, timestamp),
                 TemporaryTarget(id, state, timestamp.AddHours(1)),
-            ]);
+            ], WriteOrigin.Live);
 
         foreach (var (tenant, state) in new[] { (tenantA, "a"), (tenantB, "b") })
         {
@@ -142,8 +143,8 @@ public sealed class CrossTenantRecordIdTests(CrossTenantRecordIdFixture fixture)
     [MemberData(nameof(SharedIds))]
     public async Task Both_tenants_keep_a_sleep_session_and_its_stages_with_the_same_id(string id)
     {
-        await new SleepSessionRepository(Tenant(tenantA).AsFactory()).UpsertSessionAsync(Sleep(id, SleepStageType.Deep));
-        await new SleepSessionRepository(Tenant(tenantB).AsFactory()).UpsertSessionAsync(Sleep(id, SleepStageType.Rem));
+        await new SleepSessionRepository(Tenant(tenantA).AsFactory(), time: TimeProvider.System).UpsertSessionAsync(Sleep(id, SleepStageType.Deep));
+        await new SleepSessionRepository(Tenant(tenantB).AsFactory(), time: TimeProvider.System).UpsertSessionAsync(Sleep(id, SleepStageType.Rem));
 
         foreach (var (tenant, stage) in new[] { (tenantA, SleepStageType.Deep), (tenantB, SleepStageType.Rem) })
         {
@@ -157,11 +158,11 @@ public sealed class CrossTenantRecordIdTests(CrossTenantRecordIdFixture fixture)
     [MemberData(nameof(SharedIds))]
     public async Task A_resent_record_updates_the_row_it_was_stored_as(string id)
     {
-        await HeartRates(tenantB).CreateHeartRatesAsync([new HeartRate { Id = id, Timestamp = timestamp, Bpm = 90 }]);
-        await HeartRates(tenantA).CreateHeartRatesAsync([new HeartRate { Id = id, Timestamp = timestamp, Bpm = 60 }]);
+        await HeartRates(tenantB).CreateHeartRatesAsync([new HeartRate { Id = id, Timestamp = timestamp, Bpm = 90 }], WriteOrigin.Live);
+        await HeartRates(tenantA).CreateHeartRatesAsync([new HeartRate { Id = id, Timestamp = timestamp, Bpm = 60 }], WriteOrigin.Live);
         var stored = await HeartRateRow(tenantA);
 
-        await HeartRates(tenantA).CreateHeartRatesAsync([new HeartRate { Id = id, Timestamp = timestamp, Bpm = 72 }]);
+        await HeartRates(tenantA).CreateHeartRatesAsync([new HeartRate { Id = id, Timestamp = timestamp, Bpm = 72 }], WriteOrigin.Live);
 
         var resent = await HeartRateRow(tenantA);
         Assert.Equal(stored.Id, resent.Id);
@@ -206,19 +207,19 @@ public sealed class CrossTenantRecordIdTests(CrossTenantRecordIdFixture fixture)
     private FoodRepository Foods(Guid tenant) => new(Tenant(tenant).AsFactory(), NullLogger<FoodRepository>.Instance);
 
     private StateSpanRepository StateSpans(Guid tenant) => new(
-        Tenant(tenant).AsFactory(), Mock.Of<IDuplicateLinker>(), Mock.Of<IAuditContext>(),
+        Tenant(tenant).AsFactory(), Mock.Of<IDuplicateLinker>(), new TestAuditActor(),
         NullLogger<StateSpanRepository>.Instance);
 
     private BodyWeightService BodyWeights(Guid tenant) => new(
         new BodyWeightRepository(Tenant(tenant).AsFactory(), TimeProvider.System), Processing<BodyWeight>(), Mock.Of<ISignalRBroadcastService>());
 
     private HeartRateService HeartRates(Guid tenant) => new(
-        new HeartRateRepository(Tenant(tenant).AsFactory(), TimeProvider.System), Processing<HeartRate>(), Mock.Of<ISignalRBroadcastService>());
+        new HeartRateRepository(Tenant(tenant).AsFactory(), TimeProvider.System), Processing<HeartRate>(), Mock.Of<ISignalRBroadcastService>(), new NoHiddenSources());
 
     private StepCountService StepCounts(Guid tenant) => new(
-        new StepCountRepository(Tenant(tenant).AsFactory(), TimeProvider.System), Processing<StepCount>(), Mock.Of<ISignalRBroadcastService>());
+        new StepCountRepository(Tenant(tenant).AsFactory(), TimeProvider.System), Processing<StepCount>(), Mock.Of<ISignalRBroadcastService>(), new NoHiddenSources());
 
-    private NocturneDbContext Tenant(Guid tenant) => TestContexts.Context(fixture.Database.AppConnectionString, tenant);
+    private NocturneDbContext Tenant(Guid tenant) => TestContexts.Context(fixture.AppConnectionString, tenant);
 
     private static IDocumentProcessingService Processing<T>() where T : class, IProcessableDocument
     {
@@ -228,12 +229,4 @@ public sealed class CrossTenantRecordIdTests(CrossTenantRecordIdFixture fixture)
     }
 }
 
-public sealed class CrossTenantRecordIdFixture : IAsyncLifetime
-{
-    public TestDatabase Database { get; private set; } = null!;
-
-    public async Task InitializeAsync() =>
-        Database = await SharedPostgres.CreateMigratedDatabaseAsync("cross_tenant_ids");
-
-    public Task DisposeAsync() => Task.CompletedTask;
-}
+public sealed class CrossTenantRecordIdFixture() : MigratedDatabase("cross_tenant_ids");

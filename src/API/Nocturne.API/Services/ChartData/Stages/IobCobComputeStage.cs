@@ -1,13 +1,12 @@
 using System.Security.Cryptography;
 using System.Text;
-using Microsoft.Extensions.Logging;
 using Nocturne.Core.Clinical.Treatments;
-using Nocturne.Core.Contracts.Analytics;
+using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Contracts.Profiles.Resolvers;
 using Nocturne.Core.Contracts.Treatments;
-using Nocturne.Core.Contracts.V4.Repositories;
 using Nocturne.API.Services.Caching;
 using Nocturne.Core.Models;
+using Nocturne.Core.Models.Basal;
 using Nocturne.Core.Models.V4;
 
 namespace Nocturne.API.Services.ChartData.Stages;
@@ -18,23 +17,24 @@ namespace Nocturne.API.Services.ChartData.Stages;
 /// <remarks>
 /// <para>
 /// The series itself, and its preference for device-reported values, is <see cref="IobCobSeries"/>.
+/// The scheduled basal its net basal IOB is read against comes from <see cref="IBasalSegmentService"/>,
+/// as live IOB's does.
 /// </para>
 /// <para>
 /// Results are cached in the local tier of <see cref="ITenantCache"/> for one minute. The cache
 /// key is a 64-bit SHA-256 prefix of every input the series depends on (treatments, temp basals,
-/// APS snapshots, overrides and the contents of every therapy segment) combined with the rounded time
-/// boundaries and interval.
+/// APS snapshots, overrides, the scheduled basal and the contents of every therapy segment) combined
+/// with the rounded time boundaries and interval.
 /// </para>
 /// <para>
 /// Basal series construction is delegated to <see cref="IBasalSeriesBuilder"/>, which uses
 /// v4 <see cref="TempBasal"/> records as the source of truth and fills any gaps with
 /// <see cref="ScheduledBasal"/> at its exact boundaries. When no TempBasal records
-/// exist the entire series is inferred from it. The y-axis maximum is clamped to at least
-/// 2.5× the default basal rate so the chart always shows meaningful scale.
+/// exist the entire series is inferred from it. The y-axis maximum is <see cref="BasalAxis.MaxRate"/>.
 /// </para>
 /// <para>
-/// The IOB axis maximum is at least 3 U and the COB maximum at least 30 g, so the chart axes are
-/// never collapsed to near-zero. The IOB axis minimum is the lowest IOB, and never above 0.
+/// The IOB and COB axis maximums are the highest values in the series, and the IOB minimum the lowest,
+/// never above 0. The chart pads them.
 /// </para>
 /// </remarks>
 /// <seealso cref="IChartDataStage"/>
@@ -44,7 +44,9 @@ internal sealed class IobCobComputeStage(
     ICobCalculator cobCalculator,
     IBasalSeriesBuilder basalSeriesBuilder,
     ITherapyTimelineResolver therapyTimelineResolver,
+    IBasalSegmentService basalSegments,
     ITenantCache cache,
+    ICategoryReadContext readContext,
     ILogger<IobCobComputeStage> logger
 ) : IChartDataStage
 {
@@ -58,28 +60,24 @@ internal sealed class IobCobComputeStage(
         var startTime = context.StartTime;
         var endTime = context.EndTime;
         var intervalMinutes = context.IntervalMinutes;
-        var defaultBasalRate = context.DefaultBasalRate;
 
-        var timeline = await therapyTimelineResolver.BuildAsync(
-            context.SeriesWindow.TherapyStart, context.SeriesWindow.TimelineEnd, ct: cancellationToken);
+        var window = context.SeriesWindow;
+        var timeline = await therapyTimelineResolver.BuildAsync(window.TherapyStart, window.TimelineEnd, ct: cancellationToken);
+        var schedule = await basalSegments.GetSegmentsAsync(window.TherapyStart, window.ScheduleEnd, cancellationToken)
+            .ToListAsync(cancellationToken);
 
-        var (iobSeries, cobSeries, minIob, maxIob, maxCob) = BuildIobCobSeries(
+        var (iobSeries, cobSeries, minIob, maxIob, maxCob, cobMissingSettings, iobMissingSettings) = BuildIobCobSeries(
             bolusList, carbIntakeList, startTime, endTime, context.NowMills, intervalMinutes,
-            tempBasalList, timeline, context.Overrides, context.ApsSnapshotList, context.PumpIobPointList, cancellationToken
+            tempBasalList, context.Suspensions, timeline, schedule, context.Overrides, context.ApsSnapshotList, context.PumpIobPointList, cancellationToken
         );
 
         var basalSeries = await basalSeriesBuilder.BuildAsync(
             context.DisplayTempBasals.ToList(),
             startTime,
             endTime,
-            defaultBasalRate,
             context.Overrides,
+            readContext.HistoryVisibleFrom(context.NowMills),
             cancellationToken
-        );
-
-        var maxBasalRate = Math.Max(
-            defaultBasalRate * 2.5,
-            basalSeries.Any() ? basalSeries.Max(b => b.Rate) : defaultBasalRate
         );
 
         return context with
@@ -87,10 +85,12 @@ internal sealed class IobCobComputeStage(
             IobSeries = iobSeries,
             CobSeries = cobSeries,
             MinIob = minIob,
-            MaxIob = Math.Max(3, maxIob),
-            MaxCob = Math.Max(30, maxCob),
+            MaxIob = maxIob,
+            MaxCob = maxCob,
+            CobMissingSettings = cobMissingSettings,
+            IobMissingSettings = iobMissingSettings,
             BasalSeries = basalSeries,
-            MaxBasalRate = maxBasalRate,
+            MaxBasalRate = BasalAxis.MaxRate(basalSeries),
         };
     }
 
@@ -99,7 +99,9 @@ internal sealed class IobCobComputeStage(
         List<TimeSeriesPoint> cobSeries,
         double minIob,
         double maxIob,
-        double maxCob
+        double maxCob,
+        IReadOnlyList<MissingTherapySetting>? cobMissingSettings,
+        IReadOnlyList<MissingTherapySetting>? iobMissingSettings
     ) BuildIobCobSeries(
         List<Bolus> boluses,
         List<CarbIntake> carbIntakes,
@@ -108,7 +110,9 @@ internal sealed class IobCobComputeStage(
         long nowMills,
         int intervalMinutes,
         List<TempBasal>? tempBasals,
+        PumpSuspensions suspensions,
         TherapyTimeline timeline,
+        IReadOnlyList<BasalSegment> schedule,
         IReadOnlyList<ScaleFactorInterval> overrides,
         IReadOnlyList<ApsIobCobPoint>? apsSnapshots = null,
         IReadOnlyList<PumpIobPoint>? pumpIobPoints = null,
@@ -116,7 +120,7 @@ internal sealed class IobCobComputeStage(
     )
     {
         var cacheKey = GenerateIobCobCacheKey(
-            boluses, carbIntakes, startTime, endTime, nowMills, intervalMinutes, timeline, overrides, tempBasals, apsSnapshots, pumpIobPoints);
+            boluses, carbIntakes, startTime, endTime, nowMills, intervalMinutes, timeline, schedule, overrides, tempBasals, suspensions, apsSnapshots, pumpIobPoints);
 
         if (
             cache.TryGetLocal(
@@ -126,7 +130,9 @@ internal sealed class IobCobComputeStage(
                     List<TimeSeriesPoint> cob,
                     double minIob,
                     double maxIob,
-                    double maxCob
+                    double maxCob,
+                    IReadOnlyList<MissingTherapySetting>? cobMissingSettings,
+                    IReadOnlyList<MissingTherapySetting>? iobMissingSettings
                 ) cached
             )
         )
@@ -142,29 +148,40 @@ internal sealed class IobCobComputeStage(
         );
 
         var ticks = IobCobSeries.Build(
-            iobCalculator, cobCalculator, boluses, carbIntakes, tempBasals, timeline,
-            new ScheduledBasal(timeline.BasalSegments(), overrides),
+            iobCalculator, cobCalculator, boluses, carbIntakes, tempBasals, suspensions, timeline,
+            new ScheduledBasal(schedule, overrides),
             DeviceReadings.Of(apsSnapshots, pumpIobPoints),
-            startTime, endTime, nowMills, intervalMinutes * 60 * 1000L, ct: ct);
+            startTime, endTime, nowMills, intervalMinutes * 60 * 1000L, ct,
+            readContext.HistoryVisibleFrom(nowMills));
 
         var iobSeries = new List<TimeSeriesPoint>(ticks.Count);
         var cobSeries = new List<TimeSeriesPoint>(ticks.Count);
         double minIob = 0,
             maxIob = 0,
             maxCob = 0;
+        var missing = new SortedSet<MissingTherapySetting>();
         foreach (var tick in ticks)
         {
-            iobSeries.Add(new TimeSeriesPoint { Timestamp = tick.Mills, Value = tick.Iob });
+            iobSeries.Add(new TimeSeriesPoint
+            {
+                Timestamp = tick.Mills,
+                Value = tick.Iob,
+                ExtendedBolusCountedWhole = tick.ExtendedBolusCountedWhole,
+            });
             cobSeries.Add(new TimeSeriesPoint { Timestamp = tick.Mills, Value = tick.Cob });
+            missing.UnionWith(tick.CobMissingSettings ?? []);
             if (tick.Iob > maxIob)
-                maxIob = tick.Iob;
+                maxIob = tick.Iob.Value;
             if (tick.Iob < minIob)
-                minIob = tick.Iob;
+                minIob = tick.Iob.Value;
             if (tick.Cob > maxCob)
-                maxCob = tick.Cob;
+                maxCob = tick.Cob.Value;
         }
 
-        var result = (iobSeries, cobSeries, minIob, maxIob, maxCob);
+        IReadOnlyList<MissingTherapySetting>? cobMissingSettings = missing.Count > 0 ? [.. missing] : null;
+        IReadOnlyList<MissingTherapySetting>? iobMissingSettings =
+            ticks.Any(tick => tick is { Iob: null, IobNeedsHiddenHistory: false }) ? [MissingTherapySetting.InsulinActionTime] : null;
+        var result = (iobSeries, cobSeries, minIob, maxIob, maxCob, cobMissingSettings, iobMissingSettings);
         cache.SetLocal(cacheKey, result, IobCobCacheExpiration);
 
         return result;
@@ -175,9 +192,10 @@ internal sealed class IobCobComputeStage(
     /// series depends on and the rounded time range.
     /// </summary>
     /// <remarks>
-    /// The therapy part covers each segment's whole snapshot and the boundaries between segments,
-    /// not the values at the ticks: the calculation also reads the snapshot between ticks, e.g. DIA
-    /// at the window end and the scheduled basal rate under every chunk of a temp basal.
+    /// The therapy part covers each segment's whole snapshot, the boundaries between segments and
+    /// every scheduled basal segment, not the values at the ticks: the calculation also reads them
+    /// between ticks, e.g. the longest DIA over the window and the scheduled basal rate under every chunk of a
+    /// temp basal.
     /// </remarks>
     private static string GenerateIobCobCacheKey(
         List<Bolus> boluses,
@@ -187,8 +205,10 @@ internal sealed class IobCobComputeStage(
         long nowMills,
         int intervalMinutes,
         TherapyTimeline timeline,
+        IReadOnlyList<BasalSegment> schedule,
         IReadOnlyList<ScaleFactorInterval> overrides,
-        List<TempBasal>? tempBasals = null,
+        List<TempBasal>? tempBasals,
+        PumpSuspensions suspensions,
         IReadOnlyList<ApsIobCobPoint>? apsSnapshots = null,
         IReadOnlyList<PumpIobPoint>? pumpIobPoints = null
     )
@@ -206,7 +226,9 @@ internal sealed class IobCobComputeStage(
         var sb = new StringBuilder();
         foreach (var b in boluses.Where(b => b.Insulin > 0))
         {
-            sb.Append(b.Mills).Append(':').Append(b.Insulin).Append(':');
+            sb.Append(b.Mills).Append(':').Append(b.Insulin).Append(':')
+                .Append(BolusDelivery.Of(b)).Append(':')
+                .Append(BolusDelivery.LatestEnd(b)).Append(':');
             AppendInsulinContext(sb, b.InsulinContext);
             sb.Append('|');
         }
@@ -224,7 +246,7 @@ internal sealed class IobCobComputeStage(
             {
                 sb.Append(tb.StartMills)
                     .Append(':')
-                    .Append(tb.Rate?.ToString() ?? "~")
+                    .Append(tb.DeliveredRate()?.ToString() ?? "~")
                     .Append(':')
                     .Append(tb.EndMills?.ToString() ?? "~")
                     .Append(':')
@@ -247,6 +269,10 @@ internal sealed class IobCobComputeStage(
             }
         }
 
+        sb.Append('#');
+        foreach (var s in suspensions.Until(nowTick + intervalMs))
+            sb.Append(s.Id).Append(':').Append(s.StartMills).Append(':').Append(s.EndMills).Append('|');
+
         // Include APS snapshot data in cache key — a new snapshot changes the series. Null and 0
         // fingerprint differently ("~" vs "0"): null falls back to computed while 0 is a device
         // value, and sync-id upserts can flip one to the other without changing the timestamp.
@@ -259,6 +285,17 @@ internal sealed class IobCobComputeStage(
                     .Append(s.Iob?.ToString() ?? "~")
                     .Append(':')
                     .Append(s.Cob?.ToString() ?? "~")
+                    .Append(':');
+                if (ApsStoredColumns.DeviceCob(s.Cob, s.Timestamp.ToMills(), s.CobFacts) is { } deviceCob)
+                    sb.Append(deviceCob.Cob).Append('@').Append(deviceCob.Mills);
+                else
+                    sb.Append('~');
+                sb.Append(':')
+                    .Append(s.IobMills?.ToString() ?? "~")
+                    .Append(':')
+                    .Append(s.CorrelationId?.ToString() ?? "~")
+                    .Append(':')
+                    .Append(s.CobFacts.Algorithm)
                     .Append('|');
             }
         }
@@ -275,6 +312,8 @@ internal sealed class IobCobComputeStage(
                     .Append(p.Iob?.ToString() ?? "~")
                     .Append(':')
                     .Append(p.BolusIob?.ToString() ?? "~")
+                    .Append(':')
+                    .Append(p.CorrelationId?.ToString() ?? "~")
                     .Append('|');
             }
         }
@@ -286,6 +325,9 @@ internal sealed class IobCobComputeStage(
                 sb.Append('@').Append(segments[i].StartMills).Append(':');
             segments[i].Snapshot.AppendFingerprint(sb);
         }
+        sb.Append('#');
+        foreach (var b in schedule)
+            sb.Append(b.StartMills).Append(':').Append(b.EndMills).Append(':').Append(b.UnitsPerHour).Append('|');
 
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())))[
             ..16

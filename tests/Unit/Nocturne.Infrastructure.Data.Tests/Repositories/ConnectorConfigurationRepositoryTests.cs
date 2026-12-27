@@ -93,7 +93,7 @@ public class ConnectorConfigurationRepositoryTests : IDisposable
     [Fact]
     public async Task SavingAConfigurationCreatesTheRowWithoutSecretsAndLaterKeepsTheSecrets()
     {
-        var created = await Configurations().SaveConfigurationAsync("Nightscout", """{"url":"a"}""", "rhys", CancellationToken.None);
+        var created = await Configurations().SaveConfigurationAsync("Nightscout", """{"url":"a"}""", null, "rhys", CancellationToken.None);
 
         created.ConnectorName.Should().Be("nightscout");
         created.TenantId.Should().Be(_tenant);
@@ -102,13 +102,39 @@ public class ConnectorConfigurationRepositoryTests : IDisposable
 
         await Configurations().SaveSecretsAsync("nightscout", """{"apiSecret":"x"}""", "rhys", CancellationToken.None);
         _time.Advance(TimeSpan.FromHours(1));
-        var updated = await Configurations().SaveConfigurationAsync("nightscout", """{"url":"b"}""", "erik", CancellationToken.None);
+        var updated = await Configurations().SaveConfigurationAsync("nightscout", """{"url":"b"}""", null, "erik", CancellationToken.None);
 
         updated.ConfigurationJson.Should().Be("""{"url":"b"}""");
         updated.SecretsJson.Should().Be("""{"apiSecret":"x"}""");
         updated.ModifiedBy.Should().Be("erik");
         updated.LastModified.Should().Be(Now.AddHours(1));
         Row("nightscout").ConfigurationJson.Should().Be("""{"url":"b"}""");
+    }
+
+    [Fact]
+    public async Task SealingAddressesWritesOnlyTheRowAsItWasReadAndKeepsWhoModifiedIt()
+    {
+        Seed("nightscout");
+        var stored = Row("nightscout");
+
+        (await Configurations().SealAddressesAsync(
+            "Nightscout", """{"url":"https://other.example"}""", """{"url":"x"}""", """{"url":"c"}""", CancellationToken.None))
+            .Should().BeFalse();
+        (await Configurations().SealAddressesAsync(
+            "glooko", stored.ConfigurationJson, """{"url":"x"}""", """{"url":"c"}""", CancellationToken.None))
+            .Should().BeFalse();
+        Row("nightscout").EncryptedAddressesJson.Should().BeNull();
+
+        _time.Advance(TimeSpan.FromHours(1));
+        (await Configurations().SealAddressesAsync(
+            "Nightscout", stored.ConfigurationJson, """{"url":"example.com"}""", """{"url":"sealed"}""", CancellationToken.None))
+            .Should().BeTrue();
+
+        var sealedRow = Row("nightscout");
+        sealedRow.ConfigurationJson.Should().Be("""{"url":"example.com"}""");
+        sealedRow.EncryptedAddressesJson.Should().Be("""{"url":"sealed"}""");
+        sealedRow.ModifiedBy.Should().Be(stored.ModifiedBy);
+        sealedRow.LastModified.Should().Be(stored.LastModified);
     }
 
     [Fact]
@@ -155,10 +181,10 @@ public class ConnectorConfigurationRepositoryTests : IDisposable
     [InlineData("""{"region":"us","Enabled":true}""")]
     public async Task AConfigurationSaveAfterADisableKeepsTheConnectorDisabled(string saved)
     {
-        await Configurations().SaveConfigurationAsync("glooko", """{"enabled":true,"region":"eu"}""", "owner", CancellationToken.None);
+        await Configurations().SaveConfigurationAsync("glooko", """{"enabled":true,"region":"eu"}""", null, "owner", CancellationToken.None);
         await Configurations().SetActiveAsync("glooko", false, "rhys", CancellationToken.None);
 
-        var record = await Configurations().SaveConfigurationAsync("glooko", saved, "erik", CancellationToken.None);
+        var record = await Configurations().SaveConfigurationAsync("glooko", saved, null, "erik", CancellationToken.None);
 
         var config = JsonNode.Parse(record.ConfigurationJson)!.AsObject();
         config.ToDictionary(p => p.Key, p => p.Value!.ToJsonString()).Should().BeEquivalentTo(
@@ -170,9 +196,9 @@ public class ConnectorConfigurationRepositoryTests : IDisposable
     [Fact]
     public async Task AConfigurationSaveKeepsTheStoredFlagWhateverCaseItIsStoredIn()
     {
-        await Configurations().SaveConfigurationAsync("glooko", """{"Enabled":false,"region":"eu"}""", "owner", CancellationToken.None);
+        await Configurations().SaveConfigurationAsync("glooko", """{"Enabled":false,"region":"eu"}""", null, "owner", CancellationToken.None);
 
-        var record = await Configurations().SaveConfigurationAsync("glooko", """{"region":"us"}""", "erik", CancellationToken.None);
+        var record = await Configurations().SaveConfigurationAsync("glooko", """{"region":"us"}""", null, "erik", CancellationToken.None);
 
         JsonNode.Parse(record.ConfigurationJson)!.AsObject().ToDictionary(p => p.Key, p => p.Value!.ToJsonString())
             .Should().BeEquivalentTo(new Dictionary<string, string> { ["enabled"] = "false", ["region"] = "\"us\"" });
@@ -186,7 +212,7 @@ public class ConnectorConfigurationRepositoryTests : IDisposable
         Seed("dexcom");
 
         var record = await Configurations().SaveConfigurationAsync(
-            "dexcom", $$"""{"{{spelling}}":false,"url":"b"}""", "erik", CancellationToken.None);
+            "dexcom", $$"""{"{{spelling}}":false,"url":"b"}""", null, "erik", CancellationToken.None);
 
         record.ConfigurationJson.Should().Be("""{"url":"b","enabled":false}""");
         record.SecretsJson.Should().Be("""{"apiSecret":"sealed"}""");
@@ -197,7 +223,7 @@ public class ConnectorConfigurationRepositoryTests : IDisposable
     {
         Seed("dexcom");
 
-        var record = await Configurations().SaveConfigurationAsync("dexcom", """{"url":"b"}""", "erik", CancellationToken.None);
+        var record = await Configurations().SaveConfigurationAsync("dexcom", """{"url":"b"}""", null, "erik", CancellationToken.None);
 
         record.ConfigurationJson.Should().Be("""{"url":"b"}""");
     }
@@ -205,7 +231,7 @@ public class ConnectorConfigurationRepositoryTests : IDisposable
     [Fact]
     public async Task TheFirstConfigurationSaveStoresTheFlagItCarriesSpelledEnabled()
     {
-        var record = await Configurations().SaveConfigurationAsync("glooko", """{"Enabled":false,"region":"us"}""", "erik", CancellationToken.None);
+        var record = await Configurations().SaveConfigurationAsync("glooko", """{"Enabled":false,"region":"us"}""", null, "erik", CancellationToken.None);
 
         JsonNode.Parse(record.ConfigurationJson)!.AsObject().ToDictionary(p => p.Key, p => p.Value!.ToJsonString())
             .Should().BeEquivalentTo(new Dictionary<string, string> { ["enabled"] = "false", ["region"] = "\"us\"" });
@@ -231,26 +257,60 @@ public class ConnectorConfigurationRepositoryTests : IDisposable
         var attempt = new DateTime(2026, 10, 31, 8, 0, 0, DateTimeKind.Utc);
 
         var failed = await Configurations().RecordHealthAsync("dexcom",
-            new ConnectorHealthUpdate(LastSyncAttempt: attempt, LastErrorMessage: "boom", LastErrorAt: attempt, IsHealthy: false),
+            new ConnectorHealthUpdate(LastSyncAttempt: attempt, LastErrorMessage: "boom", LastErrorReason: ConnectorSyncReason.SignInFailed, LastErrorAt: attempt, IsHealthy: false),
             CancellationToken.None);
 
         failed!.IsHealthy.Should().BeFalse();
         failed.LastErrorMessage.Should().Be("boom");
+        failed.LastErrorReason.Should().Be(ConnectorSyncReason.SignInFailed);
         failed.LastErrorAt.Should().Be(attempt);
         failed.LastSuccessfulSync.Should().BeNull();
 
         var recovered = await Configurations().RecordHealthAsync("dexcom",
-            new ConnectorHealthUpdate(LastSuccessfulSync: attempt.AddMinutes(5), ClearLastErrorMessage: true, ClearLastErrorAt: true, IsHealthy: true),
+            new ConnectorHealthUpdate(LastSuccessfulSync: attempt.AddMinutes(5), ClearLastErrorMessage: true, ClearLastErrorReason: true, ClearLastErrorAt: true, IsHealthy: true),
             CancellationToken.None);
 
         recovered!.IsHealthy.Should().BeTrue();
         recovered.LastErrorMessage.Should().BeNull();
+        recovered.LastErrorReason.Should().BeNull();
         recovered.LastErrorAt.Should().BeNull();
         recovered.LastSyncAttempt.Should().Be(attempt);
         recovered.LastSuccessfulSync.Should().Be(attempt.AddMinutes(5));
         Row("dexcom").ConfigurationJson.Should().Be("""{"url":"https://example.com"}""");
         (await Configurations().RecordHealthAsync("libre", new ConnectorHealthUpdate(IsHealthy: true), CancellationToken.None))
             .Should().BeNull();
+    }
+
+    [Fact]
+    public async Task TheFailedReadIsWrittenAndClearedWithTheReason()
+    {
+        Seed("gluroo");
+        var read = new ConnectorFailedRead(ConnectorRead.Profiles, 400);
+
+        async Task<ConnectorFailedRead?> After(ConnectorHealthUpdate update)
+        {
+            await Configurations().RecordHealthAsync("gluroo", update, CancellationToken.None);
+            return (await Configurations().FindAsync("gluroo", CancellationToken.None))!.LastErrorRead;
+        }
+
+        var failed = new ConnectorHealthUpdate(LastErrorReason: ConnectorSyncReason.FetchFailed, LastErrorRead: read, IsHealthy: false);
+        (await After(failed)).Should().Be(read);
+        (await After(new(LastSyncAttempt: DateTime.UtcNow))).Should().Be(read, "a write without a reason keeps the error");
+        (await After(new(LastErrorReason: ConnectorSyncReason.SourceUnreachable, LastErrorRead: new(ConnectorRead.Glucose))))
+            .Should().Be(new ConnectorFailedRead(ConnectorRead.Glucose), "a read without an answer keeps no earlier number");
+        (await After(new(LastErrorReason: ConnectorSyncReason.SignInUnavailable))).Should().BeNull();
+
+        await After(failed);
+        await using (var older = _db.CreateContext(_tenant))
+        {
+            var row = await older.ConnectorConfigurations.SingleAsync(c => c.ConnectorName == "gluroo");
+            row.LastErrorReason = ConnectorSyncReason.SignInSecretRefused;
+            await older.SaveChangesAsync();
+        }
+
+        (await Configurations().FindAsync("gluroo", CancellationToken.None))!.LastErrorRead
+            .Should().BeNull("an older version writes the reason alone");
+        (await After(new(ClearLastErrorReason: true, IsHealthy: true))).Should().BeNull();
     }
 
     [Fact]
@@ -356,6 +416,37 @@ public class ConnectorConfigurationRepositoryTests : IDisposable
 
         Row("glooko").ResumeStateJson.Should().Be(resumeAfter);
         Row("glooko").VendorStateJson.Should().Be(vendorAfter);
+    }
+
+    /// <summary>
+    /// The zones say how history was read. Without them a re-import would read all of it in today's zone.
+    /// </summary>
+    [Fact]
+    public async Task ClearingVendorStateKeepsTheProfileZones()
+    {
+        const string zones = "[{\"Zone\":\"Europe/London\",\"SeenAt\":\"2026-07-20T10:00:00Z\"}]";
+        Seed("glooko", syncCursors: "{\"cgm\":1,\"" + ConnectorVendorStateKeys.ProfileZones + "\":" + zones + "}");
+
+        await Configurations().ClearStateAsync("glooko", ConnectorStateSlots.Vendor, CancellationToken.None);
+
+        JsonNode.DeepEquals(
+                JsonNode.Parse(Row("glooko").VendorStateJson!),
+                JsonNode.Parse("{\"" + ConnectorVendorStateKeys.ProfileZones + "\":" + zones + "}"))
+            .Should().BeTrue();
+    }
+
+    /// <summary>The connector stores nothing while the list does not read, so a purge must be the way out.</summary>
+    [Theory]
+    [InlineData("5")]
+    [InlineData("[]")]
+    [InlineData("[{\"Zone\":\"No/Where\",\"SeenAt\":\"2026-07-20T10:00:00Z\"}]")]
+    public async Task ClearingVendorStateDropsProfileZonesThatDoNotRead(string zones)
+    {
+        Seed("glooko", syncCursors: "{\"" + ConnectorVendorStateKeys.ProfileZones + "\":" + zones + "}");
+
+        await Configurations().ClearStateAsync("glooko", ConnectorStateSlots.Vendor, CancellationToken.None);
+
+        Row("glooko").VendorStateJson.Should().BeNull();
     }
 
     [Fact]

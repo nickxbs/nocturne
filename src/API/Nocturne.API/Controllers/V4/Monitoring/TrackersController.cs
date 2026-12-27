@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using OpenApi.Remote.Attributes;
@@ -23,6 +24,7 @@ namespace Nocturne.API.Controllers.V4.Monitoring;
 [ApiController]
 [Tags("Monitoring")]
 [Route("api/v4/trackers")]
+[SendsTreatmentsUpstream]
 public class TrackersController : ControllerBase, IWriteScopedController
 {
     /// <summary>
@@ -47,29 +49,17 @@ public class TrackersController : ControllerBase, IWriteScopedController
     /// Initializes a new instance of <see cref="TrackersController"/>.
     /// </summary>
     /// <param name="trackers">The tracker module every read and write goes through.</param>
-    /// <param name="timeProvider">The clock a range and the templates default from; the system clock when null.</param>
-    public TrackersController(ITrackerService trackers, TimeProvider? timeProvider = null)
+    /// <param name="timeProvider">The clock a range and the templates default from.</param>
+    public TrackersController(ITrackerService trackers, TimeProvider timeProvider)
     {
         _trackers = trackers;
-        _time = timeProvider ?? TimeProvider.System;
+        _time = timeProvider;
     }
 
     #region Helpers
 
     /// <summary>The caller reads no trackers; see <see cref="TrackerReadAccess"/>.</summary>
     private bool ReadsNoTrackers => !TrackerReadAccess.Allows(HttpContext);
-
-    private ObjectResult BadRequestProblem(string detail) =>
-        Problem(detail: detail, statusCode: 400, title: "Bad Request");
-
-    /// <summary>
-    /// A threshold that breaks a rule answers a plain 400 with the message as its body; every other
-    /// rule answers a problem.
-    /// </summary>
-    private ActionResult DefinitionError(TrackerDefinitionError error) =>
-        error.Rule == TrackerDefinitionRule.Thresholds
-            ? BadRequest(error.Message)
-            : BadRequestProblem(error.Message);
 
     private ObjectResult SuccessionConflict(TrackerDefinition definition, TrackerSuccessionOutcome outcome) =>
         Problem(
@@ -81,7 +71,7 @@ public class TrackersController : ControllerBase, IWriteScopedController
         );
 
     private static TrackerNotificationThreshold Threshold(CreateNotificationThresholdRequest request) =>
-        new(Guid.Empty, request.Urgency, request.Hours, request.Description, request.DisplayOrder);
+        new(request.Id ?? Guid.Empty, request.Urgency, request.Hours, request.Description, request.DisplayOrder);
 
     #endregion
 
@@ -103,7 +93,9 @@ public class TrackersController : ControllerBase, IWriteScopedController
 
         var definitions = await _trackers.GetDefinitionsAsync(category, HttpContext.RequestAborted);
 
-        return Ok(definitions.Select(TrackerDefinitionDto.From).ToArray());
+        var off = await _trackers.GetAlertsOffAsync(definitions, HttpContext.RequestAborted);
+
+        return Ok(definitions.Select(d => TrackerDefinitionDto.From(d, off)).ToArray());
     }
 
     /// <summary>
@@ -167,7 +159,6 @@ public class TrackersController : ControllerBase, IWriteScopedController
     /// Get a specific tracker definition
     /// </summary>
     [HttpGet("definitions/{id:guid}")]
-    [RemoteQuery]
     [ProducesResponseType(typeof(TrackerDefinitionDto), StatusCodes.Status200OK)]
     public async Task<ActionResult<TrackerDefinitionDto>> GetDefinition(Guid id)
     {
@@ -179,7 +170,8 @@ public class TrackersController : ControllerBase, IWriteScopedController
         if (definition == null)
             return NotFound();
 
-        return Ok(TrackerDefinitionDto.From(definition));
+        return Ok(TrackerDefinitionDto.From(
+            definition, await _trackers.GetAlertsOffAsync([definition], HttpContext.RequestAborted)));
     }
 
     /// <summary>
@@ -218,7 +210,7 @@ public class TrackersController : ControllerBase, IWriteScopedController
             HttpContext.GetSubjectIdString()!,
             HttpContext.RequestAborted);
         if (result.Definition is not { } created)
-            return DefinitionError(result.Error!);
+            return this.BadRequestProblem(result.Error!.Message);
 
         return CreatedAtAction(
             nameof(GetDefinition),
@@ -233,7 +225,7 @@ public class TrackersController : ControllerBase, IWriteScopedController
     [HttpPut("definitions/{id:guid}")]
     [RequireDeclaredWriteScope]
     [Authorize]
-    [RemoteForm(Invalidates = ["GetDefinitions", "GetDefinition", "GetActiveInstances", "GetInstanceHistory", "GetPresets"])]
+    [RemoteForm(Invalidates = ["GetDefinitions", "GetActiveInstances", "GetInstanceHistory", "GetPresets"])]
     [ProducesResponseType(typeof(TrackerDefinitionDto), StatusCodes.Status200OK)]
     public async Task<ActionResult<TrackerDefinitionDto>> UpdateDefinition(
         Guid id,
@@ -256,6 +248,7 @@ public class TrackersController : ControllerBase, IWriteScopedController
                 LowReservoirUnits = request.LowReservoirUnits,
                 LowReservoirUrgency = request.LowReservoirUrgency,
                 NotificationThresholds = request.NotificationThresholds?.Select(Threshold).ToList(),
+                NamesThresholds = request.NotificationThresholds?.Any(t => t.Id is not null) ?? false,
                 IsFavorite = request.IsFavorite,
                 DashboardVisibility = request.DashboardVisibility,
                 StartEventType = request.StartEventType,
@@ -266,7 +259,7 @@ public class TrackersController : ControllerBase, IWriteScopedController
         if (result is null)
             return NotFound();
         if (result.Definition is not { } updated)
-            return DefinitionError(result.Error!);
+            return this.BadRequestProblem(result.Error!.Message);
 
         return Ok(TrackerDefinitionDto.From(updated));
     }
@@ -331,7 +324,6 @@ public class TrackersController : ControllerBase, IWriteScopedController
     /// <see cref="ReadsNoTrackers"/>.
     /// </summary>
     [HttpGet("instances/upcoming")]
-    [RemoteQuery]
     [ProducesResponseType(typeof(TrackerInstanceDto[]), StatusCodes.Status200OK)]
     public async Task<ActionResult<TrackerInstanceDto[]>> GetUpcomingInstances(
         [FromQuery] DateTime? from = null,
@@ -348,6 +340,35 @@ public class TrackersController : ControllerBase, IWriteScopedController
         );
 
         return Ok(instances.Select(i => TrackerInstanceDto.From(i, UtcNow)).ToArray());
+    }
+
+    /// <summary>
+    /// The run that a start of this definition would complete, and the reason it would store for it.
+    /// The run is null for an Event definition, when nothing runs, and when the running run started
+    /// at or after the start time, which refuses the start. A run that another record of the same
+    /// change began is passed over: the start takes its place, and completes the run before it.
+    /// </summary>
+    /// <param name="id">The definition to start.</param>
+    /// <param name="startedAt">When the start would be. Defaults to now if not provided.</param>
+    [HttpGet("definitions/{id:guid}/replacement")]
+    [RequireScope(Scope.AlertsRead)]
+    [RemoteQuery]
+    [ProducesResponseType(typeof(TrackerReplacementDto), StatusCodes.Status200OK)]
+    public async Task<ActionResult<TrackerReplacementDto>> GetReplacement(
+        Guid id, [FromQuery] DateTime? startedAt = null)
+    {
+        if (ReadsNoTrackers)
+            return NotFound();
+
+        var preview = await _trackers.PreviewReplacementAsync(id, startedAt, HttpContext.RequestAborted);
+        if (preview.Definition is null)
+            return NotFound();
+
+        return Ok(new TrackerReplacementDto
+        {
+            Run = preview.Replaced is { } replaced ? TrackerInstanceDto.From(replaced.Run, UtcNow) : null,
+            Reason = preview.Replaced?.Reason,
+        });
     }
 
     /// <summary>
@@ -370,12 +391,13 @@ public class TrackersController : ControllerBase, IWriteScopedController
             request.StartTreatmentId,
             request.StartedAt,
             request.ScheduledAt,
+            request.ReplacedRun?.ToReason(),
             HttpContext.RequestAborted
         );
         if (result.Definition is not { } definition)
-            return NotFound("Definition not found");
+            return Problem(detail: "Definition not found", statusCode: StatusCodes.Status404NotFound, title: "Not Found");
         if (result.Invalid is { } invalid)
-            return BadRequestProblem(invalid);
+            return this.BadRequestProblem(invalid);
         if (result.Started is not { } instance)
             return SuccessionConflict(definition, result.Succession!.Outcome);
 
@@ -408,8 +430,47 @@ public class TrackersController : ControllerBase, IWriteScopedController
         {
             TrackerCompletionOutcome.NotFound => NotFound(),
             TrackerCompletionOutcome.AlreadyCompleted =>
-                BadRequestProblem("Instance already completed"),
+                this.BadRequestProblem("Instance already completed"),
             _ => Ok(TrackerInstanceDto.From(completion.Completed!, UtcNow)),
+        };
+    }
+
+    /// <summary>
+    /// Correct which definition a completed instance is of, and the notes of a running or completed one.
+    /// The new definition must have the category and the mode of the old one.
+    /// </summary>
+    [HttpPut("instances/{id:guid}")]
+    [RequireDeclaredWriteScope]
+    [Authorize]
+    [RemoteCommand(Invalidates = ["GetActiveInstances", "GetInstanceHistory"])]
+    [ProducesResponseType(typeof(TrackerInstanceDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
+    public async Task<ActionResult<TrackerInstanceDto>> CorrectInstance(
+        Guid id,
+        [FromBody] CorrectTrackerInstanceRequest request
+    )
+    {
+        var correction = await _trackers.CorrectInstanceAsync(
+            id,
+            new TrackerRunEdit(
+                request.DefinitionId, request.CompletedAt, request.StartNotes, request.CompletionNotes),
+            HttpContext.RequestAborted
+        );
+
+        return correction.Outcome switch
+        {
+            TrackerCorrectionOutcome.NotFound => NotFound(),
+            TrackerCorrectionOutcome.DefinitionNotFound =>
+                Problem(detail: "Definition not found", statusCode: StatusCodes.Status404NotFound, title: "Not Found"),
+            TrackerCorrectionOutcome.CannotMove => this.BadRequestProblem(correction.Invalid!),
+            TrackerCorrectionOutcome.NotCompleted =>
+                this.BadRequestProblem("A running instance has no completion notes"),
+            TrackerCorrectionOutcome.ChangedElsewhere =>
+                Problem(detail: "This run changed while you edited it. Close this box and open it again.",
+                    statusCode: StatusCodes.Status409Conflict, title: "Conflict"),
+            _ => Ok(TrackerInstanceDto.From(correction.Corrected!, UtcNow)),
         };
     }
 
@@ -422,7 +483,6 @@ public class TrackersController : ControllerBase, IWriteScopedController
     [HttpPost("instances/{id:guid}/ack")]
     [RequireDeclaredWriteScope]
     [Authorize]
-    [RemoteCommand(Invalidates = ["GetActiveInstances"])]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     public async Task<ActionResult> AckInstance(Guid id, [FromBody] AckTrackerRequest request) =>
         await _trackers.AcknowledgeInstanceAsync(
@@ -486,7 +546,7 @@ public class TrackersController : ControllerBase, IWriteScopedController
             HttpContext.RequestAborted
         );
         if (created == null)
-            return NotFound("Definition not found");
+            return Problem(detail: "Definition not found", statusCode: StatusCodes.Status404NotFound, title: "Not Found");
 
         return Created(
             $"/api/v4/trackers/presets/{created.Id}",
@@ -512,6 +572,7 @@ public class TrackersController : ControllerBase, IWriteScopedController
             id,
             HttpContext.GetSubjectIdString()!,
             request?.OverrideNotes,
+            request?.ReplacedRun?.ToReason(),
             HttpContext.RequestAborted
         );
         if (result?.Definition is not { } definition)
@@ -551,6 +612,12 @@ public class NotificationThresholdDto
     /// has run, so callers must treat it as optional.
     /// </summary>
     public Guid? AlertRuleId { get; set; }
+
+    /// <summary>
+    /// Whether that rule is off, so this threshold never alerts. Null in an answer that does not read the rules,
+    /// as the answer to a save.
+    /// </summary>
+    public bool? AlertIsOff { get; set; }
 
     /// <summary>
     /// Minutes from a run's reference time (start, or the scheduled time for an Event tracker) at
@@ -617,6 +684,12 @@ public class TrackerDefinitionDto
     /// </summary>
     public NotificationUrgency LowReservoirUrgency { get; set; } = NotificationUrgency.Warn;
 
+    /// <summary>
+    /// Whether the low-reservoir rule is off, so the level never alerts. Null as
+    /// <see cref="NotificationThresholdDto.AlertIsOff"/> is.
+    /// </summary>
+    public bool? LowReservoirAlertIsOff { get; set; }
+
     // Notification thresholds (many-to-one relationship)
     public List<NotificationThresholdDto> NotificationThresholds { get; set; } = [];
 
@@ -644,6 +717,16 @@ public class TrackerDefinitionDto
 
     public DateTime CreatedAt { get; set; }
     public DateTime? UpdatedAt { get; set; }
+
+    /// <summary><paramref name="definition"/> with which of its alerts are <paramref name="off"/>.</summary>
+    public static TrackerDefinitionDto From(TrackerDefinition definition, TrackerAlertsOff off)
+    {
+        var dto = From(definition);
+        dto.LowReservoirAlertIsOff = off.LowReservoirOf.Contains(definition.Id);
+        foreach (var threshold in dto.NotificationThresholds)
+            threshold.AlertIsOff = threshold.AlertRuleId is { } rule && off.ThresholdRules.Contains(rule);
+        return dto;
+    }
 
     public static TrackerDefinitionDto From(TrackerDefinition definition) =>
         new()
@@ -725,6 +808,13 @@ public class TrackerTemplateDto
 
     /// <summary>The definition a tracker of this template starts as. It is not saved and has no id.</summary>
     public TrackerDefinitionDto Definition { get; set; } = new();
+}
+
+/// <summary>The run a start would complete, and the reason inferred for it; both null when it completes none.</summary>
+public class TrackerReplacementDto
+{
+    public TrackerInstanceDto? Run { get; set; }
+    public CompletionReason? Reason { get; set; }
 }
 
 public class TrackerPresetDto
@@ -878,6 +968,12 @@ public class UpdateTrackerDefinitionRequest
 
 public class CreateNotificationThresholdRequest
 {
+    /// <summary>
+    /// For an update: the stored threshold this one is, which keeps its alert, or the empty id for a new one.
+    /// When no threshold of the update has an id, the stored alerts are paired with the thresholds by time.
+    /// </summary>
+    public Guid? Id { get; set; }
+
     public NotificationUrgency Urgency { get; set; }
     public int Hours { get; set; }
     public string? Description { get; set; }
@@ -887,6 +983,7 @@ public class CreateNotificationThresholdRequest
 public class StartTrackerInstanceRequest
 {
     [Required]
+    [JsonRequired]
     public Guid DefinitionId { get; set; }
     public string? StartNotes { get; set; }
     public string? StartTreatmentId { get; set; }
@@ -900,11 +997,50 @@ public class StartTrackerInstanceRequest
     /// For Event mode: the scheduled datetime of the event
     /// </summary>
     public DateTime? ScheduledAt { get; set; }
+
+    /// <summary>Why the run this start replaces ended. Null stores the inferred reason.</summary>
+    public ReplacedRunRequest? ReplacedRun { get; set; }
+}
+
+/// <summary>
+/// The reason a person gives for the end of the run a start replaces, as
+/// <see cref="TrackersController.GetReplacement"/> names that run.
+/// </summary>
+public class ReplacedRunRequest
+{
+    [Required]
+    [JsonRequired]
+    public Guid InstanceId { get; set; }
+
+    [Required]
+    public CompletionReason? Reason { get; set; }
+
+    public ReplacedRunReason ToReason() => new(InstanceId, Reason!.Value);
+}
+
+/// <summary>A run's definition and notes, applied as posted: null or blank notes clear the stored ones.</summary>
+public class CorrectTrackerInstanceRequest
+{
+    [Required]
+    [JsonRequired]
+    public Guid DefinitionId { get; set; }
+
+    /// <summary>
+    /// The instance's completion time as the caller read it, null when it was running. The edit is
+    /// refused when it has changed.
+    /// </summary>
+    public DateTime? CompletedAt { get; set; }
+
+    public string? StartNotes { get; set; }
+
+    /// <summary>For a completed run only.</summary>
+    public string? CompletionNotes { get; set; }
 }
 
 public class CompleteTrackerInstanceRequest
 {
     [Required]
+    [JsonRequired]
     public CompletionReason Reason { get; set; }
     public string? CompletionNotes { get; set; }
     public string? CompleteTreatmentId { get; set; }
@@ -926,6 +1062,7 @@ public class CreateTrackerPresetRequest
     public string Name { get; set; } = string.Empty;
 
     [Required]
+    [JsonRequired]
     public Guid DefinitionId { get; set; }
     public string? DefaultStartNotes { get; set; }
 }
@@ -933,6 +1070,9 @@ public class CreateTrackerPresetRequest
 public class ApplyPresetRequest
 {
     public string? OverrideNotes { get; set; }
+
+    /// <summary>Why the run this start replaces ended. Null stores the inferred reason.</summary>
+    public ReplacedRunRequest? ReplacedRun { get; set; }
 }
 
 #endregion

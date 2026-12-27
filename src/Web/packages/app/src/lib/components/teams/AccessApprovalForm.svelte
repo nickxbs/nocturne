@@ -2,6 +2,8 @@
   import { Button } from "#lib/components/ui/button/index.js";
   import AccessEndField from "#lib/components/members/AccessEndField.svelte";
   import TeamAccessTermsFields from "#lib/components/members/TeamAccessTermsFields.svelte";
+  import TeamStaffRuleChoices from "#lib/components/teams/TeamStaffRuleChoices.svelte";
+  import { RULE_TEAM_DECIDES } from "#lib/teams/site-staff.svelte.js";
   import {
     latestAccessEndDay,
     accessEndInstant,
@@ -25,6 +27,7 @@
   let pickedRoleIds = $state<string[] | null>(null);
   let pickedLimit = $state(false);
   let endDay = $state("");
+  let staffRule = $state(RULE_TEAM_DECIDES);
 
   const roleIds = $derived(pickedRoleIds ?? (site.defaultRoleId ? [site.defaultRoleId] : []));
   const limited = $derived(site.limitForced === true || pickedLimit);
@@ -37,7 +40,7 @@
       ? undefined
       : noDayOffered
         ? "No end date is left that this link and your own access allow."
-        : `The access must end on ${formatMediumDate(startOfDay(latestAccessEndDay(site.latestEnd) ?? ""))} or before. The link or your own access sets this limit.`,
+        : `The access must end on ${formatMediumDate(startOfDay(latestAccessEndDay(site.latestEnd) ?? ""))} or before. The link or your own access sets this limit.`
   );
   const canApprove = $derived(roleIds.length > 0 && endIsOffered);
 
@@ -48,6 +51,7 @@
       roleIds,
       limitTo24Hours: limited,
       accessEndsAt: endDay === "" ? undefined : accessEndInstant(endDay),
+      staffRule,
     });
   }
 </script>
@@ -84,6 +88,15 @@
       limitNote={endNote}
     />
 
-    <Button type="submit" size="lg" class="w-full" disabled={!canApprove}>Give the team access</Button>
+    <TeamStaffRuleChoices
+      idPrefix="team-access-approve"
+      value={staffRule}
+      onChange={(next) => (staffRule = next)}
+      narrows={false}
+    />
+
+    <Button type="submit" size="lg" class="w-full" disabled={!canApprove}>
+      Give the team access
+    </Button>
   {/if}
 </form>

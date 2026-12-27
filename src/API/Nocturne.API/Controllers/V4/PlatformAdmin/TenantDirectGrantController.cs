@@ -3,10 +3,12 @@ using Microsoft.AspNetCore.Mvc;
 using OpenApi.Remote.Attributes;
 using Nocturne.API.Authorization;
 using Nocturne.API.Controllers.Authentication;
+using Nocturne.API.Controllers.V4.Base;
 using Nocturne.API.Extensions;
 using Nocturne.API.Services.Auth;
 using Nocturne.Core.Contracts.Auth;
 using Nocturne.Core.Contracts.Multitenancy;
+using Nocturne.Core.Models.Authorization;
 
 namespace Nocturne.API.Controllers.V4.PlatformAdmin;
 
@@ -48,14 +50,15 @@ public class TenantDirectGrantController : ControllerBase
 
     /// <summary>
     /// Create a direct grant for an active member of the tenant. The plaintext token is returned
-    /// once and cannot be retrieved again. A member who is not active is answered as a non-member is.
+    /// once and cannot be retrieved again. A member who is not active, or whose account is on
+    /// another server, is answered as a non-member is.
     /// </summary>
     /// <param name="tenantId">The tenant the grant is bound to.</param>
     /// <param name="request">The subject to issue the grant to, plus label and scopes.</param>
     /// <param name="ct">The cancellation token.</param>
     /// <returns>A <see cref="CreateDirectGrantResponse"/> containing the grant ID and the single-use plaintext token.</returns>
     [HttpPost]
-    [RemoteCommand(Invalidates = ["List"])]
+    [RemoteCommand]
     [ProducesResponseType(typeof(CreateDirectGrantResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
     public async Task<ActionResult<CreateDirectGrantResponse>> Create(
@@ -65,10 +68,10 @@ public class TenantDirectGrantController : ControllerBase
             return Challenge();
 
         if (!await _tenantMemberService.IsMemberAsync(request.SubjectId, tenantId, ct)
-            || await _subjects.GetSignInStateAsync(request.SubjectId, ct) is not { IsActive: true })
+            || await _subjects.GetSignInStateAsync(request.SubjectId, ct) is not { IsActive: true } state
+            || !AccountOfThisServer.Is(state.Kind))
         {
-            return Problem(
-                detail: "Subject is not a member of this tenant", statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem("Subject is not a member of this tenant");
         }
 
         var result = await _directGrantService.CreateAsync(
@@ -76,13 +79,13 @@ public class TenantDirectGrantController : ControllerBase
             request.LimitTo24Hours,
             HttpContext.GetClientAddress(),
             Request.Headers.UserAgent.ToString(),
-            createdBySubjectId: null,
+            maker: null,
             actor: Actor,
             ct: ct);
 
         if (result.Error != null)
         {
-            return Problem(detail: result.Error, statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem(result.Error);
         }
 
         return Ok(result.Response);
@@ -96,7 +99,6 @@ public class TenantDirectGrantController : ControllerBase
     /// <param name="ct">The cancellation token.</param>
     /// <returns>The tenant's non-revoked direct grants, newest first.</returns>
     [HttpGet]
-    [RemoteQuery]
     [ProducesResponseType(typeof(List<DirectGrantDto>), StatusCodes.Status200OK)]
     public async Task<ActionResult<List<DirectGrantDto>>> List(Guid tenantId, CancellationToken ct)
     {
@@ -112,7 +114,7 @@ public class TenantDirectGrantController : ControllerBase
     /// <param name="ct">The cancellation token.</param>
     /// <returns><c>204 No Content</c> on success (including when already revoked); <c>404 Not Found</c> if the grant does not exist on the tenant.</returns>
     [HttpDelete("{grantId:guid}")]
-    [RemoteCommand(Invalidates = ["List"])]
+    [RemoteCommand]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
     public async Task<IActionResult> Revoke(Guid tenantId, Guid grantId, CancellationToken ct)

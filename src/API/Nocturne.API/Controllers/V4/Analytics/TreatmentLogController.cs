@@ -1,28 +1,32 @@
+using System.ComponentModel.DataAnnotations;
 using Microsoft.AspNetCore.Mvc;
 using Nocturne.API.Attributes;
 using Nocturne.API.Authorization;
 using Nocturne.API.Controllers.V4.Base;
 using Nocturne.API.Extensions;
 using Nocturne.API.Services.Analytics;
+using Nocturne.API.Services.Identity;
 using Nocturne.Core.Contracts.Analytics;
-using Nocturne.Core.Contracts.V4.Repositories;
+using Nocturne.Core.Contracts.Auth;
+using Nocturne.Core.Contracts.Multitenancy;
+using Nocturne.Core.Contracts.Treatments;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Authorization;
-using Nocturne.Core.Models.V4;
 using OpenApi.Remote.Attributes;
 
 namespace Nocturne.API.Controllers.V4.Analytics;
 
 /// <summary>
-/// Figures for the Treatment Log report: record counts and a treatment summary.
+/// The Treatment Log report's own reads: its figures, and the records that were deleted.
 /// </summary>
 /// <remarks>
-/// Every response is an aggregate (record counts and a treatment summary), so the controller sits
+/// The figures are an aggregate (record counts and a treatment summary), so the controller sits
 /// behind <see cref="Scope.ReportsRead"/> like <see cref="DataOverviewController"/>. The counts and
 /// the search still expose the records themselves, so each kind is read only when the caller also
-/// holds the category scope its list route requires; share RLS does not cover signed-in members.
+/// holds the category scope its list route requires (<see cref="TreatmentRecordsReader.ScopeOf"/>).
 /// </remarks>
 /// <seealso cref="TreatmentLogFilter"/>
+/// <seealso cref="TreatmentRecordsReader"/>
 [ApiController]
 [Tags("Analytics")]
 [Route("api/v4/treatment-log")]
@@ -30,19 +34,32 @@ namespace Nocturne.API.Controllers.V4.Analytics;
 [RequireScope(Scope.ReportsRead)]
 [ClientPropertyName("treatmentLog")]
 public class TreatmentLogController(
-    IBolusRepository bolusRepository,
-    ICarbIntakeRepository carbIntakeRepository,
-    IBGCheckRepository bgCheckRepository,
-    INoteRepository noteRepository,
-    IDeviceEventRepository deviceEventRepository,
-    IBasalInjectionRepository basalInjectionRepository,
-    IStatisticsService statisticsService) : ControllerBase
+    TreatmentRecordsReader reader,
+    IStatisticsService statisticsService,
+    InsulinDeliveryReader insulinDelivery,
+    IDeletedTreatmentsReader deletedTreatments,
+    ITenantAccessor tenantAccessor,
+    ITenantMembershipRepository members,
+    ISubjectRepository subjects) : ControllerBase
 {
+    /// <summary>Records read per kind: <see cref="TreatmentRecordsReader.RecordLimit"/>.</summary>
+    public const int RecordLimit = TreatmentRecordsReader.RecordLimit;
+
+    public const int MinDayCount = 1;
+
     /// <summary>
-    /// Records read per kind. Matches what the log's table asks each list route for, so the
-    /// figures cover the same records the table shows.
+    /// The calendar days a range of <see cref="V4ReadLimits.MaxDateSpanDays"/> days can touch: one
+    /// more than its length, since a span that starts mid-day ends on the day after its last full one.
     /// </summary>
-    public const int RecordLimit = 10_000;
+    public const int MaxDayCount = V4ReadLimits.MaxDateSpanDays + 1;
+
+    /// <summary>The kinds the log lists.</summary>
+    private static readonly TreatmentRecordKind[] LogKinds =
+    [
+        TreatmentRecordKind.Bolus, TreatmentRecordKind.Carbs, TreatmentRecordKind.BgCheck, TreatmentRecordKind.Note,
+        TreatmentRecordKind.DeviceEvent, TreatmentRecordKind.BasalInjection, TreatmentRecordKind.Override,
+        TreatmentRecordKind.TemporaryTarget,
+    ];
 
     /// <summary>
     /// Record counts per kind and the treatment summary over the records the log's filter keeps.
@@ -53,6 +70,10 @@ public class TreatmentLogController(
     /// <param name="dayCount">Calendar days the range covers, for the summary's per-day averages.</param>
     /// <param name="category">Record kind to keep, or <see cref="TreatmentLogCategory.All"/>.</param>
     /// <param name="search">Free-text search; see <see cref="TreatmentLogFilter"/>.</param>
+    /// <param name="kindsNamed">
+    /// The kinds whose name in the reader's language matches <paramref name="search"/>; see
+    /// <see cref="TreatmentLogFilter"/>.
+    /// </param>
     /// <param name="ct">Cancellation token.</param>
     /// <remarks>
     /// Never cached, per <see cref="Profiles.ProfileController.GetProfileSummary"/>: a just-entered
@@ -66,64 +87,82 @@ public class TreatmentLogController(
     public async Task<ActionResult<TreatmentLogStats>> GetStats(
         [FromQuery] DateTime from,
         [FromQuery] DateTime to,
-        [FromQuery] int dayCount = 1,
+        [FromQuery, Range(MinDayCount, MaxDayCount)] int dayCount = 1,
         [FromQuery] TreatmentLogCategory category = TreatmentLogCategory.All,
         [FromQuery] string? search = null,
+        [FromQuery] TreatmentLogCategory[]? kindsNamed = null,
         CancellationToken ct = default)
     {
         if (to <= from)
-            return Problem(detail: "to must be after from.", statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem("to must be after from.");
         if (this.RejectDateSpan(from, to) is { } overlong)
             return overlong;
-        if (dayCount < 1)
-            return Problem(detail: "dayCount must be at least 1.", statusCode: 400, title: "Bad Request");
 
+        var read = await reader.ReadAsync(LogKinds, HttpContext.GetGrantedScopes(), from, to, ct);
         var records = TreatmentLogFilter.Apply(
-            await FetchAsync(from, to, HttpContext.GetGrantedScopes(), ct), category, search);
+            new TreatmentLogRecords(
+                read.Boluses, read.CarbIntakes, read.BgChecks, read.Notes, read.DeviceEvents, read.BasalInjections,
+                read.Overrides, read.TemporaryTargets),
+            category, search, kindsNamed);
 
         return Ok(new TreatmentLogStats
         {
             Counts = TreatmentLogFilter.Count(records),
             TreatmentSummary = records.Boluses.Count > 0 || records.CarbIntakes.Count > 0
-                ? statisticsService.CalculateTreatmentSummary(records.Boluses, records.CarbIntakes, dayCount: dayCount)
+                ? statisticsService.CalculateTreatmentSummary(insulinDelivery.GivenSoFar(records.Boluses), records.CarbIntakes, dayCount: dayCount)
                 : null,
         });
     }
 
-    private async Task<TreatmentLogRecords> FetchAsync(
-        DateTime from, DateTime to, IReadOnlySet<string> granted, CancellationToken ct)
+    /// <summary>
+    /// The treatment records that people and apps deleted, latest delete first, with who deleted each when that is
+    /// known. Temporary basals are included. Records that Nocturne or a connector removed are left out, and so are those
+    /// that an app marked as not valid (`isValid: false`) through the v1 or v3 API.
+    /// </summary>
+    /// <param name="kind">The kind to list, or every kind when it is left out.</param>
+    /// <param name="limit">Records to return, of all kinds together.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <remarks>
+    /// A kind is listed only for a caller who may write it, since only that caller can restore a record and a read-only
+    /// credential must not list what was deleted (<see cref="V4CrudControllerBase{TModel,TCreateRequest,TUpdateRequest,TRepository}.ListDeleted"/>).
+    /// It names the person or the app without the <see cref="Scope.AuditRead"/> scope, so whoever may restore a record
+    /// knows whose delete they undo.
+    /// </remarks>
+    [HttpGet("deleted")]
+    [RemoteQuery]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    [ProducesResponseType(typeof(DeletedTreatmentsPage), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    public async Task<ActionResult<DeletedTreatmentsPage>> GetDeleted(
+        [FromQuery] TreatmentRecordKind? kind = null,
+        [FromQuery] int limit = 50,
+        CancellationToken ct = default)
     {
-        var treatments = AnalyticsReadScopes.Allows(granted, Scope.TreatmentsRead);
-        var devices = AnalyticsReadScopes.Allows(granted, Scope.DevicesRead);
-        var glucose = AnalyticsReadScopes.Allows(granted, Scope.GlucoseRead);
+        limit = V4ReadLimits.ClampLimit(limit);
+        TreatmentRecordKind[] asked = kind is { } one ? [one] : Enum.GetValues<TreatmentRecordKind>();
+        var granted = HttpContext.GetGrantedScopes();
+        var writable = asked.Where(k => Scope.Satisfies(granted, TreatmentRecordsReader.WriteScopeOf(k))).ToList();
+        if (writable.Count == 0)
+            return this.ForbiddenForScope(TreatmentRecordsReader.WriteScopeOf(asked[0]));
 
-        var boluses = treatments
-            ? bolusRepository.GetAsync(from, to, null, null, RecordLimit, ct: ct)
-            : Task.FromResult(Enumerable.Empty<Bolus>());
-        var carbIntakes = treatments
-            ? carbIntakeRepository.GetAsync(from, to, null, null, RecordLimit, ct: ct)
-            : Task.FromResult(Enumerable.Empty<CarbIntake>());
-        var bgChecks = glucose
-            ? bgCheckRepository.GetAsync(from, to, null, null, RecordLimit, ct: ct)
-            : Task.FromResult(Enumerable.Empty<BGCheck>());
-        var notes = treatments
-            ? noteRepository.GetAsync(from, to, null, null, RecordLimit, ct: ct)
-            : Task.FromResult(Enumerable.Empty<Note>());
-        var deviceEvents = devices
-            ? deviceEventRepository.GetAsync(from, to, null, null, RecordLimit, ct: ct)
-            : Task.FromResult(Enumerable.Empty<DeviceEvent>());
-        var basalInjections = treatments
-            ? basalInjectionRepository.GetAsync(from, to, null, null, RecordLimit, 0, descending: true, ct)
-            : Task.FromResult(Enumerable.Empty<BasalInjection>());
+        var latest = await deletedTreatments.GetLatestAsync(writable, limit + 1, ct);
+        return Ok(new DeletedTreatmentsPage(await NamedAsync([.. latest.Take(limit)], ct), latest.Count > limit));
+    }
 
-        await Task.WhenAll(boluses, carbIntakes, bgChecks, notes, deviceEvents, basalInjections);
-
-        return new TreatmentLogRecords(
-            [.. await boluses],
-            [.. await carbIntakes],
-            [.. await bgChecks],
-            [.. await notes],
-            [.. await deviceEvents],
-            [.. await basalInjections]);
+    /// <summary>Names people as the tenant does, over the name the audit log holds.</summary>
+    private async Task<IReadOnlyList<DeletedTreatment>> NamedAsync(IReadOnlyList<DeletedTreatment> records, CancellationToken ct)
+    {
+        var people = records.Select(r => r.DeletedBySubjectId).OfType<Guid>().Distinct().ToList();
+        var names = await PeopleNames.OfAsync(members, subjects, tenantAccessor.TenantId, people, ct);
+        return
+        [
+            .. records.Select(r => r.DeletedBySubjectId is { } person && names.GetValueOrDefault(person) is { } name
+                ? r with { DeletedByName = name }
+                : r),
+        ];
     }
 }
+
+/// <param name="Records">The latest deletes, latest first.</param>
+/// <param name="HasMore">Whether a larger limit returns older deletes.</param>
+public sealed record DeletedTreatmentsPage(IReadOnlyList<DeletedTreatment> Records, bool HasMore);

@@ -19,8 +19,8 @@ if grep -rlE 'not defined in the|Unexpected value' "$models"; then
   failed=1
 fi
 
-# Positive checks, so a reworded stock message cannot hide a regression. String enums fall back to
-# UNKNOWN_DEFAULT_OPEN_API and integer enums to NUMBER_unknown_default_open_api.
+# Positive checks, so a reworded stock message cannot hide a regression. Every enum falls back to
+# UNKNOWN_DEFAULT_OPEN_API (sdk/name-integer-enum-members.js names it in integer enums).
 enums="$(grep -rlE 'static [A-Za-z]+ fromValue\(' "$models" || true)"
 if [ -z "$enums" ]; then
   echo "No enums found under $models." >&2
@@ -51,7 +51,7 @@ fi
 # The stock write adapter removes the additionalProperties key, which deletes the real property of
 # that name from every request body of the models that have one.
 if grep -rlF 'obj.remove("additionalProperties")' "$models"; then
-  echo "Files above drop a real additionalProperties property when writing. Check the write adapter in sdk/java/templates/libraries/okhttp-gson/pojo.mustache." >&2
+  echo "Files above drop a real additionalProperties property when writing. Check the write adapter in sdk/java/templates/libraries/okhttp-gson/JSON.mustache." >&2
   failed=1
 fi
 

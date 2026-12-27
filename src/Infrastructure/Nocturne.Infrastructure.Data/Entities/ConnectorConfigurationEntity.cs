@@ -13,6 +13,8 @@ namespace Nocturne.Infrastructure.Data.Entities;
 [Table("connector_configurations")]
 public class ConnectorConfigurationEntity : ITenantScoped, ISystemTimestamped
 {
+    public const int ModifiedByLength = 200;
+
     /// <summary>
     /// Identifier of the tenant this connector configuration belongs to
     /// </summary>
@@ -58,6 +60,15 @@ public class ConnectorConfigurationEntity : ITenantScoped, ISystemTimestamped
     public string SecretsJson { get; set; } = "{}";
 
     /// <summary>
+    /// The full addresses of the configuration (each property its schema marks <c>x-address</c>) as a
+    /// JSON object of encrypted values by configuration key, encrypted as <see cref="SecretsJson"/> is.
+    /// <see cref="ConfigurationJson"/> holds each in its shown form. Kept apart from
+    /// <see cref="SecretsJson"/>, which says whether the connector holds a secret. Null when none is held.
+    /// </summary>
+    [Column("encrypted_addresses", TypeName = "jsonb")]
+    public string? EncryptedAddressesJson { get; set; }
+
+    /// <summary>
     /// Schema version for migration support when configuration structure changes
     /// </summary>
     [Column("schema_version")]
@@ -75,7 +86,7 @@ public class ConnectorConfigurationEntity : ITenantScoped, ISystemTimestamped
     /// Who last modified the configuration (user email, "system", etc.)
     /// </summary>
     [Column("modified_by")]
-    [MaxLength(200)]
+    [MaxLength(ModifiedByLength)]
     public string? ModifiedBy { get; set; }
 
     /// <summary>
@@ -111,6 +122,18 @@ public class ConnectorConfigurationEntity : ITenantScoped, ISystemTimestamped
     [Column("last_error_message")]
     [MaxLength(LastErrorMessageMaxLength)]
     public string? LastErrorMessage { get; set; }
+
+    /// <summary>Why the most recent sync failed, stored as the wire name of the reason.</summary>
+    [Column("last_error_reason")]
+    public ConnectorSyncReason? LastErrorReason { get; set; }
+
+    /// <summary>What was read when the most recent sync failed, stored as the wire name of the read.</summary>
+    [Column("last_error_read")]
+    public ConnectorRead? LastErrorRead { get; set; }
+
+    /// <summary>The status number the source answered <see cref="LastErrorRead"/> with, if it answered.</summary>
+    [Column("last_error_read_status")]
+    public int? LastErrorReadStatus { get; set; }
 
     /// <summary>
     /// When the error occurred

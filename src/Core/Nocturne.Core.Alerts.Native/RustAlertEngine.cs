@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 
 namespace Nocturne.Core.Alerts.Native;
@@ -40,6 +41,17 @@ public sealed class RustAlertEngineException : Exception
         Rejection is { } error
         && (error.StartsWith("malformed condition", StringComparison.Ordinal)
             || error.StartsWith("unknown condition_type", StringComparison.Ordinal));
+
+    /// <summary>
+    /// The engine rejected the request's <c>renotify</c> as invalid (docs/alerts/engine-semantics.md
+    /// §6.5.7). The fault is in the stored repeat policy, not the engine. A lifecycle action reads
+    /// the policy while it parses its envelope, so there the refusal comes back inside the
+    /// envelope's parse error.
+    /// </summary>
+    public bool IsRenotifyRejection =>
+        Rejection is { } error
+        && (error.StartsWith("invalid renotify: ", StringComparison.Ordinal)
+            || error.StartsWith("invalid request envelope: invalid renotify: ", StringComparison.Ordinal));
 
     /// <summary>
     /// The rule a replay stopped at because it changed more often between two ticks than the
@@ -86,6 +98,31 @@ public static partial class RustAlertEngine
     /// </summary>
     public static TimeSpan HoldBound() => Bound.Value;
 
+    private static readonly Lazy<TimeSpan> Gap = new(AlertsInterop.GetLongGap);
+
+    /// <summary>
+    /// The longest gap in what a rule is judged on that an acknowledgement outlasts
+    /// (docs/alerts/engine-semantics.md §6.5.8); a host reads the readings that arrived late only for a
+    /// longer one.
+    /// </summary>
+    public static TimeSpan LongGap() => Gap.Value;
+
+    private static readonly Lazy<TimeSpan> TrendHistory = new(AlertsInterop.GetSnoozeTrendHistory);
+
+    /// <summary>
+    /// How far before now a host fetches readings for a lapsed snooze's trend gate
+    /// (docs/alerts/engine-semantics.md §6.5).
+    /// </summary>
+    public static TimeSpan SnoozeTrendHistory() => TrendHistory.Value;
+
+    private static readonly Lazy<RenotifyLimits> Limits = new(AlertsInterop.GetRenotifyLimits);
+
+    /// <summary>
+    /// The limits a rule's repeat is held to (docs/alerts/engine-semantics.md §6.5.7); the engine
+    /// refuses a repeat outside them.
+    /// </summary>
+    public static RenotifyLimits RenotifyLimits() => Limits.Value;
+
     private static readonly Lazy<bool> NextChangeReported = new(() => ReportsNextChange(AlertsInterop.Evaluate));
 
     /// <summary>
@@ -108,7 +145,7 @@ public static partial class RustAlertEngine
             {
                 Id = Guid.Empty,
                 ConditionType = "signal_loss",
-                ConditionParams = JsonSerializer.SerializeToElement(new { timeout_minutes = 15 }),
+                ConditionParams = JsonSerializer.SerializeToElement(new { schema_version = 2, timeout_minutes = 15 }),
             },
             Context = JsonSerializer.SerializeToElement(new { last_reading_at = now.AddMinutes(-5) }),
             Now = now,
@@ -147,7 +184,7 @@ public static partial class RustAlertEngine
         Require(response.Timers is not null, "evaluate", "timers");
         Require(response.NotTrue is not null, "evaluate", "not_true");
         Require(response.Tracker is not null, "evaluate", "tracker");
-        Require(response.Tracker!.State is null || response.Tracker.UpdatedAt is not null, "evaluate", "tracker.updated_at");
+        Require(response.Tracker.State is null || response.Tracker.UpdatedAt is not null, "evaluate", "tracker.updated_at");
         return response;
     }
 
@@ -161,10 +198,14 @@ public static partial class RustAlertEngine
         IReadOnlyDictionary<string, DateTime>? timers = null,
         RustTrackerState? tracker = null,
         bool includeLeaves = false,
-        IReadOnlyDictionary<string, DateTime>? notTrue = null)
+        IReadOnlyDictionary<string, DateTime>? notTrue = null,
+        RustSupersession? supersession = null,
+        List<RustArrival>? arrivals = null)
     {
         return Evaluate(new RustEvaluateRequest
         {
+            Arrivals = arrivals,
+            Supersession = supersession,
             Rule = rule,
             Context = context,
             Now = now,
@@ -188,7 +229,7 @@ public static partial class RustAlertEngine
         RustRuleResult? result;
         try
         {
-            result = response.Result!.Value.Deserialize<RustRuleResult>(AlertEnvelopeJson.Options);
+            result = response.Result.Value.Deserialize<RustRuleResult>(AlertEnvelopeJson.Options);
         }
         catch (JsonException ex)
         {
@@ -196,13 +237,19 @@ public static partial class RustAlertEngine
                 $"Rust alert engine returned an unparseable evaluate result at {ex.Path ?? "$"}", ex);
         }
         Require(result is not null, "evaluate", "result");
-        if (result!.Skipped)
+        if (result.Skipped)
             return result;
 
         Require(result.Root is not null, "evaluate", "result.root");
         Require(!leavesRequested || result.Leaves is not null, "evaluate", "result.leaves");
         Require(result.Transition is not null, "evaluate", "result.transition");
         Require((result.Transition == RustTransition.Closed) == (result.CloseReason is not null), "evaluate", "result.close_reason");
+        Require(
+            result.Renotify is null
+                || (result.Renotify.Type == RustLifecycleOutcome.Renotify
+                    && result.Renotify.Interval != result.Renotify.AfterGap),
+            "evaluate", "result.renotify");
+        Require(result.Renotify is not { AfterGap: true } || result.AcknowledgementEnded, "evaluate", "result.acknowledgement_ended");
         return result;
     }
 
@@ -282,11 +329,24 @@ public static partial class RustAlertEngine
     /// </exception>
     public static string Classify(RustClassifyRequest request)
     {
-        ArgumentNullException.ThrowIfNull(request);
-
-        var response = ParseResponse<RustClassifyResponse>(AlertsInterop.Classify(Serialize(request)), "classify");
+        var response = ClassifyRule(request);
         Require(response.ScopeClass is not null, "classify", "scope_class");
-        return response.ScopeClass!;
+        return response.ScopeClass;
+    }
+
+    /// <summary>What a rule has conditions on (<see cref="RustClassifyResponse.AlertsOn"/>). An unclassifiable rule has none.</summary>
+    /// <exception cref="RustAlertEngineException">As for <see cref="Classify"/>.</exception>
+    public static IReadOnlyList<string> AlertsOn(RustClassifyRequest request)
+    {
+        var response = ClassifyRule(request);
+        Require(response.AlertsOn is not null, "classify", "alerts_on");
+        return response.AlertsOn;
+    }
+
+    private static RustClassifyResponse ClassifyRule(RustClassifyRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return ParseResponse<RustClassifyResponse>(AlertsInterop.Classify(Serialize(request)), "classify");
     }
 
     /// <summary>
@@ -304,7 +364,7 @@ public static partial class RustAlertEngine
         var response = ParseResponse<RustWallClockResponse>(
             AlertsInterop.ReferencesWallClock(Serialize(request)), "references_wall_clock");
         Require(response.ReferencesWallClock is not null, "references_wall_clock", "references_wall_clock");
-        return response.ReferencesWallClock!.Value;
+        return response.ReferencesWallClock.Value;
     }
 
     /// <summary>
@@ -322,7 +382,7 @@ public static partial class RustAlertEngine
         var response = ParseResponse<RustRuleReadsResponse>(
             AlertsInterop.RuleReads(Serialize(request)), "rule_reads");
         Require(response.Reads is not null, "rule_reads", "reads");
-        return response.Reads!;
+        return response.Reads;
     }
 
     /// <summary>
@@ -358,6 +418,34 @@ public static partial class RustAlertEngine
         return response;
     }
 
+    /// <summary>
+    /// Rewrites one stored condition tree from condition schema 1 to schema 2
+    /// (docs/alerts/engine-semantics.md §1.5). A tree that cannot be read as schema 1 is a
+    /// <see cref="RustMigrateOutcome.Failed"/> outcome, not an exception.
+    /// </summary>
+    /// <exception cref="RustAlertEngineException">
+    /// The engine rejected the request (<c>ok: false</c>, a malformed envelope) or returned a
+    /// response <see cref="ParseMigrateResponse"/> refuses.
+    /// </exception>
+    public static RustMigrateResponse Migrate(RustMigrateRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        return ParseMigrateResponse(AlertsInterop.Migrate(Serialize(request)));
+    }
+
+    /// <summary>
+    /// A successful migrate envelope carries <c>outcome</c>, a <c>tree</c> when it is
+    /// <c>migrated</c> and an <c>issue</c> when it is <c>failed</c>.
+    /// </summary>
+    internal static RustMigrateResponse ParseMigrateResponse(string responseJson)
+    {
+        var response = ParseResponse<RustMigrateResponse>(responseJson, "migrate");
+        Require(response.Outcome is not null, "migrate", "outcome");
+        Require(response.Outcome != RustMigrateOutcome.Migrated || response.Tree is { ValueKind: JsonValueKind.Object }, "migrate", "tree");
+        Require(response.Outcome != RustMigrateOutcome.Failed || response.Issue is not null, "migrate", "issue");
+        return response;
+    }
+
     /// <summary>Replays a rule set over a series of ticks through the Rust engine.</summary>
     /// <exception cref="RustAlertEngineException">
     /// The engine rejected the request (<c>ok: false</c>) or returned a response
@@ -366,21 +454,22 @@ public static partial class RustAlertEngine
     public static RustReplayResponse Replay(RustReplayRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        return ParseReplayResponse(AlertsInterop.Replay(Serialize(request)), request.IncludeTicks);
+        return ParseReplayResponse(AlertsInterop.Replay(Serialize(request)), request.IncludeTicks, request.IncludeNodes);
     }
 
     /// <summary>
     /// A successful replay envelope carries <c>order</c>, <c>events</c> and
-    /// <c>leaf_transitions</c>, and <c>ticks</c> exactly when they were asked for, with
-    /// <c>met</c> and <c>firing</c> on every rule tick that was not skipped.
+    /// <c>leaf_transitions</c>, and <c>ticks</c> and <c>node_transitions</c> exactly when they were
+    /// asked for, with <c>met</c> and <c>firing</c> on every rule tick that was not skipped.
     /// </summary>
-    internal static RustReplayResponse ParseReplayResponse(string responseJson, bool ticksRequested)
+    internal static RustReplayResponse ParseReplayResponse(string responseJson, bool ticksRequested, bool nodesRequested)
     {
         var response = ParseResponse<RustReplayResponse>(responseJson, "replay");
         Require(response.Order is not null, "replay", "order");
         Require(response.Events is not null, "replay", "events");
         Require(response.LeafTransitions is not null, "replay", "leaf_transitions");
         Require(!ticksRequested || response.Ticks is not null, "replay", "ticks");
+        Require(!nodesRequested || response.NodeTransitions is not null, "replay", "node_transitions");
         foreach (var rule in response.Ticks?.SelectMany(t => t.Rules) ?? [])
             Require(rule.Skipped || (rule.Met is not null && rule.Firing is not null), "replay", "ticks.rules.met");
         return response;
@@ -405,7 +494,7 @@ public static partial class RustAlertEngine
         return response;
     }
 
-    private static void Require(bool present, string operation, string field)
+    private static void Require([DoesNotReturnIf(false)] bool present, string operation, string field)
     {
         if (!present)
             throw new RustAlertEngineException($"Rust alert engine {operation} response is missing '{field}'");

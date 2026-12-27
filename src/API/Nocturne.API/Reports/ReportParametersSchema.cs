@@ -7,6 +7,7 @@ using System.Text.Json.Schema;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using System.Text.RegularExpressions;
+using Nocturne.Core.Models;
 
 namespace Nocturne.API.Reports;
 
@@ -125,8 +126,8 @@ internal static partial class ReportParametersSchema
             schema["description"] = description.Description;
         if (property.GetCustomAttribute<RangeAttribute>() is { } range)
         {
-            schema["minimum"] = JsonValue.Create(Convert.ToDouble(range.Minimum, System.Globalization.CultureInfo.InvariantCulture));
-            schema["maximum"] = JsonValue.Create(Convert.ToDouble(range.Maximum, System.Globalization.CultureInfo.InvariantCulture));
+            schema["minimum"] = JsonValue.Create(SourceNumber.Of(range.Minimum));
+            schema["maximum"] = JsonValue.Create(SourceNumber.Of(range.Maximum));
         }
         if (property.GetCustomAttribute<StringLengthAttribute>() is { } length)
         {
@@ -170,8 +171,7 @@ internal static partial class ReportParametersSchema
     /// <summary>An enum value's words: the member's <see cref="DescriptionAttribute"/>, else its name in words.</summary>
     private static string EnumLabel(Type type, string? wire)
     {
-        var member = type.GetFields(BindingFlags.Public | BindingFlags.Static).FirstOrDefault(f =>
-            (f.GetCustomAttribute<JsonStringEnumMemberNameAttribute>()?.Name ?? f.Name) == wire);
+        var member = EnumWireNames.Parse(type, wire) is { } value ? type.GetField(Enum.GetName(type, value)!) : null;
         return member?.GetCustomAttribute<DescriptionAttribute>()?.Description ?? Words(member?.Name ?? wire ?? string.Empty);
     }
 

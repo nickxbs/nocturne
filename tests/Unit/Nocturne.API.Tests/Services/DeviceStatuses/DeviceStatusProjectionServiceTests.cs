@@ -263,6 +263,23 @@ public class DeviceStatusProjectionServiceTests
     }
 
     [Fact]
+    public void ProjectFromSnapshots_ServesAnUploaderSentAsAStringAsThatString()
+    {
+        var uploader = CreateUploaderSnapshot();
+        uploader.Name = "GG-Host";
+        uploader.AdditionalProperties = new()
+        {
+            ["uploaded:uploader-string"] = JsonSerializer.SerializeToElement(true),
+        };
+
+        var served = NightscoutJsonBody.ToServed(
+            DeviceStatusProjectionService.ProjectFromSnapshots(null, null, uploader, null, null));
+
+        served["uploader"]!.GetValue<string>().Should().Be("GG-Host");
+        served.ToJsonString().Should().NotContain("uploader-string");
+    }
+
+    [Fact]
     public void ProjectAsync_WithUploaderSnapshot_ReassemblesUploaderObject()
     {
         // Arrange
@@ -287,8 +304,40 @@ public class DeviceStatusProjectionServiceTests
         result.Uploader.Temperature.Should().Be(32.5);
         result.Uploader.Name.Should().Be("Pixel 7");
         result.Uploader.Type.Should().Be("phone");
+        (result.IsCharging, result.Uploader.IsCharging).Should().Be((true, true), "the row does not say where the value was sent");
+        result.UploaderBattery.Should().BeNull();
+    }
+
+    [Fact]
+    public void ProjectFromSnapshots_AStringUploaderStoredWithoutTheChargingMarkers_KeepsTheTopLevelValue()
+    {
+        var uploader = CreateUploaderSnapshot();
+        uploader.Name = "GG-Host";
+        uploader.IsCharging = true;
+        uploader.AdditionalProperties = UploadedExtras.OfUploader(
+            new DeviceStatus { Uploader = new UploaderStatus { Name = "GG-Host", SentAsName = true } });
+
+        var result = DeviceStatusProjectionService.ProjectFromSnapshots(null, null, uploader, null, null);
+
         result.IsCharging.Should().BeTrue();
-        result.UploaderBattery.Should().Be(85);
+        result.Uploader!.SentAsName.Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData(true, null)]
+    [InlineData(true, false)]
+    public void ProjectFromSnapshots_TheChargingMarkers_AreNotServedAsKeysOfTheUploader(bool? topLevel, bool? ofUploader)
+    {
+        var uploader = CreateUploaderSnapshot();
+        uploader.IsCharging = true;
+        uploader.AdditionalProperties = UploadedExtras.OfUploader(
+            new DeviceStatus { IsCharging = topLevel, Uploader = new UploaderStatus { IsCharging = ofUploader } });
+
+        var result = DeviceStatusProjectionService.ProjectFromSnapshots(null, null, uploader, null, null);
+
+        (result.IsCharging, result.Uploader!.IsCharging).Should().Be((topLevel, ofUploader));
+        result.Uploader.ExtensionData.Should().BeNull();
     }
 
     #endregion
@@ -421,6 +470,37 @@ public class DeviceStatusProjectionServiceTests
 
     #region ProjectFromSnapshots — Extras
 
+    [Theory]
+    [InlineData(null, null, true)]
+    [InlineData(false, null, false)]
+    [InlineData(true, 50, null)]
+    [InlineData(false, 50, null)]
+    public void ProjectAsync_WithChargingInExtras_ServesItOnlyWithoutAnUploader(bool? hasBlock, int? battery, bool? expected)
+    {
+        var correlationId = Guid.NewGuid();
+        var uploader = hasBlock is null
+            ? null
+            : new UploaderSnapshot
+            {
+                CorrelationId = correlationId,
+                Timestamp = ReferenceTime,
+                HasUploaderBlock = hasBlock.Value,
+                Battery = battery,
+                IsCharging = battery is null ? false : null,
+            };
+        var extras = new DeviceStatusExtras
+        {
+            Id = Guid.NewGuid(),
+            CorrelationId = correlationId,
+            Timestamp = ReferenceTime,
+            Extras = new Dictionary<string, object?> { ["isCharging"] = JsonSerializer.SerializeToElement(true) },
+        };
+
+        var result = DeviceStatusProjectionService.ProjectFromSnapshots(null, null, uploader, null, extras);
+
+        result.IsCharging.Should().Be(expected);
+    }
+
     [Fact]
     public void ProjectAsync_WithExtras_SplatsOntoDocument()
     {
@@ -503,7 +583,7 @@ public class DeviceStatusProjectionServiceTests
     [Fact]
     public void ProjectAsync_WithoutApsSnapshot_ReportsAnchorServerClock()
     {
-        // Orphan pump/uploader records (xDrip+) have no APS anchor; the server clock comes from the
+        // Orphan pump/uploader records (xDrip+) have no APS anchor; srvCreated comes from the
         // same anchor the timestamp uses, in the same precedence.
         var pump = CreatePumpSnapshot();
         pump.CreatedAt = ReferenceTime.AddMinutes(1);
@@ -514,11 +594,45 @@ public class DeviceStatusProjectionServiceTests
 
         var fromPump = DeviceStatusProjectionService.ProjectFromSnapshots(null, pump, uploader, null, null);
         fromPump.SrvCreated.Should().Be(Mills(pump.CreatedAt));
-        fromPump.SrvModified.Should().Be(Mills(pump.ModifiedAt));
+        fromPump.SrvModified.Should().Be(Mills(uploader.ModifiedAt), "its newest row stamps it");
 
         var fromUploader = DeviceStatusProjectionService.ProjectFromSnapshots(null, null, uploader, null, null);
         fromUploader.SrvCreated.Should().Be(Mills(uploader.CreatedAt));
         fromUploader.SrvModified.Should().Be(Mills(uploader.ModifiedAt));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task GetByIdAsync_IsStampedByItsNewestRow_WhicheverThatIs(int newest)
+    {
+        DateTime ChangedAt(int part) => ReferenceTime.AddMinutes(part == newest ? 9 : 1);
+        var aps = CreateApsSnapshot(AidAlgorithm.AndroidAps);
+        aps.ModifiedAt = ChangedAt(0);
+        aps.CorrelationId ??= Guid.NewGuid();
+        var correlation = aps.CorrelationId.Value;
+        var pump = CreatePumpSnapshot();
+        pump.ModifiedAt = ChangedAt(1);
+        var uploader = CreateUploaderSnapshot();
+        uploader.ModifiedAt = ChangedAt(2);
+        var extras = new DeviceStatusExtras
+        {
+            Id = Guid.NewGuid(),
+            CorrelationId = correlation,
+            Timestamp = ReferenceTime,
+            ModifiedAt = ChangedAt(3),
+            Extras = [],
+        };
+        _apsRepo.Setup(r => r.GetByIdAsync(aps.Id, It.IsAny<CancellationToken>())).ReturnsAsync(aps);
+        _pumpRepo.Setup(r => r.GetByCorrelationIdsAsync(It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>())).ReturnsAsync([pump]);
+        _uploaderRepo.Setup(r => r.GetByCorrelationIdsAsync(It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>())).ReturnsAsync([uploader]);
+        _extrasRepo.Setup(r => r.GetByCorrelationIdsAsync(It.IsAny<IEnumerable<Guid>>(), It.IsAny<CancellationToken>())).ReturnsAsync([extras]);
+
+        var status = await _service.GetByIdAsync(aps.Id.ToString(), CancellationToken.None);
+
+        status!.SrvModified.Should().Be(Mills(ReferenceTime.AddMinutes(9)), "a search and the history stamp it so");
     }
 
     [Fact]
@@ -912,9 +1026,20 @@ public class DeviceStatusProjectionServiceTests
 
         (await _service.GetMatchingAsync(parsed, 1, 0, CancellationToken.None)).Should().BeEmpty();
         read.Should().Be(300);
-        read = 0;
-        (await _service.CountMatchingAsync(parsed, CancellationToken.None)).Should().Be(0);
-        read.Should().Be(300);
+    }
+
+    [Fact]
+    public async Task CountMatchingAsync_AFieldCondition_CountsPastTheBudgetOfAList()
+    {
+        ReturnGroupsIncludingDeleted(
+            [.. Enumerable.Range(0, 50).Select(i => StoredStatus($"5f8d0c1e8a7b4c3d9e{i:x6}", i, deleted: i % 5 == 0))]);
+        _service.MaxFilterFetch = 8;
+        _service.CountPageSize = 4;
+
+        var count = await _service.CountMatchingAsync(
+            FindQuery.ParseDeviceStatus("find[isValid]=false"), CancellationToken.None);
+
+        count.Should().Be(10);
     }
 
     [Fact]
@@ -965,6 +1090,71 @@ public class DeviceStatusProjectionServiceTests
                     "find[device]=openaps://rpi&find[created_at][$gte]=2024-01-15T00:00:00Z"),
                 CancellationToken.None))
             .Should().Be(4);
+    }
+
+    private void ReturnGroupsIncludingDeleted(params HistoryRecord<DeviceStatusGroup>[] rows) =>
+        _groupRepo
+            .Setup(r => r.GetIncludingDeletedAsync(
+                It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(),
+                It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((DateTime? _, DateTime? to, string? _, int limit, int offset, bool _, CancellationToken _) =>
+                rows.Where(row => StartsBy(row.Record, to)).Skip(offset).Take(limit).ToArray());
+
+    private static HistoryRecord<DeviceStatusGroup> StoredStatus(string legacyId, int minutesAgo, bool deleted)
+    {
+        var uploader = CreateUploaderSnapshot();
+        uploader.LegacyId = legacyId;
+        uploader.CorrelationId = null;
+        uploader.Timestamp = ReferenceTime.AddMinutes(-minutesAgo);
+        return new HistoryRecord<DeviceStatusGroup>(
+            new DeviceStatusGroup(null, null, uploader, null, uploader.Timestamp), deleted);
+    }
+
+    [Fact]
+    public async Task GetMatchingAsync_IsValidFalse_ReturnsTheDeletedStatusesAndNoLiveOne()
+    {
+        ReturnGroupsIncludingDeleted(
+            StoredStatus(First, 0, deleted: false),
+            StoredStatus(Second, 5, deleted: true),
+            StoredStatus("5f8d0c1e8a7b4c3d9e5f0003", 10, deleted: true));
+
+        var result = await _service.GetMatchingAsync(
+            FindQuery.ParseDeviceStatus("find[isValid]=false"), 10, 0, CancellationToken.None);
+
+        result.Select(s => s.Id).Should().Equal(Second, "5f8d0c1e8a7b4c3d9e5f0003");
+        result.Should().OnlyContain(s => s.IsValid == false);
+    }
+
+    [Fact]
+    public async Task CountMatchingAsync_IsValidFalse_CountsTheDeletedStatusesTheListReturns()
+    {
+        ReturnGroupsIncludingDeleted(
+            StoredStatus(First, 0, deleted: false),
+            StoredStatus(Second, 5, deleted: true));
+        var find = FindQuery.ParseDeviceStatus("find[isValid]=false");
+
+        var count = await _service.CountMatchingAsync(find, CancellationToken.None);
+        var listed = await _service.GetMatchingAsync(find, 10, 0, CancellationToken.None);
+
+        count.Should().Be(1);
+        listed.Should().HaveCount((int)count);
+    }
+
+    [Fact]
+    public async Task GetMatchingAsync_FindThatDoesNotNameIsValid_ReadsLiveStatusesOnly()
+    {
+        ReturnGroups(StoredStatus(First, 0, deleted: false).Record);
+        ReturnGroupsIncludingDeleted(StoredStatus(Second, 5, deleted: true));
+
+        var result = await _service.GetMatchingAsync(
+            FindQuery.ParseDeviceStatus("find[device][$ne]=other"), 10, 0, CancellationToken.None);
+
+        result.Select(s => s.Id).Should().Equal(First);
+        _groupRepo.Verify(
+            r => r.GetIncludingDeletedAsync(
+                It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(),
+                It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()),
+            Times.Never);
     }
 
     #endregion
@@ -1069,6 +1259,21 @@ public class DeviceStatusProjectionServiceTests
 
     #region GetByIdAsync — LegacyId
 
+    /// <summary>The id of an upload mostly names no status, and the hash lookup reads every stored id.</summary>
+    [Fact]
+    public async Task GetByUploadedIdAsync_NeverHashesTheStoredIds()
+    {
+        const string served = "5e00000000000000000000a1";
+        var aps = CreateApsSnapshot(AidAlgorithm.AndroidAps);
+        (aps.LegacyId, aps.CorrelationId) = ("status-1", null);
+        _apsRepo.Setup(r => r.GetByLegacyIdHashAsync(served, It.IsAny<CancellationToken>())).ReturnsAsync(aps);
+
+        (await _service.GetByUploadedIdAsync(served, CancellationToken.None)).Should().BeNull();
+        _apsRepo.Verify(r => r.GetByLegacyIdHashAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+
+        (await _service.GetByIdAsync(served, CancellationToken.None))!.Id.Should().Be("status-1");
+    }
+
     [Fact]
     public async Task GetByIdAsync_WithLegacyId_QueriesByLegacyId()
     {
@@ -1105,7 +1310,11 @@ public class DeviceStatusProjectionServiceTests
             .Setup(r => r.GetAsync(
                 It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(),
                 It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(groups);
+            .ReturnsAsync((DateTime? _, DateTime? to, string? _, int _, int _, bool _, CancellationToken _) =>
+                [.. groups.Where(group => StartsBy(group, to))]);
+
+    private static bool StartsBy(DeviceStatusGroup group, DateTime? to) =>
+        to is null || ((IV4Record?)group.Aps ?? (IV4Record?)group.Pump ?? group.Uploader)!.Timestamp <= to;
 
     private void ReturnOverrides(params StateSpan[] spans) =>
         _stateSpanRepo

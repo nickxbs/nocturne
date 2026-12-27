@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text.Json.Serialization;
 using Nocturne.Core.Models.Serializers;
 
@@ -30,7 +29,7 @@ public static class EntryResponseExtensions
     /// </summary>
     /// <param name="entry">The entry to convert.</param>
     /// <returns>An <see cref="EntryV3Response"/> wrapping the entry.</returns>
-    public static object ToV3Response(this Entry entry)
+    public static EntryV3Response ToV3Response(this Entry entry)
     {
         return new EntryV3Response(entry);
     }
@@ -59,13 +58,13 @@ public static class EntryResponseExtensions
     /// Formats Unix milliseconds to ISO 8601 date string.
     /// </summary>
     /// <param name="mills">Unix timestamp in milliseconds.</param>
-    /// <returns>An ISO 8601 formatted date string, or empty string if <paramref name="mills"/> is zero or negative.</returns>
+    /// <returns>An ISO 8601 formatted date string, or empty string if <paramref name="mills"/> is zero, negative or no time a date can hold.</returns>
     internal static string FormatDateString(long mills)
     {
-        if (mills <= 0)
+        if (mills <= 0 || RepresentableInstant.Of(mills) is not { } at)
             return string.Empty;
 
-        return DateTimeOffset.FromUnixTimeMilliseconds(mills).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+        return IsoTimestamp.Format(at);
     }
 }
 
@@ -132,8 +131,12 @@ public class EntryV1Response
     public double? TrendRate => _entry.TrendRate;
 
     [JsonPropertyName("isCalibration")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    public bool IsCalibration => _entry.IsCalibration;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? IsCalibration => _entry.IsCalibration;
+
+    [JsonPropertyName("sensorMgdlAtPairing")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? SensorMgdlAtPairing => _entry.SensorMgdlAtPairing;
 
     [JsonPropertyName("type")]
     public string Type => _entry.Type;
@@ -174,6 +177,18 @@ public class EntryV1Response
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? Rssi => _entry.Rssi;
 
+    [JsonPropertyName("quality")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Quality => _entry.Quality;
+
+    [JsonPropertyName("sensorStatus")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SensorStatus => _entry.SensorStatus;
+
+    [JsonPropertyName("outsideSensorRange")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? OutsideSensorRange => _entry.OutsideSensorRange;
+
     [JsonPropertyName("slope")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public double? Slope => _entry.Slope;
@@ -201,6 +216,11 @@ public class EntryV1Response
     [JsonPropertyName("isValid")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? IsValid => _entry.IsValid;
+
+    /// <summary>The member of a refused record's echo that <c>TreatmentEcho.RefusalMember</c> names.</summary>
+    [JsonPropertyName("nocturneError")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Refusal => _entry.Refusal;
 
     [JsonPropertyName("isReadOnly")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -288,8 +308,12 @@ public class EntryV3Response
     public double? TrendRate => _entry.TrendRate;
 
     [JsonPropertyName("isCalibration")]
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    public bool IsCalibration => _entry.IsCalibration;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? IsCalibration => _entry.IsCalibration;
+
+    [JsonPropertyName("sensorMgdlAtPairing")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? SensorMgdlAtPairing => _entry.SensorMgdlAtPairing;
 
     [JsonPropertyName("type")]
     public string Type => _entry.Type;
@@ -329,6 +353,18 @@ public class EntryV3Response
     [JsonPropertyName("rssi")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? Rssi => _entry.Rssi;
+
+    [JsonPropertyName("quality")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Quality => _entry.Quality;
+
+    [JsonPropertyName("sensorStatus")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SensorStatus => _entry.SensorStatus;
+
+    [JsonPropertyName("outsideSensorRange")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? OutsideSensorRange => _entry.OutsideSensorRange;
 
     [JsonPropertyName("slope")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

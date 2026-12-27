@@ -6,6 +6,7 @@
   import Pencil from "@lucide/svelte/icons/pencil";
   import { satisfiesScope } from "#lib/authorization/scopes.js";
   import { describeSubmitError } from "#lib/forms/submit-error.js";
+  import { formatList } from "#lib/utils/formatting.js";
   import {
     dismissRawMmolIsf,
     getRawMmolSchedules,
@@ -43,13 +44,14 @@
   }
 
   function storedValues(item: RawMmolSchedule): string {
-    return (item.entries ?? [])
-      .map((e) =>
+    return formatList(
+      (item.entries ?? []).map((e) =>
         item.kind === RawMmolScheduleKind.TargetRange
           ? `${e.time ?? "?"} ${e.low ?? "?"}-${e.high ?? "?"}`
           : `${e.time ?? "?"} ${e.value ?? "?"}`
-      )
-      .join(", ");
+      ),
+      "unit"
+    );
   }
 </script>
 
@@ -59,13 +61,13 @@
     <Alert.Title>Some profile values look like mmol/L</Alert.Title>
     <Alert.Description>
       <p>
-        These values look like mmol/L values stored as mg/dL. Nocturne uses them as mg/dL, so
-        they change insulin and alert calculations. Check each schedule and correct its values.
+        These values look like mmol/L values stored as mg/dL. Nocturne uses them as mg/dL, so they
+        change insulin and alert calculations. Check each schedule and correct its values.
       </p>
       <ul class="mt-3 space-y-2">
         {#each schedules as item (item.id)}
           <li class="flex flex-wrap items-center gap-2">
-            <span class="font-medium">{item.profileName}</span>
+            <span class="font-medium">{item.displayName}</span>
             <span>
               {item.kind === RawMmolScheduleKind.TargetRange
                 ? "Target range"

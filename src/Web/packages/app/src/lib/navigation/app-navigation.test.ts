@@ -34,6 +34,7 @@ const GUEST: NavViewer = {
 const OWNER_ONLY = [
   "Food",
   "Meals",
+  "Notes",
   "Tools",
   "Alerts",
   "Trackers",
@@ -69,15 +70,13 @@ describe("buildAppNavigation", () => {
   it("withholds every owner surface from a public share", () => {
     const visible = titles(REPORTING_SHARE);
 
-    for (const owned of [...OWNER_ONLY, "People"]) {
+    for (const owned of [...OWNER_ONLY, "People", "Goals"]) {
       expect(visible).not.toContain(owned);
     }
   });
 
   it("offers a share nothing beyond the dashboard when its scopes are unknown", () => {
-    expect(titles({ ...GLUCOSE_ONLY_SHARE, grantedScopes: [] })).toEqual([
-      "Dashboard",
-    ]);
+    expect(titles({ ...GLUCOSE_ONLY_SHARE, grantedScopes: [] })).toEqual(["Dashboard"]);
   });
 
   it("groups the timeline with the profile and patient record pages for a member", () => {
@@ -106,18 +105,11 @@ describe("buildAppNavigation", () => {
   });
 
   it("keeps the guest link's read-only navigation", () => {
-    expect(titles(GUEST)).toEqual([
-      "Dashboard",
-      "Calendar",
-      "Therapy timeline",
-      "Reports",
-    ]);
+    expect(titles(GUEST)).toEqual(["Dashboard", "Calendar", "Therapy timeline", "Reports"]);
   });
 
   it("does not narrow a guest link to the share's surfaces", () => {
-    expect(titles({ ...GUEST, grantedScopes: ["glucose.read"] })).toContain(
-      "Reports"
-    );
+    expect(titles({ ...GUEST, grantedScopes: ["glucose.read"] })).toContain("Reports");
   });
 
   it("offers Alerts to a member holding alerts.read or alerts.readwrite", () => {
@@ -145,21 +137,60 @@ describe("buildAppNavigation", () => {
     expect(titles({ ...MEMBER, grantedScopes: ["reports.read"] })).toContain("Reports");
   });
 
+  it("offers Notes to a member who reads treatments, and to no share or guest link", () => {
+    const grantedScopes = ["glucose.read", "reports.read", "treatments.read"];
+    expect(titles({ ...MEMBER, grantedScopes })).toContain("Notes");
+    expect(titles({ ...MEMBER, grantedScopes: ["glucose.read"] })).not.toContain("Notes");
+    expect(titles({ ...REPORTING_SHARE, grantedScopes })).not.toContain("Notes");
+    expect(titles({ ...GUEST, grantedScopes })).not.toContain("Notes");
+  });
+
+  it("offers Goals, after Reports, to a member holding reports.read, and to no one else", () => {
+    const visible = titles(MEMBER);
+    expect(visible.indexOf("Goals")).toBe(visible.indexOf("Reports") + 1);
+    expect(buildAppNavigation(MEMBER).find((item) => item.id === "goals")?.href).toBe("/goals");
+
+    expect(titles({ ...MEMBER, grantedScopes: ["glucose.read", "alerts.read"] })).not.toContain(
+      "Goals"
+    );
+    expect(titles(GUEST)).not.toContain("Goals");
+  });
+
+  it("offers Wrapped, marked new, just above Goals while the year in review is open", () => {
+    const open = { ...MEMBER, wrappedAvailable: true };
+    const visible = titles(open);
+    expect(visible.indexOf("Wrapped")).toBe(visible.indexOf("Goals") - 1);
+    expect(buildAppNavigation(open).find((item) => item.id === "wrapped")).toMatchObject({
+      href: "/wrapped",
+      badge: "new",
+    });
+
+    expect(titles(MEMBER)).not.toContain("Wrapped");
+    expect(titles({ ...open, grantedScopes: ["glucose.read"] })).not.toContain("Wrapped");
+    expect(titles({ ...GUEST, wrappedAvailable: true })).not.toContain("Wrapped");
+    expect(titles({ ...open, tenantless: true })).not.toContain("Wrapped");
+  });
+
   it("offers the platform group only to a platform admin", () => {
     expect(titles(MEMBER)).not.toContain("Platform");
     expect(titles({ ...MEMBER, isPlatformAdmin: true })).toContain("Platform");
   });
 
   it("narrows the site group to the pages a member can use", () => {
-    const site = buildAppNavigation({ ...MEMBER, grantedScopes: ["glucose.read", "reports.read"] })
-      .find((item) => item.id === "site-settings");
+    const site = buildAppNavigation({
+      ...MEMBER,
+      grantedScopes: ["glucose.read", "reports.read"],
+    }).find((item) => item.id === "site-settings");
 
     expect(site?.children?.map((child) => child.href)).toEqual(["/settings/connectors"]);
   });
 
   it("keeps only the pages of the person on a tenantless host", () => {
-    const settings = buildAppNavigation({ ...MEMBER, isPlatformAdmin: true, tenantless: true })
-      .filter((item) => item.children?.some((child) => child.href.startsWith("/settings")));
+    const settings = buildAppNavigation({
+      ...MEMBER,
+      isPlatformAdmin: true,
+      tenantless: true,
+    }).filter((item) => item.children?.some((child) => child.href.startsWith("/settings")));
 
     expect(settings.map((item) => item.id)).toEqual(["settings"]);
     expect(settings[0]!.children!.map((child) => child.href)).toEqual([
@@ -169,8 +200,8 @@ describe("buildAppNavigation", () => {
     ]);
   });
 
-  it("leaves Teams out of the settings for the demo visitor", () => {
-    const hrefs = buildAppNavigation({ ...MEMBER, refusedAsDemoSubject: true })
+  it("leaves Teams out of the settings for a viewer who may not read teams", () => {
+    const hrefs = buildAppNavigation({ ...MEMBER, canReadTeams: false })
       .flatMap((item) => item.children ?? [])
       .map((child) => child.href);
 
@@ -180,9 +211,7 @@ describe("buildAppNavigation", () => {
 
   it("offers the tenant switcher only to a member holding more than one", () => {
     expect(titles({ ...MEMBER, tenantCount: 2 })).toContain("People");
-    expect(titles({ ...REPORTING_SHARE, tenantCount: 2 })).not.toContain(
-      "People"
-    );
+    expect(titles({ ...REPORTING_SHARE, tenantCount: 2 })).not.toContain("People");
   });
 });
 
@@ -200,12 +229,8 @@ describe("trackers, community and legacy", () => {
     expect(hrefs("community")).toEqual(["/community"]);
   });
 
-  it("files the Nightscout move and the compatibility pages under Legacy", () => {
-    expect(hrefs("legacy")).toEqual([
-      "/settings/migration",
-      "/compatibility",
-      "/compatibility/test",
-    ]);
+  it("files the Nightscout move under Legacy", () => {
+    expect(hrefs("legacy")).toEqual(["/settings/migration"]);
   });
 });
 
@@ -237,9 +262,6 @@ describe("readOnlyNav", () => {
 
   it.each(RETITLINGS)("keeps a public share's entries under %s", (_, title) => {
     expect(ids(readOnlyNav(retitled(title), GLUCOSE_ONLY_SHARE))).toEqual(["dashboard"]);
-    expect(ids(readOnlyNav(retitled(title), REPORTING_SHARE))).toEqual([
-      "dashboard",
-      "reports",
-    ]);
+    expect(ids(readOnlyNav(retitled(title), REPORTING_SHARE))).toEqual(["dashboard", "reports"]);
   });
 });

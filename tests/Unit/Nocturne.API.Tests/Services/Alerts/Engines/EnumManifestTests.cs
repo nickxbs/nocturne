@@ -5,7 +5,6 @@ using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using Nocturne.Alerts.Corpus;
 using Nocturne.API.Services.Alerts;
-using Nocturne.API.Services.Alerts.Conditions;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Alerts;
 using Xunit;
@@ -49,6 +48,7 @@ internal static class EnumManifest
             ["SensorState"] = WireNames<SensorState>(),
             ["ForecastCurve"] = WireNames<ForecastCurve>(),
             ["AlertLimitFact"] = WireNames<AlertLimitFact>(),
+            ["AlertWindowExtreme"] = WireNames<AlertWindowExtreme>(),
             ["PayloadFields"] = PayloadFields(),
         };
         var json = root.ToJsonString(new JsonSerializerOptions

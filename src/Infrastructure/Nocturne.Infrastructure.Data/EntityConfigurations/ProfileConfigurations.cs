@@ -10,12 +10,6 @@ internal sealed class ProfileActivationEntityConfiguration : IEntityTypeConfigur
     public void Configure(EntityTypeBuilder<ProfileActivationEntity> entity)
     {
         entity
-            .HasIndex(e => new { e.TenantId, e.Timestamp })
-            .HasDatabaseName("ix_profile_activations_tenant_start_timestamp")
-            .IsDescending(false, true)
-            .HasFilter("deleted_at IS NULL");
-
-        entity
             .Property(e => e.Timestamp)
             .HasColumnName("start_timestamp");
 
@@ -39,13 +33,32 @@ internal sealed class ProfileActivationEntityConfiguration : IEntityTypeConfigur
     }
 }
 
-internal sealed class TherapySettingsEntityConfiguration : IEntityTypeConfiguration<TherapySettingsEntity>
+internal sealed class RemoteControlRegistrationEntityConfiguration : IEntityTypeConfiguration<RemoteControlRegistrationEntity>
 {
-    public void Configure(EntityTypeBuilder<TherapySettingsEntity> entity)
+    public void Configure(EntityTypeBuilder<RemoteControlRegistrationEntity> entity)
     {
-        entity
-            .HasIndex(e => new { e.TenantId, e.Timestamp })
-            .HasDatabaseName("ix_therapy_settings_tenant_timestamp")
-            .IsDescending(false, true);
+        entity.HasIndex(e => new { e.TenantId, e.DataSource })
+            .IsUnique()
+            .HasDatabaseName("ix_remote_control_registrations_tenant_data_source");
+
+        entity.HasOne<TenantEntity>()
+            .WithMany()
+            .HasForeignKey(e => e.TenantId)
+            .OnDelete(DeleteBehavior.Cascade);
+    }
+}
+
+internal sealed class RemoteControlChangeEntityConfiguration : IEntityTypeConfiguration<RemoteControlChangeEntity>
+{
+    public void Configure(EntityTypeBuilder<RemoteControlChangeEntity> entity)
+    {
+        entity.HasIndex(e => e.TenantId)
+            .IsUnique()
+            .HasDatabaseName("ix_remote_control_changes_tenant");
+
+        entity.HasOne<TenantEntity>()
+            .WithMany()
+            .HasForeignKey(e => e.TenantId)
+            .OnDelete(DeleteBehavior.Cascade);
     }
 }

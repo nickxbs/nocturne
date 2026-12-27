@@ -9,7 +9,6 @@ using Nocturne.Connectors.GoogleHealth.Configurations;
 using Nocturne.Connectors.GoogleHealth.Services;
 using Nocturne.Core.Contracts.Connectors;
 using Nocturne.Core.Contracts.Health;
-using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Tests.Shared.Infrastructure;
 using Xunit;
 
@@ -61,7 +60,38 @@ public class GoogleHealthSessionStoreTests : IDisposable
 
         secrets.Keys.Should().BeEquivalentTo(removeAccount ? [] : new[] { "accountKey" });
         configurations.Verify(service => service.SaveConfigurationAsync(
-            It.IsAny<string>(), It.IsAny<JsonDocument>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+            It.IsAny<string>(), It.IsAny<JsonDocument>(), It.IsAny<string?>(), It.IsAny<IReadOnlyCollection<UnreadableAddress>?>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task A_session_is_not_given_up_while_the_instance_has_no_client()
+    {
+        var store = Store(out _, platform: new FixedGoogleHealthPlatformSettings(new GoogleHealthPlatformOptions()));
+
+        var changed = await store.IssuedToAnotherClientAsync(
+            new GoogleHealthConnectorConfiguration { RefreshToken = "refresh", SessionClientId = TestPlatform.ClientId });
+
+        changed.Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(" ")]
+    [InlineData("refresh")]
+    public async Task Only_a_stored_refresh_token_is_a_session_and_reading_it_does_not_call_google(string? refreshToken)
+    {
+        var store = Store(out _);
+
+        var session = await store.CurrentAsync(new GoogleHealthConnectorConfiguration
+        {
+            RefreshToken = refreshToken,
+            GrantedScopes = "scope-a scope-b"
+        });
+
+        if (refreshToken == "refresh")
+            session.Should().BeEquivalentTo(new { RefreshToken = "refresh", Scopes = new[] { "scope-a", "scope-b" }, AccessToken = (string?)null });
+        else
+            session.Should().BeNull();
     }
 
     private readonly Guid tenantId = Guid.NewGuid();
@@ -70,7 +100,7 @@ public class GoogleHealthSessionStoreTests : IDisposable
 
     private GoogleHealthSessionStore Store(
         out Mock<IConnectorConfigurationService> configurations, HttpMessageHandler? handler = null,
-        TimeSpan? revokeTimeout = null, TimeProvider? time = null)
+        TimeSpan? revokeTimeout = null, TimeProvider? time = null, IGoogleHealthPlatformSettings? platform = null)
     {
         holders.Setup(value => value.HoldAsync(tenantId, It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .Callback(() => tokenStoredWhenHeld.Add(secrets.ContainsKey("refreshToken")))
@@ -92,21 +122,19 @@ public class GoogleHealthSessionStoreTests : IDisposable
                 ConnectorName = "GoogleHealth",
                 Configuration = JsonDocument.Parse("""{"enabled":true}""")
             });
-        var tenant = new Mock<ITenantAccessor>();
-        tenant.SetupGet(accessor => accessor.IsResolved).Returns(true);
-        tenant.SetupGet(accessor => accessor.TenantId).Returns(tenantId);
+        var tenant = SettableTenantAccessor.Resolved(tenantId);
         var http = new HttpClient(handler ?? new ThrowingHandler());
         _httpClients.Add(http);
         var oauth = new GoogleHealthAuthTokenProvider(
             http,
-            new ConnectorTokenCache(),
+            new ConnectorTokenCache(TimeProvider.System),
             new ConnectorServerResolver<GoogleHealthConnectorConfiguration>(null, null, null),
-            tenant.Object,
+            tenant,
             TestPlatform.Options(),
             NullLogger<GoogleHealthAuthTokenProvider>.Instance,
-            Mock.Of<IRetryDelayStrategy>());
+            Mock.Of<IRetryDelayStrategy>(), timeProvider: TimeProvider.System);
         return new GoogleHealthSessionStore(
-            configurations.Object, oauth, holders.Object, tenant.Object, TestPlatform.Options(),
+            configurations.Object, oauth, holders.Object, tenant, platform ?? TestPlatform.Options(),
             NullLogger<GoogleHealthSessionStore>.Instance, time ?? TimeProvider.System, revokeTimeout);
     }
 
@@ -212,13 +240,19 @@ public class GoogleHealthSessionStoreTests : IDisposable
     [Fact]
     public async Task Storing_a_session_holds_its_account_before_the_token_is_saved()
     {
-        secrets.Clear();
+        secrets = new() { ["clientSecret"] = "former-tenant-secret" };
         var store = Store(out _);
 
         await store.StoreAsync(new("refresh", ["scope-a"]), "account", Guid.NewGuid(), default);
 
         tokenStoredWhenHeld.Should().Equal(false);
-        secrets["refreshToken"].Should().Be("refresh");
+        secrets.Should().Equal(new Dictionary<string, string>
+        {
+            ["clientId"] = TestPlatform.ClientId,
+            ["refreshToken"] = "refresh",
+            ["grantedScopes"] = "scope-a",
+            ["accountKey"] = "account"
+        });
         holders.Verify(value => value.HoldAsync(tenantId, "account", It.IsAny<CancellationToken>()), Times.Once);
     }
 

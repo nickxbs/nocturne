@@ -1,17 +1,20 @@
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
-using Moq;
+using Nocturne.API.Authorization;
 using Nocturne.API.Helpers;
 using Nocturne.API.Services.Analytics;
 using Nocturne.API.Services.ChartData;
+using Nocturne.API.Tests.TestDoubles;
+using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Contracts.Profiles.Resolvers;
 using Nocturne.Core.Contracts.Repositories;
 using Nocturne.Core.Contracts.V4.Repositories;
-using Nocturne.Core.Models;
+using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.Basal;
 using Nocturne.Core.Models.V4;
-using Nocturne.Infrastructure.Data.Entities;
+using Nocturne.Infrastructure.Data.Services;
+using Nocturne.Tests.Shared.Mocks;
 
 namespace Nocturne.API.Tests.Services.Analytics;
 
@@ -36,13 +39,11 @@ public class ChartDataServiceTests
     public class BuildGlucoseDataTests
     {
         [Fact]
-        public void EmptyList_ReturnsEmptyData_And_DefaultYMax()
+        public void EmptyList_ReturnsEmptyData()
         {
-            var (data, yMax) = ChartDataService.BuildGlucoseData(new List<SensorGlucose>());
+            var data = ChartDataService.BuildGlucoseData(new List<SensorGlucose>());
 
             data.Should().BeEmpty();
-            // maxSgv defaults to 280 when no data, so yMax = Min(400, Max(280, 280) + 20) = 300
-            yMax.Should().Be(300);
         }
 
         [Fact]
@@ -58,14 +59,12 @@ public class ChartDataServiceTests
                 },
             };
 
-            var (data, yMax) = ChartDataService.BuildGlucoseData(readings);
+            var data = ChartDataService.BuildGlucoseData(readings);
 
             data.Should().HaveCount(1);
             data[0].Time.Should().Be(TestMills);
             data[0].Sgv.Should().Be(120.0);
             data[0].Direction.Should().Be("Flat");
-            // maxSgv=120, yMax = Min(400, Max(280, 120) + 20) = Min(400, 300) = 300
-            yMax.Should().Be(300);
         }
 
         [Fact]
@@ -81,7 +80,7 @@ public class ChartDataServiceTests
                 },
             };
 
-            var (data, _) = ChartDataService.BuildGlucoseData(readings);
+            var data = ChartDataService.BuildGlucoseData(readings);
 
             data[0].Direction.Should().Be("NOT COMPUTABLE");
         }
@@ -105,7 +104,7 @@ public class ChartDataServiceTests
                 },
             };
 
-            var (data, _) = ChartDataService.BuildGlucoseData(readings);
+            var data = ChartDataService.BuildGlucoseData(readings);
 
             data.Should().HaveCount(2);
             data.Should().OnlyContain(g => g.Sgv > 0);
@@ -121,7 +120,7 @@ public class ChartDataServiceTests
                 new() { Timestamp = DateTimeOffset.FromUnixTimeMilliseconds(TestMills + 1000).UtcDateTime, Mgdl = 130.0 },
             };
 
-            var (data, _) = ChartDataService.BuildGlucoseData(readings);
+            var data = ChartDataService.BuildGlucoseData(readings);
 
             data.Should().HaveCount(3);
             data[0].Time.Should().Be(TestMills);
@@ -137,27 +136,9 @@ public class ChartDataServiceTests
                 new() { Timestamp = DateTimeOffset.FromUnixTimeMilliseconds(TestMills).UtcDateTime, Mgdl = 120.0, Direction = null },
             };
 
-            var (data, _) = ChartDataService.BuildGlucoseData(readings);
+            var data = ChartDataService.BuildGlucoseData(readings);
 
             data[0].Direction.Should().BeNull();
-        }
-
-        [Theory]
-        [InlineData(100, 300)] // maxSgv=100 < 280, yMax = Min(400, 280+20) = 300
-        [InlineData(280, 300)] // maxSgv=280 = 280, yMax = Min(400, 280+20) = 300
-        [InlineData(300, 320)] // maxSgv=300 > 280, yMax = Min(400, 300+20) = 320
-        [InlineData(390, 400)] // maxSgv=390, yMax = Min(400, 390+20) = 400
-        [InlineData(500, 400)] // maxSgv=500, yMax = Min(400, 500+20) = 400
-        public void YMaxCalculation_VariousMgdlValues(double mgdl, double expectedYMax)
-        {
-            var readings = new List<SensorGlucose>
-            {
-                new() { Timestamp = DateTimeOffset.FromUnixTimeMilliseconds(TestMills).UtcDateTime, Mgdl = mgdl },
-            };
-
-            var (_, yMax) = ChartDataService.BuildGlucoseData(readings);
-
-            yMax.Should().Be(expectedYMax);
         }
     }
 
@@ -458,10 +439,9 @@ public class ChartDataServiceTests
         }
 
         [Theory]
-        [InlineData(Nocturne.Core.Constants.DataSources.SensorSessionInference, true)]
-        [InlineData(Nocturne.Core.Constants.DataSources.XDrip, false)]
-        [InlineData(null, false)]
-        public void DeviceEvent_CarriesWhetherItWasInferred(string? dataSource, bool inferred)
+        [InlineData(true)]
+        [InlineData(false)]
+        public void DeviceEvent_CarriesWhetherItWasInferred(bool inferred)
         {
             var deviceEvents = new List<DeviceEvent>
             {
@@ -469,7 +449,7 @@ public class ChartDataServiceTests
                 {
                     EventType = DeviceEventType.SensorStart,
                     Timestamp = DateTimeOffset.FromUnixTimeMilliseconds(TestMills).UtcDateTime,
-                    DataSource = dataSource,
+                    IsInferred = inferred,
                 },
             };
 
@@ -538,7 +518,25 @@ public class ChartDataServiceTests
             result[2].EventType.Should().Be(DeviceEventType.CannulaChange);
             result[2].Color.Should().Be(ChartColor.InsulinBolus);
             result[3].EventType.Should().Be(DeviceEventType.TransmitterSensorInsert);
-            result[3].Color.Should().Be(ChartColor.GlucoseInRange);
+            result[3].Color.Should().Be(ChartColor.MutedForeground);
+        }
+
+        [Theory]
+        [InlineData(DeviceEventType.PodChange, LegacyConsumableKind.Site)]
+        [InlineData(DeviceEventType.SensorChange, LegacyConsumableKind.Sensor)]
+        [InlineData(DeviceEventType.ReservoirChange, LegacyConsumableKind.Reservoir)]
+        [InlineData(DeviceEventType.PumpBatteryChange, LegacyConsumableKind.PumpBattery)]
+        [InlineData(DeviceEventType.SensorStop, null)]
+        public void DeviceEvent_CarriesWhatItRenews(DeviceEventType kind, LegacyConsumableKind? renewal)
+        {
+            var deviceEvents = new List<DeviceEvent>
+            {
+                new() { EventType = kind, Timestamp = DateTimeOffset.FromUnixTimeMilliseconds(TestMills).UtcDateTime },
+            };
+
+            var result = ChartDataService.BuildDeviceEventMarkers(deviceEvents);
+
+            result.Should().ContainSingle().Which.Renewal.Should().Be(renewal);
         }
     }
 
@@ -1048,170 +1046,6 @@ public class ChartDataServiceTests
 
     #endregion
 
-    #region ExtractBasalDeliveryMetadata Tests
-
-    public class ExtractBasalDeliveryMetadataTests
-    {
-        [Fact]
-        public void NoMetadata_ReturnsDefaultRateAndScheduled()
-        {
-            var span = new StateSpan { Metadata = null };
-
-            var (rate, origin) = ChartDataService.ExtractBasalDeliveryMetadata(span, 1.0);
-
-            rate.Should().Be(1.0);
-            origin.Should().Be(BasalDeliveryOrigin.Scheduled);
-        }
-
-        [Fact]
-        public void EmptyMetadata_ReturnsDefaultRateAndScheduled()
-        {
-            var span = new StateSpan { Metadata = new Dictionary<string, object>() };
-
-            var (rate, origin) = ChartDataService.ExtractBasalDeliveryMetadata(span, 1.0);
-
-            rate.Should().Be(1.0);
-            origin.Should().Be(BasalDeliveryOrigin.Scheduled);
-        }
-
-        [Fact]
-        public void DoubleRate_ExtractsCorrectly()
-        {
-            var span = new StateSpan
-            {
-                Metadata = new Dictionary<string, object> { ["rate"] = 0.8 },
-            };
-
-            var (rate, _) = ChartDataService.ExtractBasalDeliveryMetadata(span, 1.0);
-
-            rate.Should().Be(0.8);
-        }
-
-        [Fact]
-        public void JsonElementRate_ExtractsCorrectly()
-        {
-            var rateElement = JsonSerializer.SerializeToElement(0.65);
-            var span = new StateSpan
-            {
-                Metadata = new Dictionary<string, object> { ["rate"] = rateElement },
-            };
-
-            var (rate, _) = ChartDataService.ExtractBasalDeliveryMetadata(span, 1.0);
-
-            rate.Should().Be(0.65);
-        }
-
-        [Fact]
-        public void StringOrigin_Algorithm()
-        {
-            var span = new StateSpan
-            {
-                Metadata = new Dictionary<string, object> { ["origin"] = "Algorithm" },
-            };
-
-            var (_, origin) = ChartDataService.ExtractBasalDeliveryMetadata(span, 1.0);
-
-            origin.Should().Be(BasalDeliveryOrigin.Algorithm);
-        }
-
-        [Fact]
-        public void StringOrigin_Manual()
-        {
-            var span = new StateSpan
-            {
-                Metadata = new Dictionary<string, object> { ["origin"] = "Manual" },
-            };
-
-            var (_, origin) = ChartDataService.ExtractBasalDeliveryMetadata(span, 1.0);
-
-            origin.Should().Be(BasalDeliveryOrigin.Manual);
-        }
-
-        [Fact]
-        public void StringOrigin_Suspended()
-        {
-            var span = new StateSpan
-            {
-                Metadata = new Dictionary<string, object> { ["origin"] = "Suspended" },
-            };
-
-            var (_, origin) = ChartDataService.ExtractBasalDeliveryMetadata(span, 1.0);
-
-            origin.Should().Be(BasalDeliveryOrigin.Suspended);
-        }
-
-        [Fact]
-        public void StringOrigin_Scheduled_IsDefault()
-        {
-            var span = new StateSpan
-            {
-                Metadata = new Dictionary<string, object> { ["origin"] = "Scheduled" },
-            };
-
-            var (_, origin) = ChartDataService.ExtractBasalDeliveryMetadata(span, 1.0);
-
-            origin.Should().Be(BasalDeliveryOrigin.Scheduled);
-        }
-
-        [Fact]
-        public void StringOrigin_Unknown_DefaultsToScheduled()
-        {
-            var span = new StateSpan
-            {
-                Metadata = new Dictionary<string, object> { ["origin"] = "SomethingElse" },
-            };
-
-            var (_, origin) = ChartDataService.ExtractBasalDeliveryMetadata(span, 1.0);
-
-            origin.Should().Be(BasalDeliveryOrigin.Scheduled);
-        }
-
-        [Fact]
-        public void JsonElementOrigin_ExtractsCorrectly()
-        {
-            var originElement = JsonSerializer.SerializeToElement("Algorithm");
-            var span = new StateSpan
-            {
-                Metadata = new Dictionary<string, object> { ["origin"] = originElement },
-            };
-
-            var (_, origin) = ChartDataService.ExtractBasalDeliveryMetadata(span, 1.0);
-
-            origin.Should().Be(BasalDeliveryOrigin.Algorithm);
-        }
-
-        [Fact]
-        public void BothRateAndOrigin_ExtractedTogether()
-        {
-            var span = new StateSpan
-            {
-                Metadata = new Dictionary<string, object> { ["rate"] = 0.5, ["origin"] = "Manual" },
-            };
-
-            var (rate, origin) = ChartDataService.ExtractBasalDeliveryMetadata(span, 1.0);
-
-            rate.Should().Be(0.5);
-            origin.Should().Be(BasalDeliveryOrigin.Manual);
-        }
-
-        [Fact]
-        public void CaseInsensitiveOrigin()
-        {
-            var span = new StateSpan
-            {
-                Metadata = new Dictionary<string, object> { ["origin"] = "ALGORITHM" },
-            };
-
-            var (_, origin) = ChartDataService.ExtractBasalDeliveryMetadata(span, 1.0);
-
-            origin.Should().Be(BasalDeliveryOrigin.Algorithm);
-        }
-    }
-
-    #endregion
-
-
-
     #region ChartColorMapper Tests
 
     public class ChartColorMapperTests
@@ -1229,6 +1063,17 @@ public class ChartDataServiceTests
         [InlineData("Suspended", ChartColor.PumpModeSuspended)]
         [InlineData("Off", ChartColor.PumpModeOff)]
         public void FromPumpMode_KnownStates(string state, ChartColor expected)
+        {
+            ChartColorMapper.FromPumpMode(state).Should().Be(expected);
+        }
+
+        [Theory]
+        [InlineData("suspended", ChartColor.PumpModeSuspended)]
+        [InlineData("SUSPENDED", ChartColor.PumpModeSuspended)]
+        [InlineData("automatic", ChartColor.PumpModeAutomatic)]
+        [InlineData("8", ChartColor.PumpModeManual)]
+        [InlineData(" Suspended", ChartColor.PumpModeManual)]
+        public void FromPumpMode_ReadsTheStateAsThePumpModeLinesDo(string state, ChartColor expected)
         {
             ChartColorMapper.FromPumpMode(state).Should().Be(expected);
         }
@@ -1277,7 +1122,8 @@ public class ChartDataServiceTests
         [InlineData(DeviceEventType.PodChange, ChartColor.InsulinBolus)]
         [InlineData(DeviceEventType.ReservoirChange, ChartColor.InsulinBasal)]
         [InlineData(DeviceEventType.CannulaChange, ChartColor.InsulinBolus)]
-        [InlineData(DeviceEventType.TransmitterSensorInsert, ChartColor.GlucoseInRange)]
+        [InlineData(DeviceEventType.PodActivated, ChartColor.InsulinBolus)]
+        [InlineData(DeviceEventType.TransmitterSensorInsert, ChartColor.MutedForeground)]
         public void FromDeviceEvent_AllTypes(DeviceEventType type, ChartColor expected)
         {
             ChartColorMapper.FromDeviceEvent(type).Should().Be(expected);
@@ -1369,6 +1215,7 @@ public class ChartDataServiceTests
         [InlineData(BasalDeliveryOrigin.Scheduled, ChartColor.InsulinBasal)]
         [InlineData(BasalDeliveryOrigin.Algorithm, ChartColor.InsulinTempBasal)]
         [InlineData(BasalDeliveryOrigin.Manual, ChartColor.InsulinTempBasal)]
+        [InlineData(BasalDeliveryOrigin.ExtendedBolus, ChartColor.InsulinExtendedBolus)]
         [InlineData(BasalDeliveryOrigin.Suspended, ChartColor.PumpModeSuspended)]
         [InlineData(BasalDeliveryOrigin.Inferred, ChartColor.InsulinBasal)]
         public void FillFromBasalOrigin_AllOrigins(BasalDeliveryOrigin origin, ChartColor expected)
@@ -1392,6 +1239,7 @@ public class ChartDataServiceTests
         [Theory]
         [InlineData(BasalDeliveryOrigin.Algorithm, ChartColor.InsulinBolus)]
         [InlineData(BasalDeliveryOrigin.Manual, ChartColor.InsulinBolus)]
+        [InlineData(BasalDeliveryOrigin.ExtendedBolus, ChartColor.InsulinExtendedBolus)]
         [InlineData(BasalDeliveryOrigin.Suspended, ChartColor.PumpModeSuspended)]
         [InlineData(BasalDeliveryOrigin.Inferred, ChartColor.InsulinBasal)]
         public void StrokeFromBasalOrigin_AllOrigins(
@@ -1463,9 +1311,54 @@ public class ChartDataServiceTests
         }
 
         [Fact]
+        public void APumpClockAheadOfItsUploadDatesFromTheUpload()
+        {
+            var status = Pump(Now - 120 * Minute, Iso(Now + 60 * Minute));
+
+            ChartDataService.LastPumpSyncMills([], status).Should().Be(Now - 120 * Minute);
+        }
+
+        [Fact]
         public void AStatusWithoutAPumpClockDatesFromItsUpload()
         {
             ChartDataService.LastPumpSyncMills([], Pump(Now - Minute, null)).Should().Be(Now - Minute);
+        }
+
+        private static PumpSnapshot Stored(string extras) =>
+            new()
+            {
+                Timestamp = DateTimeOffset.FromUnixTimeMilliseconds(Now).UtcDateTime,
+                Clock = Iso(Now),
+                AdditionalProperties = JsonSerializer.Deserialize<Dictionary<string, object?>>(extras),
+            };
+
+        /// <summary>AAPS sends the time of the upload as the pump clock.</summary>
+        [Theory]
+        [InlineData(-40, -40)]
+        [InlineData(5, 0)]
+        public void AStatusFromAaps_DatesFromTheContactItSends_AndNeverAfterItsUpload(int sentMinutes, int expectedMinutes)
+        {
+            var status = Stored($$"""
+                { "uploaded:pump": { "status": { "timestamp": "{{Iso(Now + sentMinutes * Minute)}}" } }, "Version": "3.3.0" }
+                """);
+
+            ChartDataService.PumpContactMills(status).Should().Be(Now + expectedMinutes * Minute);
+        }
+
+        [Theory]
+        [InlineData("""{ "uploaded:pump": { "status": { "timestamp": "not a time" } }, "Version": "3.3.0" }""")]
+        [InlineData("""{ "uploaded:pump": { "status": { "timestamp": 5 } }, "Version": "3.3.0" }""")]
+        [InlineData("""{ "uploaded:pump": { "status": "normal" }, "Version": "3.3.0" }""")]
+        [InlineData("""{ "uploaded:pump": { "serial": "1" }, "Version": "3.3.0" }""")]
+        [InlineData("""{ "Version": "3.3.0" }""")]
+        [InlineData("""{ "uploaded:pump": { "status": { "timestamp": "2023-11-14T12:00:00Z" } } }""")]
+        [InlineData("null")]
+        public void AStatusWithNoContactFromAaps_DatesFromItsPumpClock(string extras)
+        {
+            var status = Stored(extras);
+            status.Clock = Iso(Now - 3 * Minute);
+
+            ChartDataService.PumpContactMills(status).Should().Be(Now - 3 * Minute);
         }
 
         [Fact]
@@ -1475,6 +1368,19 @@ public class ChartDataServiceTests
             var status = Pump(Now - 2 * Minute, Iso(Now - 180 * Minute));
 
             ChartDataService.LastPumpSyncMills([running], status).Should().Be(Now - 170 * Minute);
+        }
+
+        [Theory]
+        [InlineData(-10, -5)]
+        [InlineData(-3, -3)]
+        public void APumpThatAapsLostDuringATempBasal_DatesFromItsContact_OrFromTheLaterStart(int startMinutes, int expectedMinutes)
+        {
+            var running = Basal(Now + startMinutes * Minute, Now + 50 * Minute);
+            var status = Stored($$"""
+                { "uploaded:pump": { "status": { "timestamp": "{{Iso(Now - 5 * Minute)}}" } }, "Version": "3.3.0" }
+                """);
+
+            ChartDataService.LastPumpSyncMills([running], status).Should().Be(Now + expectedMinutes * Minute);
         }
 
         [Fact]
@@ -1519,7 +1425,7 @@ public class ChartDataServiceTests
         {
             var running = Basal(Start - 20 * Minute, Start + 10 * Minute);
 
-            Spans(ChartDataService.SelectDisplayTempBasals([running], Start, End, End)).Should().Equal(Span(running));
+            Spans(ChartDataService.SelectDisplayTempBasals([running], PumpSuspensions.None, Start, End, End)).Should().Equal(Span(running));
         }
 
         [Fact]
@@ -1527,7 +1433,7 @@ public class ChartDataServiceTests
         {
             var ended = Basal(Start - 60 * Minute, Start - 10 * Minute);
 
-            ChartDataService.SelectDisplayTempBasals([ended], Start, End, End).Should().BeEmpty();
+            ChartDataService.SelectDisplayTempBasals([ended], PumpSuspensions.None, Start, End, End).Should().BeEmpty();
         }
 
         [Fact]
@@ -1535,7 +1441,7 @@ public class ChartDataServiceTests
         {
             var later = Basal(End + Minute, End + 30 * Minute);
 
-            ChartDataService.SelectDisplayTempBasals([later], Start, End, End).Should().BeEmpty();
+            ChartDataService.SelectDisplayTempBasals([later], PumpSuspensions.None, Start, End, End).Should().BeEmpty();
         }
 
         [Fact]
@@ -1544,7 +1450,7 @@ public class ChartDataServiceTests
             var running = Basal(Start - 3 * 60 * Minute, null);
             var later = Basal(Start + 30 * Minute, Start + 60 * Minute);
 
-            Spans(ChartDataService.SelectDisplayTempBasals([running, later], Start, End, End))
+            Spans(ChartDataService.SelectDisplayTempBasals([running, later], PumpSuspensions.None, Start, End, End))
                 .Should().Equal((Start - 3 * 60 * Minute, Start + 30 * Minute), Span(later));
         }
 
@@ -1553,7 +1459,7 @@ public class ChartDataServiceTests
         {
             var cancel = Cancel(Start - 4 * 60 * Minute);
 
-            ChartDataService.SelectDisplayTempBasals([cancel], Start, End, End).Should().BeEmpty();
+            ChartDataService.SelectDisplayTempBasals([cancel], PumpSuspensions.None, Start, End, End).Should().BeEmpty();
         }
 
         [Fact]
@@ -1562,7 +1468,7 @@ public class ChartDataServiceTests
             var touching = Basal(Start - 30 * Minute, Start);
             var overlapping = Basal(Start - 30 * Minute, Start + Minute);
 
-            Spans(ChartDataService.SelectDisplayTempBasals([touching, overlapping], Start, End, End)).Should().Equal(Span(overlapping));
+            Spans(ChartDataService.SelectDisplayTempBasals([touching, overlapping], PumpSuspensions.None, Start, End, End)).Should().Equal(Span(overlapping));
         }
 
         [Fact]
@@ -1570,7 +1476,7 @@ public class ChartDataServiceTests
         {
             var open = Basal(Start + 30 * Minute, null);
 
-            Spans(ChartDataService.SelectDisplayTempBasals([open], Start, End, End))
+            Spans(ChartDataService.SelectDisplayTempBasals([open], PumpSuspensions.None, Start, End, End))
                 .Should().Equal((Start + 30 * Minute, End));
         }
 
@@ -1580,7 +1486,7 @@ public class ChartDataServiceTests
             var now = Start + 90 * Minute;
             var open = Basal(Start + 30 * Minute, null);
 
-            Spans(ChartDataService.SelectDisplayTempBasals([open], Start, End, now))
+            Spans(ChartDataService.SelectDisplayTempBasals([open], PumpSuspensions.None, Start, End, now))
                 .Should().Equal((Start + 30 * Minute, now));
         }
 
@@ -1591,7 +1497,7 @@ public class ChartDataServiceTests
             cancelled.Rate = 2.0;
             var cancel = Cancel(Start - 3 * Minute);
 
-            ChartDataService.SelectDisplayTempBasals([cancelled, cancel], Start, End, End)
+            ChartDataService.SelectDisplayTempBasals([cancelled, cancel], PumpSuspensions.None, Start, End, End)
                 .Should().NotContain(tb => tb.Rate == 2.0);
         }
 
@@ -1605,7 +1511,7 @@ public class ChartDataServiceTests
                 correlationId: null);
 
             var spans = ChartDataService.MapBasalDeliverySpans(
-                ChartDataService.SelectDisplayTempBasals([temp, cancel], Start, End, End));
+                ChartDataService.SelectDisplayTempBasals([temp, cancel], PumpSuspensions.None, Start, End, End));
 
             spans.Select(s => (s.StartMills, s.EndMills, s.Rate)).Should().Equal((Start, Start + 10 * Minute, 2.0));
         }
@@ -1618,7 +1524,7 @@ public class ChartDataServiceTests
             var mirror = Basal(Start + 10 * Minute, Start + 40 * Minute);
             mirror.Device = "tidepool";
 
-            ChartDataService.SelectDisplayTempBasals([mirror, loop], Start, End, End)
+            ChartDataService.SelectDisplayTempBasals([mirror, loop], PumpSuspensions.None, Start, End, End)
                 .Select(tb => (tb.Device, tb.StartMills, tb.EndMills!.Value))
                 .Should().Equal(
                     ("openaps://Trio", Start, Start + 30 * Minute),
@@ -1677,10 +1583,8 @@ public class ChartDataServiceTests
 
             var series = await Service(repository.Object, TimeProvider.System).GetBasalSeriesAsync(Start, End);
 
-            requestedFrom.Should().Be(DateTimeOffset.FromUnixTimeMilliseconds(Start - 32 * 60 * Minute).UtcDateTime);
-            series.Should().ContainSingle();
-            series[0].Timestamp.Should().Be(Start);
-            series[0].Rate.Should().BeApproximately(0.4, 0.001);
+            requestedFrom.Should().Be(DateTimeOffset.FromUnixTimeMilliseconds(Start - 48 * 60 * Minute).UtcDateTime);
+            series.Select(p => (p.Timestamp, p.Rate)).Should().Equal((Start, 0.4), (Start + 10 * Minute, null));
         }
 
         [Fact]
@@ -1700,20 +1604,15 @@ public class ChartDataServiceTests
                     It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync([running]);
 
-            var basalRate = new Mock<IBasalRateResolver>();
-            basalRate
-                .Setup(r => r.GetBasalRateAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-                .ReturnsAsync(0.8);
             var segments = new Mock<IBasalSegmentService>();
             segments
                 .Setup(s => s.GetSegmentsAsync(It.IsAny<long>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
-                .Returns(AsyncEnumerable.Empty<BasalSegment>());
+                .Returns((long from, long to, CancellationToken _) =>
+                    new[] { new BasalSegment(from, to, 0.8, 0.8, "Default") }.ToAsyncEnumerable());
 
             var series = await Service(
                     repository.Object,
                     new FakeTimeProvider(DateTimeOffset.FromUnixTimeMilliseconds(now)),
-                    hasTherapySettings: true,
-                    basalRate.Object,
                     segments.Object)
                 .GetBasalSeriesAsync(Start, End);
 
@@ -1756,7 +1655,7 @@ public class ChartDataServiceTests
             using var cts = new CancellationTokenSource();
 
             var series = await Service(
-                    repository.Object, TimeProvider.System, hasTherapySettings: true,
+                    repository.Object, TimeProvider.System,
                     segments: segments.Object, stateSpans: stateSpans.Object)
                 .GetBasalSeriesAsync(Start, End, cts.Token);
 
@@ -1771,25 +1670,168 @@ public class ChartDataServiceTests
                 Times.Once);
         }
 
+        [Fact]
+        public async Task APumpSuspensionNoTempBasalCovers_DrawsZeroSuspendedDelivery_NotTheSchedule()
+        {
+            var repository = new Mock<ITempBasalRepository>();
+            repository
+                .Setup(r => r.GetAsync(
+                    It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                    It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync([]);
+            var segments = new Mock<IBasalSegmentService>();
+            segments
+                .Setup(s => s.GetSegmentsAsync(It.IsAny<long>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
+                .Returns(new[] { new BasalSegment(Start, End, 1.0, 1.0, "Default") }.ToAsyncEnumerable());
+            var stateSpans = MockStateSpans.With(
+                MockStateSpans.Suspension(Start + 10 * Minute, Start + 40 * Minute));
+
+            var series = await Service(
+                    repository.Object, TimeProvider.System,
+                    segments: segments.Object, stateSpans: stateSpans.Object)
+                .GetBasalSeriesAsync(Start, End);
+
+            series.Select(p => (p.Timestamp, p.Rate, p.Origin)).Should().Equal(
+                (Start, 1.0, BasalDeliveryOrigin.Inferred),
+                (Start + 10 * Minute, 0.0, BasalDeliveryOrigin.Suspended),
+                (Start + 40 * Minute, 1.0, BasalDeliveryOrigin.Inferred));
+        }
+
+        [Fact]
+        public async Task WithAxis_OfAnEmptyWindow_IsZero()
+        {
+            var repository = new Mock<ITempBasalRepository>();
+            repository
+                .Setup(r => r.GetAsync(
+                    It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                    It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync([]);
+
+            var response = await Service(repository.Object, TimeProvider.System)
+                .GetBasalSeriesWithAxisAsync(Start, End);
+
+            response.MaxBasalRate.Should().Be(0);
+            response.Points.Should().BeEmpty("nothing shows a pump, so no rate is missing");
+        }
+
+        public static TheoryData<string> PumpSigns => new() { "temp basal", "algorithm bolus", "suspension", "status" };
+
+        [Theory]
+        [MemberData(nameof(PumpSigns))]
+        public async Task ASeriesWithNoKnownRate_IsOneGapForAPersonWithASignOfAPump_OnBothCharts(string sign)
+        {
+            var at = DateTimeOffset.FromUnixTimeMilliseconds(Start).UtcDateTime.AddHours(-60);
+            var temps = new Mock<ITempBasalRepository>();
+            temps
+                .Setup(r => r.GetAsync(
+                    It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                    It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync((DateTime? from, DateTime? _, string? _, string? _, int _, int _, bool _, CancellationToken _) =>
+                    sign == "temp basal" && from <= at ? [new TempBasal { StartTimestamp = at, EndTimestamp = at.AddMinutes(30), Rate = 1 }] : []);
+            var boluses = new Mock<IBolusRepository>();
+            boluses
+                .Setup(r => r.GetAsync(
+                    It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                    It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), BolusKind.Algorithm, It.IsAny<DateTime?>(), It.IsAny<Guid?>(),
+                    It.IsAny<CancellationToken>()))
+                .ReturnsAsync(sign == "algorithm bolus" ? [new Bolus { Timestamp = at, Insulin = 0.2, Automatic = true }] : []);
+            var statuses = new Mock<IPumpSnapshotRepository>();
+            statuses
+                .Setup(r => r.GetLatestFromPumpAsync(It.IsAny<DateTime?>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(sign == "status" ? new PumpSnapshot { Timestamp = at } : null);
+            var spans = sign == "suspension"
+                ? MockStateSpans.With(MockStateSpans.Suspension(at.ToMills(), at.ToMills() + 30 * Minute))
+                : MockStateSpans.Empty();
+            var assembler = new Mock<IChartDataAssembler>();
+            assembler.Setup(a => a.Assemble(It.IsAny<ChartDataContext>())).Returns(() => new DashboardChartData
+            {
+                BasalSeries = [new BasalPoint { Timestamp = Start, Origin = BasalDeliveryOrigin.Unknown }],
+            });
+            var service = Service(
+                temps.Object, TimeProvider.System, stateSpans: spans.Object, boluses: boluses.Object, pumpSnapshots: statuses.Object,
+                assembler: assembler.Object);
+
+            (await service.GetBasalSeriesWithAxisAsync(Start, End)).Points.Should().ContainSingle()
+                .Which.Origin.Should().Be(BasalDeliveryOrigin.Unknown);
+            (await service.GetDashboardChartDataAsync(Start, End, 5, false)).BasalSeries.Should().ContainSingle();
+            (await Service(Mock.Of<ITempBasalRepository>(), TimeProvider.System, assembler: assembler.Object)
+                .GetDashboardChartDataAsync(Start, End, 5, false)).BasalSeries.Should().BeEmpty("nothing shows a pump");
+        }
+
+        [Fact]
+        public async Task WithAxis_ReachesTheHighestRateDrawn()
+        {
+            var high = new TempBasal
+            {
+                StartTimestamp = DateTimeOffset.FromUnixTimeMilliseconds(Start + 10 * Minute).UtcDateTime,
+                EndTimestamp = DateTimeOffset.FromUnixTimeMilliseconds(Start + 20 * Minute).UtcDateTime,
+                Rate = 4.5,
+                Origin = TempBasalOrigin.Algorithm,
+            };
+            var repository = new Mock<ITempBasalRepository>();
+            repository
+                .Setup(r => r.GetAsync(
+                    It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(),
+                    It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync([high]);
+            var response = await Service(repository.Object, TimeProvider.System)
+                .GetBasalSeriesWithAxisAsync(Start, End);
+
+            response.MaxBasalRate.Should().Be(4.5);
+            response.Points.Should().Contain(p => p.Rate == 4.5);
+        }
+
+        [Fact]
+        public async Task ForAClampedReader_TheScheduleStartsTwelveHoursAfterTheEdge()
+        {
+            const long hour = 60 * 60 * 1000;
+            var reads = new CategoryReadContext();
+            reads.ClampMemberHistory();
+            var time = new FakeTimeProvider(DateTimeOffset.FromUnixTimeMilliseconds(Start + 24 * hour));
+            var service = Service(Mock.Of<ITempBasalRepository>(), time, MockBasalSegments.Flat(1.0).Object, readContext: reads);
+
+            var series = await service.GetBasalSeriesAsync(Start, Start + 24 * hour);
+
+            series.Select(p => (p.Timestamp, p.Rate, p.ScheduledRate)).Should().Equal((Start, null, 1.0), (Start + 12 * hour, 1.0, 1.0));
+        }
+
+        [Fact]
+        public async Task ForAClampedReader_AWindowInsideTheWaitKeepsTheScheduledRate_WithNoSignOfAPump()
+        {
+            const long hour = 60 * 60 * 1000;
+            var reads = new CategoryReadContext();
+            reads.ClampMemberHistory();
+            var time = new FakeTimeProvider(DateTimeOffset.FromUnixTimeMilliseconds(Start + 24 * hour));
+            var service = Service(Mock.Of<ITempBasalRepository>(), time, MockBasalSegments.Flat(1.0).Object, readContext: reads);
+
+            var response = await service.GetBasalSeriesWithAxisAsync(Start, Start + 6 * hour);
+
+            response.Points.Select(p => (p.Timestamp, p.Rate, p.ScheduledRate)).Should().Equal((Start, null, 1.0));
+            response.MaxBasalRate.Should().Be(1.0);
+            ChartDataReadScopeGuard.NarrowBasalSeries(response.Points, new HashSet<string> { Scope.TreatmentsRead })
+                .Should().Equal(response.Points);
+        }
+
         private static ChartDataService Service(
             ITempBasalRepository repository,
             TimeProvider timeProvider,
-            bool hasTherapySettings = false,
-            IBasalRateResolver? basalRate = null,
             IBasalSegmentService? segments = null,
-            IStateSpanRepository? stateSpans = null)
+            IStateSpanRepository? stateSpans = null,
+            IBolusRepository? boluses = null,
+            IPumpSnapshotRepository? pumpSnapshots = null,
+            IChartDataAssembler? assembler = null,
+            ICategoryReadContext? readContext = null)
         {
-            var settings = new Mock<ITherapySettingsResolver>();
-            settings.Setup(s => s.HasDataAsync(It.IsAny<CancellationToken>())).ReturnsAsync(hasTherapySettings);
             return new ChartDataService(
                 [],
-                Mock.Of<IChartDataAssembler>(),
-                new BasalSeriesBuilder(
-                    settings.Object, segments ?? Mock.Of<IBasalSegmentService>(), NullLogger<BasalSeriesBuilder>.Instance),
+                assembler ?? Mock.Of<IChartDataAssembler>(),
+                new BasalSeriesBuilder(segments ?? MockBasalSegments.None().Object, NullLogger<BasalSeriesBuilder>.Instance),
                 repository,
+                boluses ?? Mock.Of<IBolusRepository>(),
                 stateSpans ?? NoOverrides(),
-                settings.Object,
-                basalRate ?? Mock.Of<IBasalRateResolver>(),
+                segments ?? MockBasalSegments.None().Object,
+                InsulinDeliveryReaders.Over(repository, boluses: boluses, stateSpans: stateSpans, pumpSnapshots: pumpSnapshots),
+                readContext ?? new CategoryReadContext(),
                 timeProvider,
                 NullLogger<ChartDataService>.Instance);
         }
@@ -1836,17 +1878,19 @@ public class ChartDataServiceTests
             var service = new ChartDataService(
                 [],
                 Mock.Of<IChartDataAssembler>(),
-                new BasalSeriesBuilder(Mock.Of<ITherapySettingsResolver>(), Mock.Of<IBasalSegmentService>(), NullLogger<BasalSeriesBuilder>.Instance),
+                new BasalSeriesBuilder(MockBasalSegments.None().Object, NullLogger<BasalSeriesBuilder>.Instance),
                 repository.Object,
+                Mock.Of<IBolusRepository>(),
                 NoOverrides(),
-                Mock.Of<ITherapySettingsResolver>(),
-                Mock.Of<IBasalRateResolver>(),
+                MockBasalSegments.None().Object,
+                InsulinDeliveryReaders.Over(),
+                new CategoryReadContext(),
                 new FakeTimeProvider(DateTimeOffset.FromUnixTimeMilliseconds(End)),
                 NullLogger<ChartDataService>.Instance);
 
             var spans = await service.GetBasalDeliverySpansAsync(Start, End);
 
-            requestedFrom.Should().Be(DateTimeOffset.FromUnixTimeMilliseconds(Start - 32 * 60 * Minute).UtcDateTime);
+            requestedFrom.Should().Be(DateTimeOffset.FromUnixTimeMilliseconds(Start - 48 * 60 * Minute).UtcDateTime);
             spans.Select(s => (s.Origin, s.Rate)).Should().Equal(
                 (BasalDeliveryOrigin.Manual, 0.4),
                 (BasalDeliveryOrigin.Suspended, 0.0),
@@ -1861,8 +1905,10 @@ public class ChartDataServiceTests
     {
         [Theory]
         [InlineData(TempBasalOrigin.Manual, 1)]
+        [InlineData(TempBasalOrigin.ExtendedBolus, 0)]
+        [InlineData(TempBasalOrigin.Superbolus, 1)]
         [InlineData(TempBasalOrigin.Algorithm, 0)]
-        public void Only_a_manual_temp_draws_a_temp_basal_band(TempBasalOrigin origin, int bands)
+        public void Only_a_temp_the_user_runs_draws_a_temp_basal_band(TempBasalOrigin origin, int bands)
         {
             var tempBasal = new TempBasal
             {
@@ -1875,6 +1921,31 @@ public class ChartDataServiceTests
 
             ChartDataService.MapTempBasalSpans([tempBasal]).Should().HaveCount(bands);
         }
+
+        [Theory]
+        [InlineData(null, -50.0, 0.4, 50.0)]
+        [InlineData(null, -50.0, null, 50.0)]
+        [InlineData(20.0, null, 1.2, 120.0)]
+        public void A_temp_set_as_a_percentage_carries_it_as_the_pump_shows_it_beside_its_rate(
+            double? percent, double? reportedPercent, double? rate, double shown)
+        {
+            var metadata = ChartDataService.MapTempBasalSpans([new TempBasal
+            {
+                StartTimestamp = new DateTime(2026, 8, 1, 12, 0, 0, DateTimeKind.Utc),
+                Rate = rate,
+                Percent = percent,
+                ReportedPercent = reportedPercent,
+                Origin = TempBasalOrigin.Manual,
+            }]).Single().Metadata!;
+
+            metadata["percent"].Should().Be(shown);
+            metadata.GetValueOrDefault("rate").Should().Be(rate);
+        }
+
+        [Fact]
+        public void A_temp_set_as_a_rate_carries_no_percentage() =>
+            ChartDataService.MapTempBasalSpans([new TempBasal { Rate = 1.2, Origin = TempBasalOrigin.Manual }])
+                .Single().Metadata.Should().BeNull();
 
         [Fact]
         public void A_split_records_later_piece_has_the_same_id_in_every_window_that_holds_it()
@@ -1902,9 +1973,9 @@ public class ChartDataServiceTests
             var records = new List<TempBasal> { manual, loop };
 
             var wide = ChartDataService.MapTempBasalSpans(
-                ChartDataService.SelectDisplayTempBasals(records, Start - Minute, Start + 90 * Minute, Start + 90 * Minute));
+                ChartDataService.SelectDisplayTempBasals(records, PumpSuspensions.None, Start - Minute, Start + 90 * Minute, Start + 90 * Minute));
             var late = ChartDataService.MapTempBasalSpans(
-                ChartDataService.SelectDisplayTempBasals(records, Start + 30 * Minute, Start + 90 * Minute, Start + 90 * Minute));
+                ChartDataService.SelectDisplayTempBasals(records, PumpSuspensions.None, Start + 30 * Minute, Start + 90 * Minute, Start + 90 * Minute));
 
             wide.Select(s => s.Id).Should().Equal(manual.Id.ToString(), $"{manual.Id}:{Start + 20 * Minute}");
             late.Select(s => s.Id).Should().Equal($"{manual.Id}:{Start + 20 * Minute}");

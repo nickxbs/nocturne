@@ -32,6 +32,8 @@ wire_enum! {
         SensorState = "sensor_state",
         ApsDetermination = "aps_determination",
         TargetRange = "target_range",
+        GlucoseSeries = "glucose_series",
+        Fluid = "fluid",
     }
 }
 
@@ -45,13 +47,14 @@ pub fn reads(kind: ConditionKind) -> &'static [ContextFact] {
             &[F::Glucose, F::SensorState]
         }
         ConditionKind::SignalLoss | ConditionKind::Staleness => &[F::Glucose],
-        ConditionKind::GlucoseBucket => &[F::Glucose, F::TimeZone, F::SensorState],
+        ConditionKind::GlucoseBucket => &[F::Glucose, F::SensorState, F::TargetRange],
         ConditionKind::SensorState => &[F::Glucose, F::SensorState],
         ConditionKind::Predicted => &[F::Predictions],
         ConditionKind::Iob | ConditionKind::TempBasal | ConditionKind::TimeSinceLastBolus => {
             &[F::Insulin]
         }
         ConditionKind::Cob | ConditionKind::TimeSinceLastCarb => &[F::Carbs],
+        ConditionKind::TimeSinceLastFluid => &[F::Fluid],
         ConditionKind::Reservoir | ConditionKind::PumpBattery => &[F::Pump],
         ConditionKind::PumpSuspended => &[F::Pump, F::StateSpans],
         ConditionKind::LoopStale
@@ -69,6 +72,9 @@ pub fn reads(kind: ConditionKind) -> &'static [ContextFact] {
         ConditionKind::DoNotDisturb => &[F::DoNotDisturb],
         ConditionKind::TimeOfDay | ConditionKind::DayOfWeek => &[F::TimeZone],
         ConditionKind::EventualGlucose | ConditionKind::CarbsRequired => &[F::ApsDetermination],
+        ConditionKind::GlucoseChange
+        | ConditionKind::GlucoseCount
+        | ConditionKind::GlucoseExtreme => &[F::Glucose, F::SensorState, F::GlucoseSeries],
         ConditionKind::Composite | ConditionKind::Not | ConditionKind::Sustained => &[],
     }
 }
@@ -221,7 +227,7 @@ pub fn references_any(rule: &RuleConditions<'_>, facts: &[ContextFact]) -> bool 
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::{BTreeMap, HashMap, HashSet};
 
     use chrono::{DateTime, Duration, Utc};
     use rust_decimal::Decimal;
@@ -231,7 +237,8 @@ mod tests {
     use super::*;
     use crate::context::{
         ActiveAlertSnapshot, ApsDetermination, PredictedPoint, PumpModeSnapshot, SensorContext,
-        SensorStateSnapshot, StartedSpan, StateSpanSnapshot, TempBasalSnapshot, TrackerReference,
+        SensorStateSnapshot, SeriesPoint, StartedSpan, StateSpanSnapshot, TempBasalSnapshot,
+        TrackerReference,
     };
     use crate::enums::{
         ForecastCurve, GlucoseBucket, LimitFact, PumpMode, SensorState, StateSpanCategory,
@@ -267,6 +274,12 @@ mod tests {
         }
     }
 
+    /// `params` as a stored rule body, which names its schema.
+    fn rooted(mut params: Value) -> Value {
+        params["schema_version"] = json!(2);
+        params
+    }
+
     fn is_container(kind: ConditionKind) -> bool {
         matches!(
             kind,
@@ -284,6 +297,7 @@ mod tests {
         assert_eq!(reads(ConditionKind::Predicted), &[F::Predictions]);
         assert_eq!(reads(ConditionKind::TempBasal), &[F::Insulin]);
         assert_eq!(reads(ConditionKind::TimeSinceLastCarb), &[F::Carbs]);
+        assert_eq!(reads(ConditionKind::TimeSinceLastFluid), &[F::Fluid]);
         assert_eq!(
             reads(ConditionKind::PumpSuspended),
             &[F::Pump, F::StateSpans]
@@ -292,7 +306,7 @@ mod tests {
         assert_eq!(reads(ConditionKind::TimeOfDay), &[F::TimeZone]);
         assert_eq!(
             reads(ConditionKind::GlucoseBucket),
-            &[F::Glucose, F::TimeZone, F::SensorState]
+            &[F::Glucose, F::SensorState, F::TargetRange]
         );
         assert_eq!(
             reads(ConditionKind::SensorState),
@@ -330,18 +344,19 @@ mod tests {
 
     #[test]
     fn a_limit_from_a_fact_adds_that_facts_reads() {
-        let below_target = json!({"direction": "below", "value_from": {"fact": "target_low"}});
+        let below_target =
+            json!({"schema_version": 2, "operator": "<", "value_from": {"fact": "target_low"}});
         assert_eq!(
             body("threshold", &below_target),
             [F::Glucose, F::SensorState, F::TargetRange]
         );
-        let below_latest = json!({"operator": "<", "within_minutes": 30,
+        let below_latest = json!({"schema_version": 2, "operator": "<", "within_minutes": 30,
             "value_from": {"fact": "latest_glucose", "offset": -30}});
         assert_eq!(
             body("predicted", &below_latest),
             [F::Glucose, F::Predictions, F::SensorState]
         );
-        let literal = json!({"operator": "<", "value": 70});
+        let literal = json!({"schema_version": 2, "operator": "<", "value": 70});
         assert_eq!(body("eventual_glucose", &literal), [F::ApsDetermination]);
     }
 
@@ -359,7 +374,7 @@ mod tests {
 
     #[test]
     fn a_leaf_root_is_selected_by_its_own_facts_whatever_its_body() {
-        let threshold = json!({"direction": "below", "value": 70});
+        let threshold = json!({"schema_version": 2, "operator": "<", "value": 70});
         assert_eq!(body("threshold", &threshold), [F::Glucose, F::SensorState]);
         assert_eq!(body("THRESHOLD", &threshold), []);
         assert_eq!(body("tracker_age", &json!("not an object")), [F::Trackers]);
@@ -370,38 +385,39 @@ mod tests {
 
     #[test]
     fn a_root_that_is_not_a_wire_name_reads_nothing() {
-        let rate = json!({"direction": "falling", "rate": 2});
+        let rate = json!({"schema_version": 2, "operator": "<=", "value": -2});
         assert!(body("RATE_OF_CHANGE", &rate).is_empty());
         assert!(body("RateOfChange", &rate).is_empty());
         assert!(body("1", &rate).is_empty());
         assert!(body("no_such_kind", &json!({})).is_empty());
     }
 
-    /// A host places the reading in the target-range schedule at the tenant's
-    /// local time, so a time zone or schedule write moves the bucket without a
+    /// A host places the reading in the target range in effect, so a write or
+    /// a schedule boundary that moves the range moves the bucket without a
     /// reading (engine-semantics.md §5.2).
     #[test]
-    fn a_glucose_bucket_reads_the_time_zone_too() {
-        let tree = json!({"operator": "or", "conditions": [
+    fn a_glucose_bucket_reads_the_target_range_too() {
+        let tree = json!({"schema_version": 2, "operator": "or", "conditions": [
             {"type": "signal_loss", "signal_loss": {"timeout_minutes": 15}},
             {"type": "glucose_bucket", "glucose_bucket": {"buckets": ["low"]}}
         ]});
         assert_eq!(
             body("composite", &tree),
-            [F::Glucose, F::TimeZone, F::SensorState]
+            [F::Glucose, F::SensorState, F::TargetRange]
         );
         assert!(references_any(
             &RuleConditions::body("composite", &tree),
-            &[F::TimeZone]
+            &[F::TargetRange]
         ));
     }
 
     #[test]
     fn a_nested_leaf_is_read() {
         let tree = json!({
+            "schema_version": 2,
             "operator": "and",
             "conditions": [
-                { "type": "threshold", "threshold": { "direction": "below", "value": 70 } },
+                { "type": "threshold", "threshold": { "operator": "<", "value": 70 } },
                 { "type": "sustained", "sustained": { "minutes": 15, "child":
                     { "type": "iob", "iob": { "operator": ">", "value": 2 } } } }
             ]
@@ -414,7 +430,7 @@ mod tests {
 
     #[test]
     fn a_group_under_not_is_read() {
-        let tree = json!({ "child": {
+        let tree = json!({ "schema_version": 2, "child": {
             "type": "composite",
             "composite": { "operator": "or", "conditions": [
                 { "type": "sleep_session_active", "sleep_session_active": { "is_active": true } },
@@ -429,8 +445,9 @@ mod tests {
     #[test]
     fn a_null_slot_makes_the_body_unevaluable() {
         let tree = json!({
+            "schema_version": 2,
             "operator": "or",
-            "conditions": [ null, { "type": "staleness", "staleness": { "operator": ">", "value": 10 } } ]
+            "conditions": [ null, { "type": "staleness", "staleness": { "operator": ">", "minutes": 10 } } ]
         });
         assert!(parse_payload(ConditionKind::Composite, &tree).is_err());
         let rule = RuleConditions::body("composite", &tree);
@@ -441,6 +458,7 @@ mod tests {
     #[test]
     fn a_container_without_its_payload_makes_the_body_unevaluable() {
         let tree = json!({
+            "schema_version": 2,
             "operator": "or",
             "conditions": [ { "type": "not" }, { "type": "sustained" } ]
         });
@@ -453,6 +471,7 @@ mod tests {
     #[test]
     fn an_unevaluable_sibling_hides_a_matching_leaf() {
         let tree = json!({
+            "schema_version": 2,
             "operator": "and",
             "conditions": [
                 { "type": "signal_loss", "signal_loss": { "timeout_minutes": 15 } },
@@ -468,13 +487,13 @@ mod tests {
     #[test]
     fn an_unevaluable_body_or_unknown_leaf_reads_nothing() {
         assert!(body("composite", &json!("not an object")).is_empty());
-        let tree = json!({ "operator": "or", "conditions": [ { "type": "no_such_kind" } ] });
+        let tree = json!({ "schema_version": 2, "operator": "or", "conditions": [ { "type": "no_such_kind" } ] });
         assert!(body("composite", &tree).is_empty());
     }
 
     #[test]
     fn no_facts_selects_nothing() {
-        let threshold = json!({"direction": "below", "value": 70});
+        let threshold = json!({"schema_version": 2, "operator": "<", "value": 70});
         assert!(!references_any(
             &RuleConditions::body("threshold", &threshold),
             &[]
@@ -483,8 +502,9 @@ mod tests {
 
     #[test]
     fn an_enabled_auto_resolve_tree_adds_its_facts() {
-        let threshold = json!({"direction": "above", "value": 180});
-        let cob_zero = json!({ "type": "cob", "cob": { "operator": "==", "value": 0 } });
+        let threshold = json!({"schema_version": 2, "operator": ">", "value": 180});
+        let cob_zero =
+            json!({ "schema_version": 2, "type": "cob", "cob": { "operator": "==", "value": 0 } });
         let rule = with_auto_resolve("threshold", &threshold, true, Some(&cob_zero));
         assert_eq!(rule_reads(&rule), [F::Glucose, F::Carbs, F::SensorState]);
         assert!(references_any(&rule, &[F::Carbs]));
@@ -493,24 +513,29 @@ mod tests {
 
     #[test]
     fn an_enabled_auto_resolve_tree_can_make_a_rule_wall_clock() {
-        let threshold = json!({"direction": "above", "value": 180});
-        let stale = json!({ "type": "not", "not": { "child":
-            { "type": "staleness", "staleness": { "operator": ">", "value": 30 } } } });
+        let threshold = json!({"schema_version": 2, "operator": ">", "value": 180});
+        let stale = json!({ "schema_version": 2, "type": "not", "not": { "child":
+            { "type": "staleness", "staleness": { "operator": ">", "minutes": 30 } } } });
         let rule = with_auto_resolve("threshold", &threshold, true, Some(&stale));
         assert!(references_wall_clock(&rule));
     }
 
     #[test]
     fn a_disabled_or_unusable_auto_resolve_tree_is_ignored() {
-        let threshold = json!({"direction": "above", "value": 180});
-        let stale = json!({ "type": "staleness", "staleness": { "operator": ">", "value": 30 } });
+        let threshold = json!({"schema_version": 2, "operator": ">", "value": 180});
+        let stale = json!({ "schema_version": 2, "type": "staleness",
+            "staleness": { "operator": ">", "minutes": 30 } });
         let null = Value::Null;
-        let broken = json!({ "type": "composite", "composite": { "operator": "and" } });
+        let broken =
+            json!({ "schema_version": 2, "type": "composite", "composite": { "operator": "and" } });
+        let unnamed =
+            json!({ "type": "staleness", "staleness": { "operator": ">", "minutes": 30 } });
         for rule in [
             with_auto_resolve("threshold", &threshold, false, Some(&stale)),
             with_auto_resolve("threshold", &threshold, true, None),
             with_auto_resolve("threshold", &threshold, true, Some(&null)),
             with_auto_resolve("threshold", &threshold, true, Some(&broken)),
+            with_auto_resolve("threshold", &threshold, true, Some(&unnamed)),
         ] {
             assert_eq!(rule_reads(&rule), [F::Glucose, F::SensorState], "{rule:?}");
             assert!(!references_wall_clock(&rule), "{rule:?}");
@@ -522,9 +547,10 @@ mod tests {
         let rule: WireRule = serde_json::from_value(json!({
             "id": Uuid::nil(),
             "condition_type": "threshold",
-            "condition_params": { "direction": "above", "value": 180 },
+            "condition_params": { "schema_version": 2, "operator": ">", "value": 180 },
             "auto_resolve_enabled": true,
-            "auto_resolve_params": { "type": "iob", "iob": { "operator": "<", "value": 1 } }
+            "auto_resolve_params":
+                { "schema_version": 2, "type": "iob", "iob": { "operator": "<", "value": 1 } }
         }))
         .expect("wire rule");
         assert_eq!(
@@ -574,10 +600,11 @@ mod tests {
             trend_rate: glucose.then(|| Decimal::from(-3)),
             last_reading_at: glucose.then(|| ago(10)),
             trend_bucket: glucose.then_some(TrendBucket::FallingFast),
-            // A host derives the bucket from the reading in the tenant zone.
-            glucose_bucket: (glucose && has(F::TimeZone)).then_some(GlucoseBucket::Low),
+            // A host places the reading in the target range.
+            glucose_bucket: (glucose && has(F::TargetRange)).then_some(GlucoseBucket::Low),
             target_low: has(F::TargetRange).then(|| Decimal::from(80)),
             target_high: has(F::TargetRange).then(|| Decimal::from(180)),
+            target_range_holds_until: has(F::TargetRange).then(|| ago(-60)),
             predictions: if has(F::Predictions) {
                 vec![PredictedPoint {
                     offset_minutes: 10,
@@ -597,6 +624,26 @@ mod tests {
             } else {
                 BTreeMap::new()
             },
+            // Every five minutes for 25 minutes up to the newest reading: falling
+            // from 120 to 60.
+            glucose_series: if has(F::GlucoseSeries) {
+                [
+                    (35, 140),
+                    (30, 130),
+                    (25, 120),
+                    (20, 110),
+                    (15, 90),
+                    (10, 60),
+                ]
+                .into_iter()
+                .map(|(minutes, mgdl)| SeriesPoint {
+                    at: ago(minutes),
+                    mgdl: Decimal::from(mgdl),
+                })
+                .collect()
+            } else {
+                Vec::new()
+            },
             aps_determination: has(F::ApsDetermination).then(|| ApsDetermination {
                 at: ago(3),
                 eventual_mgdl: Some(Decimal::from(60)),
@@ -609,10 +656,14 @@ mod tests {
                 scheduled_rate: Some(Decimal::ONE),
                 started_at: ago(30),
             }),
+            active_temp_basal_unknown: insulin,
             cob_grams: carbs.then(|| Decimal::from(20)),
             last_carb_at: carbs.then(|| ago(30)),
+            last_fluid_at: has(F::Fluid).then(|| ago(30)),
             reservoir_units: pump.then(|| Decimal::from(10)),
             reservoir_is_lower_bound: pump,
+            reservoir_is_upper_bound: pump,
+            reservoir_floor: pump.then(|| Decimal::from(5)),
             pump_battery_percent: pump.then(|| Decimal::from(15)),
             has_ever_pump_snapshot: pump,
             last_aps_cycle_at: aps.then(|| ago(30)),
@@ -627,7 +678,15 @@ mod tests {
             transmitter_resistance: has(F::Transmitter).then(|| Decimal::from(1500)),
             transmitter_days: has(F::Transmitter).then(|| Decimal::from(100)),
             active_override: span(F::StateSpans),
+            active_override_unknown: spans,
             active_pump_suspension: span(F::StateSpans),
+            active_pump_suspension_unknown: spans,
+            active_pump_modes_unknown: spans,
+            active_state_spans_unknown: if spans {
+                HashSet::from([(StateSpanCategory::Illness, None)])
+            } else {
+                HashSet::new()
+            },
             active_pump_modes: if spans {
                 vec![PumpModeSnapshot {
                     mode: Some(PumpMode::Exercise),
@@ -646,6 +705,11 @@ mod tests {
             } else {
                 HashMap::new()
             },
+            overrun_state_spans: if spans {
+                HashSet::from([(StateSpanCategory::Exercise, None)])
+            } else {
+                HashSet::new()
+            },
             last_site_change_at: has(F::DeviceAges).then(|| ago(80 * 60)),
             last_sensor_start_at: has(F::DeviceAges).then(|| ago(12 * 24 * 60)),
             active_trackers: if has(F::Trackers) {
@@ -654,6 +718,9 @@ mod tests {
                 HashMap::new()
             },
             sleep_session_active: has(F::Sleep),
+            sleep_session_unknown: has(F::Sleep),
+            active_trackers_unknown: has(F::Trackers),
+            active_alerts_unknown: has(F::ActiveAlerts),
             active_alerts: if has(F::ActiveAlerts) {
                 HashMap::from([(
                     ALERT_ID,
@@ -661,17 +728,21 @@ mod tests {
                         state: "firing".into(),
                         triggered_at: ago(30),
                         acknowledged_at: None,
+                        unacknowledged_since: None,
+                        delivered_at: Some(ago(29)),
                     },
                 )])
             } else {
                 HashMap::new()
             },
             active_do_not_disturb: span(F::DoNotDisturb),
+            active_do_not_disturb_unknown: has(F::DoNotDisturb),
             tenant_time_zone_id: has(F::TimeZone).then(|| "Australia/Sydney".to_owned()),
             sensor_state: has(F::SensorState).then_some(SensorStateSnapshot {
                 state: Some(SensorState::Ok),
                 since: Some(ago(30)),
                 until: None,
+                once_lapsed: None,
             }),
         }
     }
@@ -679,15 +750,15 @@ mod tests {
     /// A payload that is true in `context(reads(kind))` and false in
     /// `context(&[])`; for a container, one over a `threshold`.
     fn sample(kind: ConditionKind) -> Payload {
-        let low = json!({"type": "threshold", "threshold": {"direction": "below", "value": 70}});
+        let low = json!({"type": "threshold", "threshold": {"operator": "<", "value": 70}});
         let params = match kind {
             ConditionKind::Composite => json!({"operator": "and", "conditions": [low]}),
             ConditionKind::Not => json!({"child": low}),
             ConditionKind::Sustained => json!({"minutes": 5, "child": low}),
-            ConditionKind::Threshold => json!({"direction": "below", "value": 70}),
-            ConditionKind::RateOfChange => json!({"direction": "falling", "rate": 2}),
+            ConditionKind::Threshold => json!({"operator": "<", "value": 70}),
+            ConditionKind::RateOfChange => json!({"operator": "<=", "value": -2}),
             ConditionKind::SignalLoss => json!({"timeout_minutes": 5}),
-            ConditionKind::Staleness => json!({"operator": ">", "value": 5}),
+            ConditionKind::Staleness => json!({"operator": ">", "minutes": 5}),
             ConditionKind::Predicted => {
                 json!({"operator": "<", "value": 55, "within_minutes": 30})
             }
@@ -695,8 +766,8 @@ mod tests {
             ConditionKind::TimeOfDay => json!({"from": "00:30", "to": "02:00"}),
             ConditionKind::Iob | ConditionKind::Cob => json!({"operator": ">", "value": 2}),
             ConditionKind::Reservoir => json!({"operator": ">", "value": 5}),
-            ConditionKind::SiteAge => json!({"operator": ">", "value": 72}),
-            ConditionKind::SensorAge => json!({"operator": ">", "value": 10}),
+            ConditionKind::SiteAge => json!({"operator": ">", "minutes": 72 * 60}),
+            ConditionKind::SensorAge => json!({"operator": ">", "minutes": 10 * 1440}),
             ConditionKind::AlertState => json!({"alert_id": ALERT_ID, "state": "firing"}),
             ConditionKind::LoopStale | ConditionKind::LoopEnactionStale => {
                 json!({"operator": ">", "minutes": 15})
@@ -714,7 +785,9 @@ mod tests {
             }
             ConditionKind::SensitivityRatio => json!({"operator": ">", "value": 1}),
             ConditionKind::GlucoseBucket => json!({"buckets": ["low"]}),
-            ConditionKind::TimeSinceLastCarb | ConditionKind::TimeSinceLastBolus => {
+            ConditionKind::TimeSinceLastCarb
+            | ConditionKind::TimeSinceLastBolus
+            | ConditionKind::TimeSinceLastFluid => {
                 json!({"operator": "<", "minutes": 60})
             }
             ConditionKind::DayOfWeek => json!({"days": ["tuesday"]}),
@@ -726,8 +799,16 @@ mod tests {
             ConditionKind::SensorState => json!({"states": ["ok"], "for_minutes": 15}),
             ConditionKind::EventualGlucose => json!({"operator": "<", "value": 70}),
             ConditionKind::CarbsRequired => json!({"operator": ">", "value": 10}),
+            ConditionKind::GlucoseChange => {
+                json!({"operator": "<=", "value": -30, "window_minutes": 15})
+            }
+            ConditionKind::GlucoseCount => json!({"reading": {"operator": "<", "value": 100},
+                "window_minutes": 15, "count": {"operator": ">=", "value": 2}}),
+            ConditionKind::GlucoseExtreme => {
+                json!({"of": "max", "operator": ">", "value": 115, "window_minutes": 15})
+            }
         };
-        parse_payload(kind, &params).expect("sample payload parses")
+        parse_payload(kind, &rooted(params)).expect("sample payload parses")
     }
 
     fn evaluate(kind: ConditionKind, on: &[ContextFact]) -> Truth {
@@ -780,11 +861,11 @@ mod tests {
         [
             (
                 "threshold",
-                json!({"direction": "below", "value_from": {"fact": "target_low"}}),
+                json!({"operator": "<", "value_from": {"fact": "target_low"}}),
             ),
             (
                 "threshold",
-                json!({"direction": "below",
+                json!({"operator": "<",
                 "value_from": {"fact": "target_high", "offset": -100}}),
             ),
             (
@@ -811,7 +892,7 @@ mod tests {
         .into_iter()
         .map(|(kind, params)| {
             let kind = ConditionKind::from_wire(kind).expect("a kind");
-            parse_payload(kind, &params).expect("limit sample parses")
+            parse_payload(kind, &rooted(params)).expect("limit sample parses")
         })
         .collect()
     }
@@ -914,6 +995,7 @@ mod tests {
                     state,
                     since: None,
                     until: None,
+                    once_lapsed: None,
                 });
                 let mut timers = TimerStore::default();
                 let mut env = Env::new(now(), Uuid::nil(), &ctx, &mut timers);

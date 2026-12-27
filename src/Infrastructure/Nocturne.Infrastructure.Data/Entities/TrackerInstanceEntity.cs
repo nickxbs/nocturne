@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
+using Nocturne.Core.Constants;
 using Nocturne.Core.Models;
 
 namespace Nocturne.Infrastructure.Data.Entities;
@@ -9,7 +10,7 @@ namespace Nocturne.Infrastructure.Data.Entities;
 /// Represents a running or completed tracker with lifecycle timestamps
 /// </summary>
 [Table("tracker_instances")]
-public class TrackerInstanceEntity : ITenantScoped
+public class TrackerInstanceEntity : ITenantScoped, IAuditable
 {
     /// <summary>
     /// Identifier of the tenant this tracker instance belongs to.
@@ -67,28 +68,30 @@ public class TrackerInstanceEntity : ITenantScoped
     /// Optional: Treatment ID that started this tracker
     /// </summary>
     [Column("start_treatment_id")]
-    [MaxLength(255)]
+    [MaxLength(ColumnLengths.TrackerInstance.StartTreatmentId)]
     public string? StartTreatmentId { get; set; }
 
     /// <summary>
     /// Optional: Treatment ID that completed this tracker
     /// </summary>
     [Column("complete_treatment_id")]
-    [MaxLength(255)]
+    [MaxLength(ColumnLengths.TrackerInstance.CompleteTreatmentId)]
     public string? CompleteTreatmentId { get; set; }
 
     /// <summary>
     /// Notes when starting (e.g., "Left arm", "Lot #12345")
     /// </summary>
+    [AuditRedacted]
     [Column("start_notes")]
-    [MaxLength(1000)]
+    [MaxLength(ColumnLengths.TrackerInstance.StartNotes)]
     public string? StartNotes { get; set; }
 
     /// <summary>
     /// Notes when completing (e.g., "Sensor error E2 on day 8")
     /// </summary>
+    [AuditRedacted]
     [Column("completion_notes")]
-    [MaxLength(1000)]
+    [MaxLength(ColumnLengths.TrackerInstance.CompletionNotes)]
     public string? CompletionNotes { get; set; }
 
     /// <summary>
@@ -100,12 +103,14 @@ public class TrackerInstanceEntity : ITenantScoped
     /// <summary>
     /// When the notification was last acknowledged
     /// </summary>
+    [AuditIgnored]
     [Column("last_acked_at")]
     public DateTime? LastAckedAt { get; set; }
 
     /// <summary>
     /// Snooze duration in minutes (from last ack)
     /// </summary>
+    [AuditIgnored]
     [Column("ack_snooze_mins")]
     public int? AckSnoozeMins { get; set; }
 

@@ -10,8 +10,8 @@ namespace Nocturne.Core.Models.Authorization;
 /// and a device token minted by or for a platform admin would otherwise inherit the whole instance.
 /// <para>
 /// Only a Nocturne session carries the standing, because only a session is issued by Nocturne's own
-/// sign-in checks, which hold it back until an enrolled second factor is passed. A grant, an
-/// api-secret or an OAuth token is a delegation bounded by its scopes.
+/// sign-in checks, which hold it back until an enrolled second factor is passed, when the subject
+/// must present one. A grant, an api-secret or an OAuth token is a delegation bounded by its scopes.
 /// </para>
 /// <para>
 /// <see cref="AuthType.PlatformAccess"/> is included because it is minted only by an endpoint that
@@ -26,9 +26,10 @@ namespace Nocturne.Core.Models.Authorization;
 /// </para>
 /// <para>
 /// This is deliberately its own set rather than a reuse of
-/// <see cref="MemberScopeResolver.UnscopedCredentialTypes"/>. That set answers "does this credential
-/// carry a scope grant of its own"; this one answers "did the person sign in for it". Tying them
-/// together would let a change to scope handling silently move a privilege boundary.
+/// <see cref="SessionCredentials.SignIn"/>. That set decides membership widening, the
+/// interactive-session gate and the overview; this one decides instance-wide platform standing,
+/// and adds <see cref="AuthType.PlatformAccess"/>. Tying them together would let a change to one
+/// silently move the other's privilege boundary.
 /// </para>
 /// </remarks>
 public static class PlatformAdminCredentials

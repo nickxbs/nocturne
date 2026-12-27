@@ -17,7 +17,7 @@ Nocturne has two layers of configuration:
   before the first start. The install script writes them to `/opt/nocturne/.env`
   for you. With Docker Compose you write the `.env` file, and with Portainer you
   fill in the guided form. This page covers them.
-- **The running app** handles everything per-tenant and per-user: data
+- **The running app** handles everything per site and per user: data
   connectors, display preferences, sharing, alerts, and sign-in providers. These
   are managed in the Nocturne UI after the instance is up, with no restart. They
   have their own guides, linked under **Beyond environment variables** at the
@@ -26,7 +26,7 @@ Nocturne has two layers of configuration:
 ## Environment variables
 
 The [install script](/docs/installation/install-script) sets the required ones
-and keeps them in `/opt/nocturne/.env`; edit that file to change the others.
+and keeps them in `/opt/nocturne/.env`. Edit that file to change the others.
 Otherwise set these in the `.env` file you copy from `.env.example`
 ([Docker Compose](/docs/installation/docker-compose)) or in the deployment form
 when you launch the [Portainer](/docs/installation/portainer) template. All
@@ -39,11 +39,11 @@ so it always matches the current images:
 
 <Callout type="info" title="This list stays current automatically">
 
-  The block above is the real <code>.env.example</code> from the release bundle;
-  there is no separate hand-maintained list to drift out of date. A few optional
-  integrations (email alerts, extra OpenTelemetry tuning) read additional
-  variables that are documented in their own guides rather than shipped in the
-  example.
+  The block above is the real <code>.env.example</code> from the release bundle.
+  There is no separate hand-maintained list to drift out of date. A few optional
+  features (Loop remote commands, the support form, extra OpenTelemetry tuning)
+  read additional variables that are documented below or in their own guides
+  rather than shipped in the example.
 
 </Callout>
 
@@ -51,13 +51,13 @@ so it always matches the current images:
 
 These have no default and must be set before the first start:
 
-- **`BASE_DOMAIN`**: the hostname every tenant subdomain hangs off (e.g.
+- **`BASE_DOMAIN`**: the hostname that every site's subdomain hangs off (for example,
   `example.com`, or `nocturne.example.com` if Nocturne itself lives under a
-  subdomain). At least two labels, and not an IP address. Each tenant gets a
+  subdomain). At least two labels, and not an IP address. Each site gets a
   subdomain generated from this.
 - **`INSTANCE_KEY`**: minimum 32 characters. Used for JWT signing and
-  service-to-service authentication. Treat it like a password and keep it stable;
-  changing it invalidates existing sessions.
+  service-to-service authentication. Treat it like a password and keep it stable.
+  Changing it invalidates existing sessions.
 - **The four PostgreSQL passwords**: `POSTGRES_PASSWORD`,
   `POSTGRES_MIGRATOR_PASSWORD`, `POSTGRES_APP_PASSWORD`, and
   `POSTGRES_WEB_PASSWORD`.
@@ -67,7 +67,7 @@ These have no default and must be set before the first start:
   The PostgreSQL passwords are used once, when the database volume is first
   created, to provision the runtime roles. Changing them later does **not** re-key
   an existing database. Use a long random value for <code>INSTANCE_KEY</code> and
-  each password; the install pages include a generator.
+  each password. The install pages include a generator.
 
 </Callout>
 
@@ -79,15 +79,15 @@ can bypass it, so it uses three non-privileged roles instead of one superuser:
 | Role | Password variable | Purpose |
 |------|-------------------|---------|
 | `nocturne_migrator` | `POSTGRES_MIGRATOR_PASSWORD` | Owns the schema, runs migrations |
-| `nocturne_app` | `POSTGRES_APP_PASSWORD` | Runtime API connection; cannot bypass RLS |
-| `nocturne_web` | `POSTGRES_WEB_PASSWORD` | Bot-framework state; cannot bypass RLS |
+| `nocturne_app` | `POSTGRES_APP_PASSWORD` | Runtime API connection, which cannot bypass RLS |
+| `nocturne_web` | `POSTGRES_WEB_PASSWORD` | Bot-framework state, which cannot bypass RLS |
 
 `POSTGRES_USERNAME` and `POSTGRES_PASSWORD` are the bootstrap superuser the
 bundled Postgres container uses on first start to create those three roles.
 
 Running against a managed database (RDS, Cloud SQL, Supabase, Neon) or an existing
 server instead of the bundled container? See
-[Bring Your Own PostgreSQL](/docs/installation/byo-postgres); you create the
+[Bring Your Own PostgreSQL](/docs/installation/byo-postgres). You create the
 roles yourself and point Nocturne at them with connection strings.
 
 ### Optional
@@ -96,15 +96,67 @@ roles yourself and point Nocturne at them with connection strings.
 |-------|-----------|-----------------|
 | **Telemetry** | `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_PROTOCOL` | Export metrics, traces, and logs to an OTLP collector. Off while the endpoint is empty. See [Observability](/docs/observability). |
 | **CDN** | `TRUSTED_PROXIES` | Space-separated CIDRs of a CDN in front of the deployment (for example Cloudflare's published ranges). Decides whose `CF-Connecting-IP` header the bundled Caddy believes when recording client addresses. Leave at the default `127.0.0.1/32` unless a CDN is present, and never set it empty. |
+| **Page counts** | `PAGE_COUNTS_ENABLED` | Count how often each page of the app is opened each day, added up across all sites, with nothing about who opened it. Empty (the default) counts until an administrator opts out of usage tracking. `false` never counts. `true` counts on your server after an opt-out too. See [Page counts](/docs/page-counts). |
+| **Install type** | `NOCTURNE_INSTALL_TYPE` | How this server was installed, for the [usage report](/docs/usage-report). The install method sets it. |
 | **Embedding** | `ALLOWED_FRAME_ANCESTORS` | Space-separated origins allowed to show the signed-in app in an iframe, for example `https://ha.example.com:8123` for a Home Assistant dashboard. Empty (the default) forbids it. Share links and the glucose clock can be embedded anywhere regardless. |
 | **Discord** | `DISCORD_*` | The Discord bot. See [Discord](/docs/bots/discord). |
 | **Slack** | `SLACK_*` | The Slack bot. See [Slack](/docs/bots/slack). |
 | **Telegram** | `TELEGRAM_*` | The Telegram bot. See [Telegram](/docs/bots/telegram). |
 | **WhatsApp** | `WHATSAPP_*` | The WhatsApp bot. See [WhatsApp](/docs/bots/whatsapp). |
-| **PostgreSQL storage** | `POSTGRES_DATA_PATH` | Optional Docker Compose bind-data override only. See [Docker Compose installation](/docs/installation/docker-compose). Portainer's stack editor does not apply Compose override files. |
+| **Podman** | `DOCKER_SOCKET_PATH` | The socket on the host that Watchtower uses to install updates. Leave it at the default `/var/run/docker.sock` on Docker. See [Podman](/docs/installation/podman). |
+| **PostgreSQL storage** | `POSTGRES_DATA_PATH`, `POSTGRES_DISK_PROBE_PATH` | Optional Docker Compose bind-data override only. See [Docker Compose installation](/docs/installation/docker-compose). Portainer's stack editor does not apply Compose override files. |
 
-Leave any of these blank or commented out if you don't use them;
-nothing here is required for a working install.
+Leave any of these blank or commented out if you do not use them.
+Nothing here is required for a working install.
+
+### Free disk space
+
+When the disk that holds the database is full, PostgreSQL stops, and Nocturne stores
+no readings and sends no alerts. Platform administrators see the used and the free
+space of this disk when they create a tenant. They also get one notification when
+less than 2 GB is free.
+
+The Docker Compose files and the Home Assistant app set this up. The API gets an empty
+volume, `nocturne-disk-probe`, on the same disk as the database volume. It reads only
+the size and the free space of that disk, and it has no access to the database files.
+
+- Everything on the disk shares the free space, not only Nocturne. On Home Assistant,
+  this includes your backups and your other apps.
+- LVM thin, ZFS and btrfs can give storage its space only when data is written. The
+  file system can then report free space when its pool is full. Monitor the pool also.
+- If the database is on a different server, set `DbSize__DataPath` to an empty value
+  (`""`) in your Compose override. Do this also when you update an installation that has
+  such a database. If you do not, Nocturne reads the disk of the wrong server.
+- Nocturne does not know the free space if `DbSize__DataPath` is empty, or if you set
+  `POSTGRES_DATA_PATH` without `POSTGRES_DISK_PROBE_PATH`. The administrator then sees
+  the database size as a part of `DbSize__MaxMiB` (2048 by default).
+
+### Alert webhooks on a private network
+
+Alert webhooks require publicly routable destinations by default. To allow a
+LAN service, add this setting to `nocturne-api` in your Compose override and
+recreate the API container:
+
+```yaml
+services:
+  nocturne-api:
+    environment:
+      WebhookDelivery__AllowPrivateDestinations: "true"
+```
+
+This setting applies to the whole instance. Enable it only if you trust everyone
+who can configure webhook URLs to reach private and loopback services from the
+API. That includes site owners, who can use the webhook test endpoint. By
+default, signed-in users can create a site and become its owner.
+
+If you host sites for other people, leave private webhook destinations off, or
+set `Operator__AllowSelfServiceCreation: "false"` on `nocturne-api` to disable
+self-service site creation. With self-service creation off, enable private
+destinations only if you trust the owners of the sites you host.
+
+The webhook address check rejects link-local addresses, including
+`169.254.169.254`, and the EC2 IPv6 metadata address. Webhook delivery uses the
+API's proxy configuration and standard TLS validation.
 
 ### Loop remote commands
 
@@ -134,18 +186,72 @@ services:
 
 ### Image pinning
 
-`NOCTURNE_API_IMAGE` and `NOCTURNE_WEB_IMAGE` default to the `:latest` tag on
-GHCR, which always points at the most recent release (pre-releases never move
-it). Pin them to a version tag, for example `:0.2.7`, to control exactly when
-your instance updates.
+`NOCTURNE_API_IMAGE`, `NOCTURNE_WEB_IMAGE` and `GATEWAY_IMAGE` default to the
+`:latest` tag on GHCR, which always points at the most recent release
+(pre-releases never move it). Pin them to a version tag, for example `:0.4.1`,
+to control exactly when your instance updates.
+
+Releases before the gateway image was added have no `nocturne-gateway` image.
+Do not pin `GATEWAY_IMAGE` to a tag from one of those releases.
 
 The `:develop` tag follows every change merged to `main`. It is for trying
 unreleased work, not for an instance you rely on.
 
+### A database on a spinning disk
+
+The PostgreSQL container of Nocturne is set up for an SSD: `random_page_cost` is
+`1.1`. If your database is on a spinning disk, long reports can be slower. Set the
+value for a spinning disk with one command. It stays after an update. The API uses
+the new value after a restart.
+
+If your database has another name, use that name in place of `nocturne` after `-d`
+and after `DATABASE`.
+
+**Docker Compose.** Run this in the directory with the Compose files. `psql` needs
+a password: type the value of `POSTGRES_PASSWORD` from `.env`. If you changed
+`POSTGRES_USERNAME`, use that name in place of `nocturne` after `-U`. If the
+install script made your server, the directory is `/opt/nocturne`. Put `sudo`
+before each command there.
+
+```bash
+docker compose exec nocturne-postgres-server psql -U nocturne -d nocturne -c "ALTER DATABASE nocturne SET random_page_cost = 4"
+docker compose restart nocturne-api
+```
+
+**Portainer.** Open the console of the container of the `nocturne-postgres-server`
+service, and run this command. The password and the user name are the variables
+`POSTGRES_PASSWORD` and `POSTGRES_USERNAME` of your stack. Then restart the
+container of the `nocturne-api` service.
+
+```bash
+psql -U nocturne -d nocturne -c "ALTER DATABASE nocturne SET random_page_cost = 4"
+```
+
+**Helm chart, with the bundled database.** Use the names of your PostgreSQL pod and
+of your API deployment, and add `-n` with your namespace. The password is the value
+of `postgres-password` in the Secret of the database.
+
+```bash
+kubectl exec -it <postgres-pod> -- psql -U postgres -d nocturne -c "ALTER DATABASE nocturne SET random_page_cost = 4"
+kubectl rollout restart deployment <api-deployment>
+```
+
+**Home Assistant app.** Run this in a terminal that can use the `docker` command. The
+Advanced SSH & Web Terminal app can, after you turn off its protection mode. Then
+restart the Nocturne app.
+
+```bash
+docker exec "$(docker ps -qf 'name=addon_.*_nocturne$')" bash -c 'PGPASSWORD="$(sed -n "s/^POSTGRES_PASSWORD=//p" /run/nocturne/postgres.env)" psql -h 127.0.0.1 -U nocturne -d nocturne -c "ALTER DATABASE nocturne SET random_page_cost = 4"'
+```
+
+To use the value of Nocturne again, run the same command with
+`RESET random_page_cost` in place of `SET random_page_cost = 4`, and restart the API
+again. An external database keeps its own settings.
+
 ### The in-app support form
 
-The **Report a problem** form in Nocturne files your report as a **public**
-issue on GitHub. It works out of the box, with nothing to configure:
+The report form on the **Support** page of Nocturne files your report as a **public**
+issue on GitHub. It works by default, with nothing to configure:
 
 - **Default (no GitHub token set):** your instance forwards the report to
   `nocturne.run`, which files it on
@@ -163,8 +269,11 @@ issue on GitHub. It works out of the box, with nothing to configure:
 | `GitHub__IssuesPat` | A token that can create issues, and write contents if screenshots are uploaded. Setting it stops the forwarding to `nocturne.run`. |
 | `GitHub__Owner`, `GitHub__Repo` | The repository reports go to. Both default to `nightscout` / `nocturne`, so set them whenever you set the token. |
 | `GitHub__AssetsBranch` | The branch screenshots are committed to (default `support-assets`). It must already exist. Set it empty to skip screenshot uploads. |
+| `GitHub__RelayUrl` | The address reports are forwarded to when no token is set. The default is `nocturne.run`. |
+| `GitHub__RelayReporter` | Set it to `true` to send the name, email, and site of the person with each forwarded report, and to say so on the form. The default is `false`. Use it only with your own `GitHub__RelayUrl`, and only if that server keeps these details private. |
+| `GitHub__SupportContactEmail` | An email address that the form shows when a report cannot be sent, in place of the pre-filled GitHub link. It works only when `GitHub__RelayReporter` is `true` and no token is set. The default is empty. |
 
-Everything you leave switched on under **Diagnostic Info** in the form is
+Everything you leave switched on under **Diagnostic info** in the form is
 published with the report, so check the preview before you send it.
 
 <Callout type="info" title="Accepting forwarded reports and contributions">
@@ -185,12 +294,12 @@ The rest of Nocturne's configuration lives in the running app, not the
 environment, and can change at any time without a restart:
 
 - **Data connectors**: Dexcom, LibreLinkUp, Glooko, Nightscout, and others are
-  added and authenticated in the Nocturne UI, per tenant, after deployment. No
+  added and authenticated in the Nocturne UI, per site, after deployment. No
   Compose changes required.
-- **Display units (mg/dL or mmol/L) and time format**: per-user preferences in
-  account settings, not server-wide variables.
+- **Display units (mg/dL or mmol/L) and time format**: per-user preferences
+  under **My settings > Appearance**, not server-wide variables.
 - **Sharing and public links**: see [Sharing your data](/docs/sharing).
 - **Email alerts (Resend)**: configured from the admin UI, or optionally via
   environment variables. See [Email Alerts](/docs/alerts/email).
-- **Sign-in providers**: passkeys are always on; Google, GitHub, and generic
+- **Sign-in providers**: passkeys are always on. Google, GitHub, and generic
   OIDC are enabled per instance. See [Authentication](/docs/authentication).

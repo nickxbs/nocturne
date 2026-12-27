@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Time.Testing;
+using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.Identity;
 using Nocturne.Infrastructure.Data.Extensions;
@@ -18,7 +20,8 @@ internal static class TeamWrites
     {
         await using var unit = await DbUnitOfWork.OpenForTenantAsync(contexts, tenantId);
         return await unit.CommitAsync(async ct =>
-            await TeamRepository.LockAccessStopAsync(unit, tenantId, teamId, ct) is { } changes && await ApplyAsync(unit, changes, ct, DateTime.UtcNow));
+            (await TeamRepository.LockAccessStopAsync(unit, tenantId, teamId, stoppedBy: null, DateTime.UtcNow, ct)).Changes is { } changes
+            && await ApplyAsync(unit, changes, ct, DateTime.UtcNow));
     }
 
     public static async Task<TeamDeletion> DeleteAsync(INocturneDbContextFactory contexts, Guid teamId, Guid callerSubjectId)
@@ -93,12 +96,15 @@ internal static class TeamWrites
     public static async Task<TenantRoleUpdate> EditRoleAsync(
         INocturneDbContextFactory contexts, Guid tenantId, Guid roleId, TenantRoleEdit edit, Guid? editorSubjectId, DateTime now)
     {
+        var editor = editorSubjectId is { } subjectId
+            ? new CallerStanding(subjectId, new FakeTimeProvider(new DateTimeOffset(now)), _ => true)
+            : null;
         while (true)
         {
             await using var unit = await DbUnitOfWork.OpenForTenantAsync(contexts, tenantId);
             var update = await unit.CommitAsync<TenantRoleUpdate?>(async ct =>
             {
-                if (await TenantMembershipRepository.LockRoleEditAsync(unit, tenantId, roleId, edit, editorSubjectId, now, ct) is not { } written)
+                if (await TenantMembershipRepository.LockRoleEditAsync(unit, tenantId, roleId, edit, editor, now, ct) is not { } written)
                     return null;
                 if (written.Changes is not null)
                     await ApplyAsync(unit, written.Changes, ct, now);
@@ -106,6 +112,71 @@ internal static class TeamWrites
             });
             if (update is not null)
                 return update;
+        }
+    }
+
+    public static async Task<OwnerDecision> DecideStaffAsync(
+        INocturneDbContextFactory contexts, Guid tenantId, Guid teamId, Guid ownerSubjectId, Guid staffSubjectId,
+        string status, DateTime now)
+    {
+        await using var unit = await DbUnitOfWork.OpenForTenantAsync(contexts, tenantId);
+        return await unit.CommitAsync(async ct =>
+        {
+            var (decision, changes) = (await TeamRepository.LockStaffDecisionAsync(
+                unit, tenantId, teamId, ownerSubjectId, staffSubjectId, status, now, ct))!.Value;
+            if (changes is not null)
+                await ApplyAsync(unit, changes, ct, now);
+            return decision;
+        });
+    }
+
+    public static async Task<OwnerDecision> BlockStaffAsync(
+        INocturneDbContextFactory contexts, Guid tenantId, Guid ownerSubjectId, Guid staffSubjectId, DateTime now)
+    {
+        await using var unit = await DbUnitOfWork.OpenForTenantAsync(contexts, tenantId);
+        return await unit.CommitAsync(async ct =>
+        {
+            var (decision, changes) = (await TeamRepository.LockStaffBlockAsync(
+                unit, tenantId, ownerSubjectId, staffSubjectId, blocked: true, now, ct))!.Value;
+            if (changes is not null)
+                await ApplyAsync(unit, changes, ct, now);
+            return decision;
+        });
+    }
+
+    public static Task<TeamGroupChange> SetStaffReachAsync(
+        INocturneDbContextFactory contexts, Guid teamId, Guid callerSubjectId, string staffReach, DateTime now) =>
+        GroupWriteAsync(contexts, (unit, ct) => TeamRepository.LockStaffReachAsync(unit, teamId, callerSubjectId, staffReach, now, ct), now);
+
+    public static Task<TeamGroupChange> AddGroupPersonAsync(
+        INocturneDbContextFactory contexts, Guid teamId, Guid callerSubjectId, Guid groupId, Guid tenantId, DateTime now) =>
+        GroupWriteAsync(contexts, (unit, ct) => TeamRepository.LockGroupAdditionsAsync(
+            unit, teamId, callerSubjectId, groupId, [tenantId], [], now, ct), now);
+
+    public static Task<TeamGroupChange> AddGroupStaffAsync(
+        INocturneDbContextFactory contexts, Guid teamId, Guid callerSubjectId, Guid groupId, Guid staffSubjectId, DateTime now) =>
+        GroupWriteAsync(contexts, (unit, ct) => TeamRepository.LockGroupAdditionsAsync(
+            unit, teamId, callerSubjectId, groupId, [], [staffSubjectId], now, ct), now);
+
+    /// <summary>Runs a group write on a unit of its own, again while it answers null.</summary>
+    private static async Task<TeamGroupChange> GroupWriteAsync(
+        INocturneDbContextFactory contexts,
+        Func<DbUnitOfWork, CancellationToken, Task<(TeamGroupChange Change, TeamReasonChanges? Changes)?>> write,
+        DateTime now)
+    {
+        while (true)
+        {
+            await using var unit = await DbUnitOfWork.OpenPlatformAsync(contexts);
+            var change = await unit.CommitAsync<TeamGroupChange?>(async ct =>
+            {
+                if (await write(unit, ct) is not { } written)
+                    return null;
+                if (written.Changes is not null)
+                    await ApplyAsync(unit, written.Changes, ct, now);
+                return written.Change;
+            });
+            if (change is { } done)
+                return done;
         }
     }
 

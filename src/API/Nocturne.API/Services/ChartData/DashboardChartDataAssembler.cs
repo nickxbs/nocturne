@@ -15,14 +15,18 @@ internal sealed class DashboardChartDataAssembler : IChartDataAssembler
         {
             IobSeries = context.IobSeries,
             CobSeries = context.CobSeries,
+            IobMissingSettings = context.IobMissingSettings,
             BasalSeries = context.BasalSeries,
             DefaultBasalRate = context.DefaultBasalRate,
             MaxBasalRate = context.MaxBasalRate,
             MinIob = context.MinIob,
             MaxIob = context.MaxIob,
             MaxCob = context.MaxCob,
+            CobMissingSettings = context.CobMissingSettings,
             GlucoseData = context.GlucoseData,
-            Thresholds = context.Thresholds with { GlucoseYMax = context.GlucoseYMax },
+            GlucoseGapLimitMinutes = context.GlucoseGapLimitMinutes,
+            InvalidGlucoseData = context.InvalidGlucoseData,
+            Thresholds = context.Thresholds,
             BolusMarkers = context.BolusMarkers,
             CarbMarkers = context.CarbMarkers,
             DeviceEventMarkers = context.DeviceEventMarkers,
@@ -31,7 +35,9 @@ internal sealed class DashboardChartDataAssembler : IChartDataAssembler
             PumpModeSpans = context.PumpModeSpans,
             ProfileSpans = context.ProfileSpans,
             OverrideSpans = context.OverrideSpans,
+            TemporaryTargetSpans = context.TemporaryTargetSpans,
             ActivitySpans = context.ActivitySpans,
+            DataExclusionSpans = context.DataExclusionSpans,
             TempBasalSpans = context.TempBasalSpans,
             BasalDeliverySpans = context.BasalDeliverySpans,
             LastPumpSyncMills = context.LastPumpSyncMills,
@@ -39,6 +45,7 @@ internal sealed class DashboardChartDataAssembler : IChartDataAssembler
             TrackerMarkers = context.TrackerMarkers,
             HeartRateSeries = context.HeartRateSeries,
             StepSeries = context.StepSeries,
+            FluidMarkers = context.FluidMarkers,
         };
     }
 }

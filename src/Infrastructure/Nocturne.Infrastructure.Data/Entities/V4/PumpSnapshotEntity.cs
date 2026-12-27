@@ -9,8 +9,18 @@ namespace Nocturne.Infrastructure.Data.Entities.V4;
 /// Maps to Nocturne.Core.Models.V4.PumpSnapshot
 /// </summary>
 [Table("pump_snapshots")]
-public class PumpSnapshotEntity : V4TimeSeriesEntityBase, ISyncDedupable, IWriteBackTracked
+public class PumpSnapshotEntity : V4TimeSeriesEntityBase, ISyncDedupable, IDeviceLinkedEntity, IPatientDeviceLinkedEntity, IWriteBackTracked, IUpstreamFingerprinted, IWriteBackSentId
 {
+    /// <inheritdoc />
+    [AuditIgnored]
+    [Column("write_back_sent_id")]
+    public string? WriteBackSentId { get; set; }
+
+    /// <inheritdoc />
+    [AuditIgnored]
+    [Column("upstream_fingerprint")]
+    public string? UpstreamFingerprint { get; set; }
+
     /// <inheritdoc />
     [AuditIgnored]
     [Column("written_live")]
@@ -29,14 +39,16 @@ public class PumpSnapshotEntity : V4TimeSeriesEntityBase, ISyncDedupable, IWrite
     /// Pump manufacturer name
     /// </summary>
     [Column("manufacturer")]
-    [MaxLength(128)]
+    [MaxLength(ColumnLengths.PumpSnapshot.Manufacturer)]
+    [FitToColumn]
     public string? Manufacturer { get; set; }
 
     /// <summary>
     /// Pump model name
     /// </summary>
     [Column("model")]
-    [MaxLength(128)]
+    [MaxLength(ColumnLengths.PumpSnapshot.Model)]
+    [FitToColumn]
     public string? Model { get; set; }
 
     /// <summary>
@@ -49,7 +61,8 @@ public class PumpSnapshotEntity : V4TimeSeriesEntityBase, ISyncDedupable, IWrite
     /// Human-readable reservoir display string
     /// </summary>
     [Column("reservoir_display")]
-    [MaxLength(64)]
+    [MaxLength(ColumnLengths.PumpSnapshot.ReservoirDisplay)]
+    [FitToColumn]
     public string? ReservoirDisplay { get; set; }
 
     /// <summary>
@@ -80,21 +93,24 @@ public class PumpSnapshotEntity : V4TimeSeriesEntityBase, ISyncDedupable, IWrite
     /// Pump status string
     /// </summary>
     [Column("pump_status")]
-    [MaxLength(64)]
+    [MaxLength(ColumnLengths.PumpSnapshot.PumpStatus)]
+    [FitToColumn]
     public string? PumpStatus { get; set; }
 
     /// <summary>
     /// Canonical closed-loop operating mode (a PumpModeState name, e.g. "Automatic"/"Manual")
     /// </summary>
     [Column("pump_mode")]
-    [MaxLength(64)]
+    [MaxLength(ColumnLengths.PumpSnapshot.PumpMode)]
+    [FitToColumn]
     public string? PumpMode { get; set; }
 
     /// <summary>
     /// Pump clock time
     /// </summary>
     [Column("clock")]
-    [MaxLength(64)]
+    [MaxLength(ColumnLengths.PumpSnapshot.Clock)]
+    [FitToColumn]
     public string? Clock { get; set; }
 
     /// <summary>
@@ -120,4 +136,24 @@ public class PumpSnapshotEntity : V4TimeSeriesEntityBase, ISyncDedupable, IWrite
     /// </summary>
     [Column("bolus_iob")]
     public double? BolusIob { get; set; }
+
+    /// <summary>
+    /// <see cref="Core.Models.AapsPumpReport.ScheduledBasalRate"/>. This and the two columns after it are derived from
+    /// <c>additional_properties</c>, which holds them as sent, and no API serves them.
+    /// </summary>
+    [AuditIgnored]
+    [Column("scheduled_basal_rate")]
+    public double? ScheduledBasalRate { get; set; }
+
+    /// <summary><see cref="Core.Models.AapsPumpReport.ActiveProfileName"/>.</summary>
+    [AuditIgnored]
+    [Column("active_profile_name")]
+    [MaxLength(ColumnLengths.PumpSnapshot.ActiveProfileName)]
+    [FitToColumn]
+    public string? ActiveProfileName { get; set; }
+
+    /// <summary><see cref="Core.Models.AapsPumpReport.LastContactAt"/>.</summary>
+    [AuditIgnored]
+    [Column("last_pump_contact_at")]
+    public DateTime? LastPumpContactAt { get; set; }
 }

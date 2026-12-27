@@ -116,37 +116,50 @@ public partial class TeamRepository
             return (new TeamInviteAcceptance(id, TeamInviteRefusal.AlreadyMember), null);
 
         invite.UseCount++;
+        var sites = await StageStaffAsync(db, id, subjectId, NarrowingOf(invite), invite.Id, ct);
+        await db.SaveChangesAsync(ct);
+        return (new TeamInviteAcceptance(id, null), (await TeamReasonChanges.SyncAsync(
+            unit, sites.Select(site => (site, subjectId)), now, ct)).WithStaffNotices(id, sites));
+    }
+
+    /// <summary>
+    /// Stages <paramref name="subjectId"/> as staff of the team, narrowed by <paramref name="narrowing"/>, with a
+    /// <c>team_site_staff</c> row for each site the team has access to, and their row in the team's history with the
+    /// staff invite they joined by, or none for staff the instance provisioned. The caller saves, and syncs the
+    /// subject's team reasons at the sites returned.
+    /// </summary>
+    private static async Task<IReadOnlyList<Guid>> StageStaffAsync(
+        NocturneDbContext db, Guid teamId, Guid subjectId, TeamStaffNarrowing narrowing, Guid? inviteId, CancellationToken ct)
+    {
         var member = new TeamMemberEntity
         {
             Id = Guid.CreateVersion7(),
-            TeamId = id,
+            TeamId = teamId,
             SubjectId = subjectId,
             Kind = TeamMemberKind.Staff,
-            RoleCeilingSlug = invite.RoleCeilingSlug,
-            LimitTo24Hours = invite.LimitTo24Hours,
-            EndsAt = invite.StaffEndsAt,
-            CreatedFromStaffInviteId = invite.Id,
+            RoleCeilingSlug = narrowing.RoleCeilingSlug,
+            LimitTo24Hours = narrowing.LimitTo24Hours,
+            EndsAt = narrowing.EndsAt,
+            CreatedFromStaffInviteId = inviteId,
         };
         db.TeamMembers.Add(member);
 
         var accesses = await db.TeamTenantAccess.AsNoTracking()
-            .Where(a => a.TeamId == id)
-            .Select(a => new { a.Id, a.TenantId, a.TeamManagesStaff })
+            .Where(a => a.TeamId == teamId)
+            .Select(a => new { a.Id, a.TenantId, a.StaffRule })
             .ToListAsync(ct);
         foreach (var access in accesses)
-            db.TeamSiteStaff.Add(await NewSiteStaffAsync(db, access.Id, member.Id, subjectId, access.TeamManagesStaff, ct));
+            db.TeamSiteStaff.Add(await NewSiteStaffAsync(db, access.Id, member.Id, subjectId, access.StaffRule, ct));
 
-        TeamAudit.StageStaffAdded(db, id, subjectId, invite.Id);
-        await db.SaveChangesAsync(ct);
-        return (new TeamInviteAcceptance(id, null), (await TeamReasonChanges.SyncAsync(
-            unit, accesses.Select(a => (a.TenantId, subjectId)), now, ct)).WithStaffNotices(id, accesses.Select(a => a.TenantId)));
+        TeamAudit.StageStaffAdded(db, teamId, subjectId, inviteId);
+        return accesses.Select(a => a.TenantId).ToList();
     }
 
     /// <summary>
     /// Sets what narrows the staff member <paramref name="staffSubjectId"/>, on <paramref name="unit"/>, which
     /// must not be pinned to a tenant, and saves it. An edit that gives them more than they held
-    /// (<see cref="TeamStaffRules.Widens"/>) returns every approval of theirs that the site, not the team,
-    /// decides to pending. Returns with it the team reasons that bring the staff member's memberships of
+    /// (<see cref="TeamStaffRules.Widens"/>) returns every approval of theirs at a site whose owners approve each
+    /// staff member (<see cref="TeamStaffRule.OwnerApproves"/>) to pending. Returns with it the team reasons that bring the staff member's memberships of
     /// the team's sites into line (<see cref="TeamReasonChanges.SyncAsync"/>), none when nothing changed.
     /// <see cref="TeamStaffChange.NotFound"/> when the caller is not a manager of the team or the subject
     /// is not its staff, and <see cref="TeamStaffChange.EndPassed"/> when the end at <paramref name="now"/>
@@ -185,7 +198,7 @@ public partial class TeamRepository
             var approvedWhereSiteDecides = await db.TeamSiteStaff
                 .Where(s => s.TeamMemberId == member.Id
                     && s.Status == TeamSiteStaffStatus.Approved
-                    && !s.TeamTenantAccess!.TeamManagesStaff)
+                    && s.TeamTenantAccess!.StaffRule == TeamStaffRule.OwnerApproves)
                 .Select(s => new { Row = s, s.TeamTenantAccess!.TenantId })
                 .ToListAsync(ct);
             foreach (var approved in approvedWhereSiteDecides)
@@ -213,18 +226,19 @@ public partial class TeamRepository
 
     /// <summary>
     /// The <c>team_site_staff</c> row of a staff member at a site: declined when an owner of the site
-    /// declined the subject on this access before (<see cref="TeamSiteDeclineEntity"/>), else approved when
-    /// the team manages its staff there and pending when it does not.
+    /// declined the subject on this access before (<see cref="TeamSiteDeclineEntity"/>), else pending when the
+    /// site's owners approve each staff member (<see cref="TeamStaffRule.OwnerApproves"/>) and approved when
+    /// they do not.
     /// </summary>
     private static async Task<TeamSiteStaffEntity> NewSiteStaffAsync(
-        NocturneDbContext db, Guid accessId, Guid memberId, Guid subjectId, bool teamManagesStaff, CancellationToken ct) => new()
+        NocturneDbContext db, Guid accessId, Guid memberId, Guid subjectId, string staffRule, CancellationToken ct) => new()
     {
         Id = Guid.CreateVersion7(),
         TeamTenantAccessId = accessId,
         TeamMemberId = memberId,
         Status = await db.TeamSiteDeclines.AnyAsync(d => d.TeamTenantAccessId == accessId && d.SubjectId == subjectId, ct)
             ? TeamSiteStaffStatus.Declined
-            : teamManagesStaff ? TeamSiteStaffStatus.Approved : TeamSiteStaffStatus.Pending,
+            : staffRule == TeamStaffRule.OwnerApproves ? TeamSiteStaffStatus.Pending : TeamSiteStaffStatus.Approved,
     };
 
     private static TeamStaffNarrowing NarrowingOf(TeamMemberEntity member) =>
@@ -250,8 +264,10 @@ public partial class TeamRepository
                 m.RoleCeilingSlug,
                 m.LimitTo24Hours,
                 m.EndsAt,
-                Approved = db.TeamSiteStaff.Count(s => s.TeamMemberId == m.Id && s.Status == TeamSiteStaffStatus.Approved),
-                Pending = db.TeamSiteStaff.Count(s => s.TeamMemberId == m.Id && s.Status == TeamSiteStaffStatus.Pending),
+                Approved = db.TeamSiteStaff.Where(s => s.TeamMemberId == m.Id).Count(TeamReasons.GivesReason),
+                Pending = db.TeamSiteStaff.Where(s => s.TeamMemberId == m.Id).Count(TeamReasons.Waits),
+                Blocked = db.TeamSiteStaff.Where(s => s.TeamMemberId == m.Id).Count(TeamReasons.Blocked),
+                InNoGroup = !m.GroupPlaces.Any(),
             })
             .ToListAsync(ct);
         return staff.Select(s => new TeamStaffMember(
@@ -260,7 +276,78 @@ public partial class TeamRepository
             new TeamStaffNarrowing(s.RoleCeilingSlug, s.LimitTo24Hours, Utc(s.EndsAt)),
             MembershipLiveness.HasEnded(s.EndsAt, now),
             s.Approved,
-            s.Pending)).ToList();
+            s.Pending,
+            s.Blocked,
+            s.InNoGroup)).ToList();
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Goes by the same tests as the counts of <see cref="StaffOfAsync"/>, so the two agree. A site's stop
+    /// (<see cref="TeamReasons.Blocked"/>) and an owner's decline (<see cref="TeamReasons.DeclineApplies"/>) are
+    /// never read here: a staff member they keep out falls to a cannot with no reason, like any other cause on
+    /// the site's side.
+    /// </remarks>
+    public virtual async Task<TeamPersonStaffList?> GetPersonStaffAsync(
+        Guid teamId, Guid callerSubjectId, Guid tenantId, DateTime now, CancellationToken ct)
+    {
+        await using var db = await contexts.CreatePlatformAsync(ct);
+        if (!await IsManagerAsync(db, teamId, callerSubjectId, ct))
+            return null;
+
+        var access = await db.TeamTenantAccess.AsNoTracking()
+            .Where(a => a.TeamId == teamId && a.TenantId == tenantId)
+            .Select(a => new { a.Id, a.Tenant!.DisplayName, a.Team!.StaffReach, a.AccessEndsAt })
+            .FirstOrDefaultAsync(ct);
+        if (access is null)
+            return null;
+
+        var accessId = access.Id;
+        var staff = await db.TeamMembers.AsNoTracking()
+            .Where(m => m.TeamId == teamId && m.Kind == TeamMemberKind.Staff)
+            .Select(m => new
+            {
+                m.SubjectId,
+                DisplayName = m.Subject!.Name,
+                m.EndsAt,
+                HasRow = db.TeamSiteStaff.Any(s => s.TeamMemberId == m.Id && s.TeamTenantAccessId == accessId),
+                Sees = db.TeamSiteStaff.Where(s => s.TeamMemberId == m.Id && s.TeamTenantAccessId == accessId)
+                    .Any(TeamReasons.GivesReason),
+                Waits = db.TeamSiteStaff.Where(s => s.TeamMemberId == m.Id && s.TeamTenantAccessId == accessId)
+                    .Any(TeamReasons.Waits),
+                RowSharesGroup = db.TeamSiteStaff.Where(s => s.TeamMemberId == m.Id && s.TeamTenantAccessId == accessId)
+                    .Any(TeamReasons.SharesGroup),
+                MemberSharesGroup = m.GroupPlaces.AsQueryable().Where(TeamReasons.PlaceAgrees)
+                    .Any(g => g.TeamGroup!.People.Any(p => p.TenantId == tenantId)),
+            })
+            .ToListAsync(ct);
+
+        var narrowsToGroups = access.StaffReach == TeamStaffReach.TheirGroups;
+        var accessEnded = MembershipLiveness.HasEnded(access.AccessEndsAt, now);
+        var list = staff
+            .Select(s =>
+            {
+                (string State, string? Reason) seen =
+                    accessEnded || MembershipLiveness.HasEnded(s.EndsAt, now) ? (TeamPersonStaffState.Cannot, TeamPersonStaffReason.Ended)
+                    : s.Sees ? (TeamPersonStaffState.Sees, null)
+                    : s.Waits ? (TeamPersonStaffState.Waits, null)
+                    : narrowsToGroups && !(s.HasRow ? s.RowSharesGroup : s.MemberSharesGroup)
+                        ? (TeamPersonStaffState.Cannot, TeamPersonStaffReason.NotInGroup)
+                    : (TeamPersonStaffState.Cannot, null);
+                return new TeamPersonStaff(s.SubjectId, s.DisplayName, seen.State, seen.Reason);
+            })
+            .OrderBy(s => StateOrder(s.State))
+            .ThenBy(s => s.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(s => s.SubjectId)
+            .ToList();
+        return new TeamPersonStaffList(tenantId, access.DisplayName, list);
+
+        static int StateOrder(string state) => state switch
+        {
+            TeamPersonStaffState.Sees => 0,
+            TeamPersonStaffState.Waits => 1,
+            _ => 2,
+        };
     }
 
     private static async Task<IReadOnlyList<TeamStaffInviteSummary>> LiveStaffInvitesAsync(

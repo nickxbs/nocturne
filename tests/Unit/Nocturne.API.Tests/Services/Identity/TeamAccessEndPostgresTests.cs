@@ -1,6 +1,7 @@
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
@@ -24,6 +25,7 @@ using Nocturne.Infrastructure.Data.Services;
 using Nocturne.Tests.Shared.Infrastructure;
 using Npgsql;
 using Xunit;
+using Nocturne.API.Tests.Services.Auth;
 
 namespace Nocturne.API.Tests.Services.Identity;
 
@@ -47,20 +49,7 @@ public partial class TeamAccessEndPostgresTests(TeamAccessEndPostgresTests.Datab
         RemoveStaff,
     }
 
-    public sealed class Database : IAsyncLifetime
-    {
-        public string AppConnectionString { get; private set; } = string.Empty;
-        public string MigratorConnectionString { get; private set; } = string.Empty;
-
-        public async Task InitializeAsync()
-        {
-            var database = await SharedPostgres.CreateMigratedDatabaseAsync("team_access_end");
-            AppConnectionString = database.AppConnectionString;
-            MigratorConnectionString = database.MigratorConnectionString;
-        }
-
-        public Task DisposeAsync() => Task.CompletedTask;
-    }
+    public sealed class Database() : MigratedDatabase("team_access_end");
 
     private sealed record Site(Guid Tenant, Guid Owner, Guid ViewerRole, Guid CaretakerRole);
 
@@ -92,15 +81,16 @@ public partial class TeamAccessEndPostgresTests(TeamAccessEndPostgresTests.Datab
     private static DateTime WholeMicroseconds(DateTime instant) =>
         new(instant.Ticks - instant.Ticks % TimeSpan.TicksPerMicrosecond, DateTimeKind.Utc);
 
-    private NocturneDbContext Context(Guid tenant, Guid? actor)
+    private NocturneDbContext Context(Guid tenant, Guid? actor, params IInterceptor[] interceptors)
     {
-        var context = TestContexts.Context(database.AppConnectionString)
+        var context = TestContexts.Context(database.AppConnectionString, interceptors: interceptors)
             .ActingAs(actor is { } subject ? new TestAuditActor { SubjectId = subject } : null);
         context.TenantId = tenant;
         return context;
     }
 
-    private SuppliedContextFactory Contexts(Guid tenant, Guid? actor = null) => new(() => Context(tenant, actor));
+    private SuppliedContextFactory Contexts(Guid tenant, Guid? actor = null, params IInterceptor[] interceptors) =>
+        new(() => Context(tenant, actor, interceptors));
 
     private TeamRepository Teams(Guid? actor = null) => new(Contexts(Guid.Empty, actor));
 
@@ -108,16 +98,17 @@ public partial class TeamAccessEndPostgresTests(TeamAccessEndPostgresTests.Datab
 
     private static GuestSessionCacheService NewSessions() => new(new MemoryCache(new MemoryCacheOptions()));
 
-    private TeamAccessService Service(Guid tenant, Guid actor, GuestSessionCacheService? sessions = null)
+    private TeamAccessService Service(
+        Guid tenant, Guid actor, GuestSessionCacheService? sessions = null, params IInterceptor[] interceptors)
     {
-        var contexts = Contexts(tenant, actor);
+        var contexts = Contexts(tenant, actor, interceptors);
         return new TeamAccessService(
             new TeamRepository(contexts),
             new TenantMembershipRepository(contexts, AccountLinkRoutes.Off),
             RolesThatMayBeGiven(),
             new FakeTimeProvider(new DateTimeOffset(Now)),
             contexts,
-            new GrantRevocationService(sessions ?? NewSessions()),
+            new GrantRevocationService(sessions ?? NewSessions(), new MemoryCache(new MemoryCacheOptions())),
             Announcer(contexts));
     }
 
@@ -144,10 +135,10 @@ public partial class TeamAccessEndPostgresTests(TeamAccessEndPostgresTests.Datab
         var contexts = Contexts(Guid.Empty, actor);
         return new SubjectDeletion(
             contexts,
-            new SubjectRepository(contexts, AccountLinkRoutes.Off),
-            new TenantMembershipRepository(contexts, AccountLinkRoutes.Off),
-            new GrantRevocationService(NewSessions()),
-            Mock.Of<IAuthAuditService>(),
+            new SubjectRepository(contexts, AccountLinkRoutes.Off, time: TimeProvider.System),
+            AccountLinkRoutes.Off,
+            new GrantRevocationService(NewSessions(), new MemoryCache(new MemoryCacheOptions())),
+            new NoProviderGrants(),
             new FakeTimeProvider(new DateTimeOffset(Now)),
             Announcer(contexts),
             InertTeamStaff.Sites(),
@@ -155,15 +146,12 @@ public partial class TeamAccessEndPostgresTests(TeamAccessEndPostgresTests.Datab
     }
 
     private Task<Guid> NewSubjectAsync(string name) =>
-        new SubjectRepository(Contexts(Guid.Empty), AccountLinkRoutes.Off).CreateAsync(new NewSubject($"{name}-{Guid.NewGuid():N}"), Ct);
+        new SubjectRepository(Contexts(Guid.Empty), AccountLinkRoutes.Off, time: TimeProvider.System).CreateAsync(new NewSubject($"{name}-{Guid.NewGuid():N}"), Ct);
 
     private async Task<Site> SiteAsync(string slug)
     {
         var tenant = Guid.NewGuid();
-        await NpgsqlTestCommands.ExecuteAsync(database.MigratorConnectionString, $"""
-            INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-            VALUES ('{tenant}', '{slug}-{tenant:N}', 'team-access-end', true, now(), now());
-            """);
+        await NpgsqlTestCommands.SeedTenantAsync(database.MigratorConnectionString, tenant, $"{slug}-{tenant:N}", "team-access-end");
         var members = Members(tenant);
         await members.SeedRolesAsync(tenant, Ct);
         var ownerRole = (await members.FindRoleIdBySlugAsync(tenant, RoleSeeds.Owner, Ct))!.Value;
@@ -183,7 +171,7 @@ public partial class TeamAccessEndPostgresTests(TeamAccessEndPostgresTests.Datab
 
     /// <summary>Gives the team access to the site, approved by its owner, the team deciding its staff; returns the access.</summary>
     private Task<Guid> FollowAsync(Team team, Site site) =>
-        FollowAsync(team, site, new TeamAccessGrant(site.Tenant, [site.ViewerRole], false, null, TeamManagesStaff: true));
+        FollowAsync(team, site, new TeamAccessGrant(site.Tenant, [site.ViewerRole], false, null, StaffRule: TeamStaffRule.TeamDecides));
 
     /// <summary>Gives the team the access <paramref name="grant"/> describes, approved by the site's owner; returns the access.</summary>
     private async Task<Guid> FollowAsync(Team team, Site site, TeamAccessGrant grant)
@@ -251,12 +239,12 @@ public partial class TeamAccessEndPostgresTests(TeamAccessEndPostgresTests.Datab
                 null, site.Owner, OAuthGrantTypes.Guest, [Scope.GlucoseRead], "link", Guid.NewGuid().ToString("N"), null, null, false,
                 CreatedBySubjectId: maker),
             Ct);
-        var invite = await new MemberInviteRepository(Contexts(site.Tenant)).CreateAsync(
+        var invite = await Contexts(site.Tenant).StoreMemberInviteAsync(
             new NewMemberInvite(
                 site.Tenant, maker, HashUtils.Sha256Hex(Guid.NewGuid().ToString("N")), [site.ViewerRole], null, "Family", false,
                 Now.AddDays(7), null, Now, null),
             Ct);
-        var device = await new SubjectRepository(Contexts(site.Tenant), AccountLinkRoutes.Off).EnsureDeviceSubjectAsync(Ct);
+        var device = await new SubjectRepository(Contexts(site.Tenant), AccountLinkRoutes.Off, time: TimeProvider.System).EnsureDeviceSubjectAsync(Ct);
         var credential = await grants.CreateAsync(
             new NewOAuthGrant(
                 null, device, OAuthGrantTypes.Direct, [Scope.GlucoseRead], "uploader", Guid.NewGuid().ToString("N"), null, null, false,
@@ -272,7 +260,7 @@ public partial class TeamAccessEndPostgresTests(TeamAccessEndPostgresTests.Datab
             TenantId = site.Tenant,
             Name = "High",
             ConditionType = AlertConditionType.Threshold,
-            ConditionParams = """{"direction":"above","value":180}""",
+            ConditionParams = """{"schema_version":2,"operator":">","value":180}""",
             IsEnabled = true,
         };
         db.AlertRules.Add(rule);
@@ -295,7 +283,6 @@ public partial class TeamAccessEndPostgresTests(TeamAccessEndPostgresTests.Datab
             Label = "home",
             DisplayName = "home",
             IsDefault = true,
-            IsActive = true,
             CreatedAt = Now,
         });
         await db.SaveChangesAsync(Ct);
@@ -356,7 +343,7 @@ public partial class TeamAccessEndPostgresTests(TeamAccessEndPostgresTests.Datab
         switch (path)
         {
             case Path.Stop:
-                (await Service(site.Tenant, site.Owner, sessions).StopAsync(site.Tenant, team.Id, Ct)).Should().BeTrue();
+                (await Service(site.Tenant, site.Owner, sessions).StopAsync(site.Tenant, team.Id, site.Owner, Ct)).Should().Be(OwnerDecision.Decided);
                 break;
             case Path.DeleteTeam:
                 (await Service(Guid.Empty, team.Manager, sessions).DeleteTeamAsync(team.Id, team.Manager, Ct)).Should().Be(TeamDeletion.Deleted);
@@ -414,6 +401,75 @@ public partial class TeamAccessEndPostgresTests(TeamAccessEndPostgresTests.Datab
         rows.Should().Contain(r => r.EventType == AuthAuditEventType.DeviceCredentialCapped);
         if (path != Path.RemoveStaff)
             (await AccessExistsAsync(access)).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(Path.Stop)]
+    [InlineData(Path.DeleteTeam)]
+    [InlineData(Path.RemoveStaff)]
+    public async Task Ending_a_members_only_reason_stops_a_number_the_owner_typed_in_that_the_member_linked(Path path)
+    {
+        var (site, team, _, staff) = await StaffWithReasonAsync($"typed-linked-{path}");
+        var number = $"614{Random.Shared.Next(10_000_000, 99_999_999)}";
+        var ownersNumber = $"614{Random.Shared.Next(10_000_000, 99_999_999)}";
+        Guid channel;
+        Guid ownersChannel;
+        await using (var db = Context(site.Tenant, null))
+        {
+            var rule = new AlertRuleEntity
+            {
+                Id = Guid.CreateVersion7(),
+                TenantId = site.Tenant,
+                Name = "Urgent low",
+                ConditionType = AlertConditionType.Threshold,
+                ConditionParams = """{"schema_version":2,"operator":"<","value":55}""",
+                IsEnabled = true,
+            };
+            db.AlertRules.Add(rule);
+            channel = Guid.CreateVersion7();
+            db.AlertRuleChannels.Add(new AlertRuleChannelEntity
+            {
+                Id = channel,
+                TenantId = site.Tenant,
+                AlertRuleId = rule.Id,
+                ChannelType = ChannelType.WhatsAppDm,
+                Destination = $"+{number}",
+                AddedBySubjectId = site.Owner,
+            });
+            ownersChannel = Guid.CreateVersion7();
+            db.AlertRuleChannels.Add(new AlertRuleChannelEntity
+            {
+                Id = ownersChannel,
+                TenantId = site.Tenant,
+                AlertRuleId = rule.Id,
+                ChannelType = ChannelType.WhatsAppDm,
+                Destination = $"+{ownersNumber}",
+                AddedBySubjectId = site.Owner,
+            });
+            foreach (var (holder, account) in new[] { (staff, number), (site.Owner, ownersNumber) })
+            {
+                db.ChatIdentityDirectory.Add(new ChatIdentityDirectoryEntry
+                {
+                    Id = Guid.CreateVersion7(),
+                    Platform = "whatsapp",
+                    PlatformUserId = account,
+                    TenantId = site.Tenant,
+                    NocturneUserId = holder,
+                    Label = "home",
+                    DisplayName = "home",
+                    IsDefault = true,
+                    CreatedAt = Now,
+                });
+            }
+            await db.SaveChangesAsync(Ct);
+        }
+
+        await EndAsync(path, site, team, staff);
+
+        await using var read = Context(site.Tenant, null);
+        (await read.AlertRuleChannels.AsNoTracking().SingleAsync(c => c.Id == channel, Ct)).StopsAt.Should().Be(Now);
+        (await read.AlertRuleChannels.AsNoTracking().SingleAsync(c => c.Id == ownersChannel, Ct)).StopsAt
+            .Should().BeNull("the number is linked to the owner, who keeps their access");
     }
 
     [Theory]
@@ -531,7 +587,7 @@ public partial class TeamAccessEndPostgresTests(TeamAccessEndPostgresTests.Datab
         var made = await MadeByAsync(site, staff);
 
         await RaceAsync(site, staff,
-            () => Service(site.Tenant, site.Owner).StopAsync(site.Tenant, team.Id, Ct),
+            () => Service(site.Tenant, site.Owner).StopAsync(site.Tenant, team.Id, site.Owner, Ct),
             () => Service(Guid.Empty, team.Manager).RemoveStaffAsync(team.Id, team.Manager, staff, Ct));
 
         (await Members(site.Tenant).FindMemberAsync(site.Tenant, staff, Ct)).Should().BeNull();
@@ -563,10 +619,10 @@ public partial class TeamAccessEndPostgresTests(TeamAccessEndPostgresTests.Datab
         var (site, team, access, staff) = await StaffWithReasonAsync($"race-stop-delete-{evenLastOwner}");
 
         await RaceAsync(site, staff,
-            () => Service(site.Tenant, site.Owner).StopAsync(site.Tenant, team.Id, Ct),
+            () => Service(site.Tenant, site.Owner).StopAsync(site.Tenant, team.Id, site.Owner, Ct),
             () => Deletion(staff).DeleteAsync(staff, evenLastOwner, Ct));
 
-        (await new SubjectRepository(Contexts(Guid.Empty), AccountLinkRoutes.Off).GetAsync(staff, Ct)).Should().BeNull();
+        (await new SubjectRepository(Contexts(Guid.Empty), AccountLinkRoutes.Off, time: TimeProvider.System).GetAsync(staff, Ct)).Should().BeNull();
         (await AccessExistsAsync(access)).Should().BeFalse();
         (await ReadAsync($"SELECT count(*)::text FROM tenant_members WHERE subject_id = '{staff}'")).Should().Equal("0");
     }

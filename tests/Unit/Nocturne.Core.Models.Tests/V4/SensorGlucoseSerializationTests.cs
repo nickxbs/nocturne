@@ -57,4 +57,32 @@ public class SensorGlucoseSerializationTests
 
         reading.LegacyApiId.Should().Be(wire.GetProperty("_id").GetString());
     }
+
+    [Fact]
+    public void NullQualityAndSensorStatus_AreOmitted()
+    {
+        var root = JsonDocument.Parse(JsonSerializer.Serialize(new SensorGlucose { Mgdl = 120 }, Options)).RootElement;
+
+        root.TryGetProperty("quality", out _).Should().BeFalse();
+        root.TryGetProperty("sensorStatus", out _).Should().BeFalse();
+    }
+
+    [Fact]
+    public void QualityAndSensorStatus_AreWrittenWhenSet()
+    {
+        var reading = new SensorGlucose { Mgdl = 76, Quality = SensorGlucoseQuality.Invalid, SensorStatus = "G7:Errors/info2" };
+        var root = JsonDocument.Parse(JsonSerializer.Serialize(reading, Options)).RootElement;
+
+        root.GetProperty("quality").GetString().Should().Be("Invalid");
+        root.GetProperty("sensorStatus").GetString().Should().Be("G7:Errors/info2");
+    }
+
+    [Fact]
+    public void OutsideSensorRange_IsWrittenByNameWhenSetAndOmittedWhenNot()
+    {
+        JsonSerializer.SerializeToElement(new SensorGlucose { Mgdl = 401, OutsideSensorRange = SensorRangeSide.Above }, Options)
+            .GetProperty("outsideSensorRange").GetString().Should().Be("Above");
+        JsonSerializer.SerializeToElement(new SensorGlucose { Mgdl = 401 }, Options)
+            .TryGetProperty("outsideSensorRange", out _).Should().BeFalse();
+    }
 }

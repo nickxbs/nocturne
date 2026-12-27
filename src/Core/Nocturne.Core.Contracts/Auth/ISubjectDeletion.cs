@@ -11,20 +11,21 @@ namespace Nocturne.Core.Contracts.Auth;
 public interface ISubjectDeletion
 {
     /// <summary>
-    /// Deletes <paramref name="subjectId"/> with what they made. The stop commits per tenant before the
-    /// delete, so a delete refused after it leaves the subject in place with nothing they made live.
+    /// Deletes <paramref name="subjectId"/> with what they made. The stop commits with the delete, so a
+    /// refused delete stops nothing and a reader never sees what it stopped while the subject exists.
     /// </summary>
     /// <param name="subjectId">The subject to delete.</param>
     /// <param name="evenLastOwner">
-    /// Removes every membership first, refusing no last owner, as <see cref="Multitenancy.ITenantMembershipRepository.RemoveMembershipsOfSubjectAsync"/>
-    /// does, and names the tenants it left without an owner.
+    /// Refuses no last owner, removing every membership whatever role it carries, and names the
+    /// tenants it left without an owner.
     /// </param>
     /// <param name="ct">The cancellation token.</param>
     /// <returns>
     /// <see cref="SubjectChange.Changed"/> when deleted, <see cref="SubjectChange.LastOwnerOf"/> naming
     /// the tenants when the subject is the last owner of any, <see cref="SubjectChange.LastManagerOf"/>
     /// naming the teams when the subject is the last manager of any with other members,
-    /// <see cref="SubjectChange.NotFound"/> when it does not exist or is a system subject.
+    /// <see cref="SubjectChange.LastActivePlatformAdmin"/> when it is the instance's last active
+    /// platform admin, <see cref="SubjectChange.NotFound"/> when it does not exist or is a system subject.
     /// </returns>
     Task<SubjectDeletionOutcome> DeleteAsync(Guid subjectId, bool evenLastOwner, CancellationToken ct);
 }

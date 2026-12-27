@@ -74,8 +74,8 @@ public class GlookoConnectorServiceBackgroundWindowTests
 
         result.Success.Should().BeTrue();
         handler.WindowCount.Should().Be(FullWalkChunks());
-        Parse(handler.Windows[0].Start).Should().Be(
-            Instant.UtcDateTime.AddMonths(-GlookoConstants.FullWalkMonths).AddDays(-1));
+        handler.FirstWindowStart().Should().Be(
+            GlookoSyncHarness.DeclaredFullWalkStart(Instant.UtcDateTime).AddDays(-1));
 
         store.Resume.Keys.Should().BeEquivalentTo([Completed, Attempted, LookbackRead]);
         store.Resume[LookbackRead].Should().Be(
@@ -84,6 +84,64 @@ public class GlookoConnectorServiceBackgroundWindowTests
         store.Resume[Attempted].Should().Be(Instant.UtcDateTime);
         FullWalkSchedule.IsDue(store.Resume[Completed], GlookoConstants.FullWalkInterval, Instant)
             .Should().BeFalse("the walk that just completed is what the next run stands on");
+    }
+
+    /// <summary>The "Sync now" request names no bound: it is the scheduled run, window policy included.</summary>
+    [Fact]
+    public async Task AnOpenRequest_RunsTheScheduledWindowPolicy()
+    {
+        var handler = new GlookoEndpointHandler();
+        var store = StoreWith(
+            (Completed, StampAgo(TimeSpan.FromMinutes(30))), (LookbackRead, StampAgo(TimeSpan.FromMinutes(5))));
+
+        var result = await Service(handler, state: store)
+            .SyncDataAsync(new SyncRequest(), ScheduledConfig(), CancellationToken.None);
+
+        result.Success.Should().BeTrue();
+        handler.WindowCount.Should().Be(1);
+        handler.FirstWindowStart().Should().Be(
+            Instant.UtcDateTime - GlookoConstants.ShortWindow - TimeSpan.FromDays(1),
+            "the next poll would read the short window, not the six months");
+    }
+
+    /// <summary>
+    /// The schedule's stamps choose the window of every type. A request narrowed to some types walks
+    /// what it asks for but records nothing, so the types it left out are still owed their walk.
+    /// </summary>
+    [Fact]
+    public async Task ATypedOpenRequest_WalksWhenAWalkIsDueAndLeavesTheStampsAsTheyWere()
+    {
+        var handler = new GlookoEndpointHandler();
+        var walked = StampAgo(GlookoConstants.FullWalkInterval + TimeSpan.FromHours(1));
+        var read = StampAgo(GlookoConstants.LookbackReadInterval + TimeSpan.FromMinutes(1));
+        var store = StoreWith((Completed, walked), (LookbackRead, read));
+
+        var result = await Service(handler, state: store).SyncDataAsync(
+            new SyncRequest { DataTypes = [SyncDataType.TempBasals] }, ScheduledConfig(), CancellationToken.None);
+
+        result.Success.Should().BeTrue();
+        handler.WindowCount.Should().Be(FullWalkChunks());
+        store.Resume.Should().HaveCount(2);
+        store.Resume[Completed].Should().Be(walked);
+        store.Resume[LookbackRead].Should().Be(read);
+    }
+
+    /// <summary>A request naming no types covers every enabled one, so its walk is the day's walk.</summary>
+    [Fact]
+    public async Task AnOpenRequestForEveryType_WalksWhenAWalkIsDueAndRecordsTheStamps()
+    {
+        var handler = new GlookoEndpointHandler();
+        var store = StoreWith(
+            (Completed, StampAgo(GlookoConstants.FullWalkInterval + TimeSpan.FromHours(1))),
+            (LookbackRead, StampAgo(GlookoConstants.LookbackReadInterval + TimeSpan.FromMinutes(1))));
+
+        var result = await Service(handler, state: store)
+            .SyncDataAsync(new SyncRequest(), ScheduledConfig(), CancellationToken.None);
+
+        result.Success.Should().BeTrue();
+        handler.WindowCount.Should().Be(FullWalkChunks());
+        store.Resume[Completed].Should().Be(Instant.UtcDateTime);
+        store.Resume[LookbackRead].Should().Be(Instant.UtcDateTime);
     }
 
     [Fact]
@@ -98,7 +156,7 @@ public class GlookoConnectorServiceBackgroundWindowTests
 
         first.WindowCount.Should().Be(FullWalkChunks());
         second.WindowCount.Should().Be(1);
-        Parse(second.Windows[0].Start).Should().Be(
+        second.FirstWindowStart().Should().Be(
             Instant.UtcDateTime - GlookoConstants.ShortWindow - TimeSpan.FromDays(1),
             "the first run's walk and lookback cover everything older");
     }
@@ -118,7 +176,7 @@ public class GlookoConnectorServiceBackgroundWindowTests
 
         result.Success.Should().BeTrue();
         handler.WindowCount.Should().Be(1);
-        Parse(handler.Windows[0].Start).Should().Be(
+        handler.FirstWindowStart(useV3Api).Should().Be(
             Instant.UtcDateTime - GlookoConstants.ShortWindow - TimeSpan.FromDays(1));
         store.Resume.Should().HaveCount(2);
         store.Resume[Completed].Should().Be(walked, "a short run leaves the stamps alone");
@@ -143,7 +201,7 @@ public class GlookoConnectorServiceBackgroundWindowTests
         result.Success.Should().BeTrue();
         // The lookback plus the day of padding on each side is one chunk.
         handler.WindowCount.Should().Be(1);
-        Parse(handler.Windows[0].Start).Should().Be(Instant.UtcDateTime.AddDays(-config.LookbackDays - 1));
+        handler.FirstWindowStart(useV3Api).Should().Be(Instant.UtcDateTime.AddDays(-config.LookbackDays - 1));
         store.Resume[LookbackRead].Should().Be(Instant.UtcDateTime);
         store.Resume[Completed].Should().Be(walked, "a lookback read is not a walk");
         store.Resume.Should().NotContainKey(Attempted);
@@ -164,7 +222,7 @@ public class GlookoConnectorServiceBackgroundWindowTests
         await Scheduled(Service(handler, state: store), config);
 
         var reach = lookback ? TimeSpan.FromDays(config.LookbackDays) : GlookoConstants.ShortWindow;
-        Parse(handler.Windows[0].Start).Should().Be(Instant.UtcDateTime - reach - TimeSpan.FromDays(1));
+        handler.FirstWindowStart().Should().Be(Instant.UtcDateTime - reach - TimeSpan.FromDays(1));
     }
 
     /// <summary>
@@ -188,7 +246,7 @@ public class GlookoConnectorServiceBackgroundWindowTests
         var next = new GlookoEndpointHandler();
         await Scheduled(Service(next, state: store), config);
 
-        Parse(next.Windows[0].Start).Should().Be(Instant.UtcDateTime.AddDays(-config.LookbackDays - 1));
+        next.FirstWindowStart().Should().Be(Instant.UtcDateTime.AddDays(-config.LookbackDays - 1));
         store.Resume[LookbackRead].Should().Be(Instant.UtcDateTime);
     }
 
@@ -218,7 +276,7 @@ public class GlookoConnectorServiceBackgroundWindowTests
             config);
 
         handler.WindowCount.Should().Be(3, "30 days plus two of padding is three fortnightly chunks");
-        Parse(handler.Windows[0].Start).Should().Be(Instant.UtcDateTime.AddDays(-31));
+        handler.FirstWindowStart().Should().Be(Instant.UtcDateTime.AddDays(-31));
     }
 
     [Fact]
@@ -322,7 +380,7 @@ public class GlookoConnectorServiceBackgroundWindowTests
 
         var result = await Scheduled(Service(handler, state: store), ScheduledConfig());
 
-        result.Success.Should().BeTrue();
+        result.Errors.Should().ContainSingle().Which.Should().Contain("Profiles");
         handler.WindowCount.Should().Be(FullWalkChunks());
     }
 
@@ -332,27 +390,27 @@ public class GlookoConnectorServiceBackgroundWindowTests
         var handler = new GlookoEndpointHandler();
         var store = new InMemoryConnectorStateStore
         {
-            BeforeRead = _ => throw new ConnectorStateUnavailableException("connection refused", new InvalidOperationException()),
+            BeforeRead = _ => throw new ConnectorStoreUnavailableException("connection refused", new InvalidOperationException()),
         };
 
         var result = await Scheduled(Service(handler, state: store), ScheduledConfig());
 
-        result.Success.Should().BeTrue();
+        result.Errors.Should().ContainSingle().Which.Should().Contain("Profiles");
         handler.WindowCount.Should().Be(FullWalkChunks());
     }
 
     [Fact]
-    public async Task ScheduledRun_WhenTheStoreIsDownForTheWalkRecord_StillSucceeds()
+    public async Task ScheduledRun_WhenTheStoreIsDownForTheWalkRecord_StillWalksTheWindow()
     {
         var handler = new GlookoEndpointHandler();
         var store = new InMemoryConnectorStateStore
         {
-            BeforeWrite = _ => throw new ConnectorStateUnavailableException("connection refused", new InvalidOperationException()),
+            BeforeWrite = _ => throw new ConnectorStoreUnavailableException("connection refused", new InvalidOperationException()),
         };
 
         var result = await Scheduled(Service(handler, state: store), ScheduledConfig());
 
-        result.Success.Should().BeTrue();
+        result.Errors.Should().ContainSingle().Which.Should().Contain("Profiles");
         handler.WindowCount.Should().Be(FullWalkChunks());
         store.Resume.Should().BeEmpty();
     }
@@ -405,7 +463,7 @@ public class GlookoConnectorServiceBackgroundWindowTests
     }
 
     [Fact]
-    public async Task ScheduledRun_WhenRecordingTheWalkTimesOut_StillSucceeds()
+    public async Task ScheduledRun_WhenRecordingTheWalkTimesOut_StillWalksTheWindow()
     {
         var handler = new GlookoEndpointHandler();
         var store = new InMemoryConnectorStateStore
@@ -415,7 +473,7 @@ public class GlookoConnectorServiceBackgroundWindowTests
 
         var result = await Scheduled(Service(handler, state: store), ScheduledConfig());
 
-        result.Success.Should().BeTrue();
+        result.Errors.Should().ContainSingle().Which.Should().Contain("Profiles");
         handler.WindowCount.Should().Be(FullWalkChunks());
         store.Resume.Should().BeEmpty();
     }
@@ -458,26 +516,7 @@ public class GlookoConnectorServiceBackgroundWindowTests
             ScheduledConfig(), CancellationToken.None, since: Instant.UtcDateTime.AddDays(-3));
 
         handler.WindowCount.Should().Be(1);
-        Parse(handler.Windows[0].Start).Should().Be(Instant.UtcDateTime.AddDays(-4));
-        store.Resume.Should().BeEmpty();
-    }
-
-    /// <summary>
-    /// The tenant's own sync button sends a request with neither bound. It is not a scheduled run,
-    /// so it re-pulls the floor as it always did and never touches the schedule — clicking it does
-    /// not spend the day's walk.
-    /// </summary>
-    [Fact]
-    public async Task RequestedRun_WithNoBounds_ReadsTheFloorAndLeavesTheScheduleAlone()
-    {
-        var handler = new GlookoEndpointHandler();
-        var store = new InMemoryConnectorStateStore();
-
-        var result = await Service(handler, state: store).SyncDataAsync(
-            new SyncRequest(), ScheduledConfig(), CancellationToken.None);
-
-        result.Success.Should().BeTrue();
-        handler.WindowCount.Should().Be(FullWalkChunks());
+        handler.FirstWindowStart().Should().Be(Instant.UtcDateTime.AddDays(-4));
         store.Resume.Should().BeEmpty();
     }
 
@@ -489,7 +528,7 @@ public class GlookoConnectorServiceBackgroundWindowTests
     {
         var now = Instant.UtcDateTime;
         return DateChunker.Chunk(
-                now.AddMonths(-GlookoConstants.FullWalkMonths).AddDays(-1), now.AddDays(1),
+                GlookoSyncHarness.DeclaredFullWalkStart(now).AddDays(-1), now.AddDays(1),
                 GlookoConstants.SyncChunkSize)
             .Count();
     }

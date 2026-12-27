@@ -2,6 +2,8 @@ using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 
 using Nocturne.Core.Constants;
+using Nocturne.Core.Models;
+using Nocturne.Core.Models.V4;
 using Nocturne.Infrastructure.Data.Entities;
 
 namespace Nocturne.Infrastructure.Data.Entities.V4;
@@ -11,8 +13,20 @@ namespace Nocturne.Infrastructure.Data.Entities.V4;
 /// Maps to Nocturne.Core.Models.V4.TempBasal
 /// </summary>
 [Table("temp_basals")]
-public class TempBasalEntity : ITenantScoped, IAuditable, ISoftDeletable, IV4TimeSeriesEntity, ISyncDedupable, IDeviceAttributedEntity, ISystemTimestamped, IUpstreamFingerprinted, IDuplicateFlagged, IWriteBackSent, IWriterStamped
+public class TempBasalEntity : ITenantScoped, IAuditable, ISoftDeletable, IV4TimeSeriesEntity, ISyncDedupable, IDeviceLinkedEntity, IDeviceAttributedEntity, ISystemTimestamped, IUpstreamFingerprinted, IDuplicateFlagged, IWriteBackSent, IWriterStamped, IPersonEditedEntity, IPartlyMarkedEdits, IWireHashedKey
 {
+    /// <inheritdoc />
+    [AuditIgnored]
+    [ConcurrencyCheck]
+    [Column("edited_fields")]
+    public string[]? EditedFields { get; set; }
+
+    /// <inheritdoc />
+    [AuditIgnored]
+    [Column("legacy_id_hash")]
+    [MaxLength(MongoObjectId.Length)]
+    public string? LegacyIdHash { get; set; }
+
     /// <inheritdoc />
     [AuditIgnored]
     [Column("is_duplicate")]
@@ -69,6 +83,7 @@ public class TempBasalEntity : ITenantScoped, IAuditable, ISoftDeletable, IV4Tim
     /// </summary>
     [Column("device")]
     [MaxLength(RecordColumnLengths.Provenance)]
+    [FitToColumn]
     public string? Device { get; set; }
 
     /// <summary>
@@ -76,6 +91,7 @@ public class TempBasalEntity : ITenantScoped, IAuditable, ISoftDeletable, IV4Tim
     /// </summary>
     [Column("app")]
     [MaxLength(RecordColumnLengths.Provenance)]
+    [FitToColumn]
     public string? App { get; set; }
 
     /// <summary>
@@ -101,7 +117,7 @@ public class TempBasalEntity : ITenantScoped, IAuditable, ISoftDeletable, IV4Tim
     /// Original v1/v3 record ID for migration traceability
     /// </summary>
     [Column("legacy_id")]
-    [MaxLength(255)]
+    [MaxLength(RecordColumnLengths.LegacyId)]
     public string? LegacyId { get; set; }
 
     /// <summary>
@@ -137,12 +153,16 @@ public class TempBasalEntity : ITenantScoped, IAuditable, ISoftDeletable, IV4Tim
     [Column("percent")]
     public double? Percent { get; set; }
 
+    /// <summary>See <see cref="Core.Models.V4.TempBasal.ReportedPercent"/>.</summary>
+    [Column("reported_percent")]
+    public double? ReportedPercent { get; set; }
+
     /// <summary>See <see cref="Core.Models.V4.TempBasal.RateFromSchedule"/>.</summary>
     [Column("rate_from_schedule")]
     public bool RateFromSchedule { get; set; }
 
     /// <summary>
-    /// Origin of this temp basal (stored as string: Algorithm, Scheduled, Manual, Suspended, Inferred)
+    /// Origin of this temp basal (stored as the name of its enum value)
     /// </summary>
     [Column("origin")]
     [MaxLength(32)]

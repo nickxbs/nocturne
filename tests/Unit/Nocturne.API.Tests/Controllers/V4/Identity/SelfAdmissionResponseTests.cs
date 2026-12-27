@@ -10,6 +10,8 @@ using Nocturne.API.Services.Identity;
 using Nocturne.Core.Contracts.Identity;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models.Authorization;
+using Nocturne.Core.Models.Identity;
+using Nocturne.Tests.Shared.Infrastructure;
 using Xunit;
 
 namespace Nocturne.API.Tests.Controllers.V4.Identity;
@@ -33,12 +35,7 @@ public sealed class SelfAdmissionResponseTests
         return http;
     }
 
-    private ITenantAccessor Accessor()
-    {
-        var accessor = new Mock<ITenantAccessor>();
-        accessor.SetupGet(a => a.TenantId).Returns(_tenantId);
-        return accessor.Object;
-    }
+    private ITenantAccessor Accessor() => SettableTenantAccessor.Resolved(_tenantId);
 
     private static void ShouldBeCoded(IActionResult result, int status, string code)
     {
@@ -66,7 +63,7 @@ public sealed class SelfAdmissionResponseTests
         requests
             .Setup(s => s.ApproveRequestAsync(
                 It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<List<Guid>>(), It.IsAny<Guid>(),
-                It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<DateTime?>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+                It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<DateTime?>(), It.IsAny<CallerStanding?>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(outcome);
         var http = Http([Scope.MembersManage]);
         new RequestMembership(
@@ -116,14 +113,14 @@ public sealed class SelfAdmissionResponseTests
 
         var result = await ApproveAsync(refused);
 
-        result.Should().BeOfType<BadRequestObjectResult>().Which.Value.Should().Be(refused);
+        result.ShouldBeProblem(StatusCodes.Status400BadRequest).Detail.Should().Be(refused.Error);
     }
 
     [Fact]
     public async Task The_platform_administrator_removing_a_member_with_only_a_teams_access_gets_409_with_its_code()
     {
         var tenants = new Mock<ITenantService>();
-        tenants.Setup(t => t.RemoveMemberAsync(_tenantId, _subjectId, It.IsAny<CancellationToken>()))
+        tenants.Setup(t => t.RemoveMemberAsync(_tenantId, _subjectId, It.IsAny<Func<TenantMemberRecord, bool>?>(), It.IsAny<CallerStanding?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new MemberRemovalResult(false, MemberAccessFromTeam.Detail) { AccessFromTeam = true });
         var http = new DefaultHttpContext();
         http.Items["AuthContext"] = new AuthContext { IsAuthenticated = true, IsPlatformAdmin = true, AuthType = AuthType.InstanceKey };

@@ -25,8 +25,12 @@ namespace Nocturne.Core.Models.V4;
 /// <seealso cref="ApsSnapshot"/>
 /// <seealso cref="BasalSchedule"/>
 /// <seealso cref="Device"/>
-public class TempBasal : IV4Record, IDeviceAttributed
+public class TempBasal : IV4Record, IDeviceAttributed, IInsulinContextHolder, ISyncIdentified, IPersonEditable, IPartlyMarkedEdits
 {
+    /// <inheritdoc />
+    [JsonIgnore]
+    public string[]? EditedFields { get; set; }
+
     /// <summary>
     /// Attribution timestamp for device matching — the span start.
     /// </summary>
@@ -41,6 +45,9 @@ public class TempBasal : IV4Record, IDeviceAttributed
 
     /// <summary>The span start in Unix milliseconds.</summary>
     long IV4Record.Mills => StartMills;
+
+    /// <summary>The longest temp basal a pump accepts, so the longest a record with no end can still be running.</summary>
+    public static readonly TimeSpan MaxDuration = TimeSpan.FromHours(24);
 
     /// <summary>
     /// UUID v7 primary key
@@ -90,16 +97,19 @@ public class TempBasal : IV4Record, IDeviceAttributed
     /// <summary>
     /// Original v1/v3 record ID for migration traceability
     /// </summary>
-    public string? LegacyId { get; set; }
+    public string? LegacyId { get => _legacyId; set => _legacyId = LegacyIdCase.Stored(value); }
+
+    private string? _legacyId;
 
     public DateTime CreatedAt { get; set; }
 
     public DateTime ModifiedAt { get; set; }
 
     /// <summary>
-    /// Temporary basal rate in units per hour. Null only for a temp set by <see cref="Percent"/>
-    /// whose rate is unknown: none was uploaded and no schedule was in force at its start. Its
-    /// delivery is unknown, not zero.
+    /// Temporary basal rate in units per hour. Null when the rate is unknown: a temp set by
+    /// <see cref="Percent"/> with no uploaded rate and no schedule in force at its start, one uploaded with a
+    /// length and no rate, or with a rate or length that could not be read, or one its source reports only as a
+    /// difference from a schedule that is not known. Its delivery is unknown, not zero.
     /// </summary>
     public double? Rate { get; set; }
 
@@ -115,6 +125,14 @@ public class TempBasal : IV4Record, IDeviceAttributed
     /// the schedule in force at its start.
     /// </summary>
     public double? Percent { get; set; }
+
+    /// <summary>
+    /// The percentage a temp basal was set to on the pump, where the pump and not the percentage says what was
+    /// delivered. It has the scale of <see cref="Percent"/> (-50 is half, -100 is no delivery) but no reader works
+    /// a rate out of it, because what the pump takes it of is not known: <see cref="Rate"/> is the rate the pump
+    /// reported, or null when it reported none.
+    /// </summary>
+    public double? ReportedPercent { get; set; }
 
     /// <summary>
     /// Whether Nocturne resolved <see cref="Rate"/> from <see cref="Percent"/> against the schedule,
@@ -139,6 +157,17 @@ public class TempBasal : IV4Record, IDeviceAttributed
     [JsonIgnore]
     public long RecordStartMills => _recordStartMills ?? StartMills;
 
+    private long? _recordEndMills;
+
+    /// <summary>
+    /// Whether the record this is, or is a piece of, says it ran for less than a minute. A connector can store a
+    /// delivery at its true length, so the rate of one that took a second can be a peak no pump is set to: it neither
+    /// scales a chart nor is a highest rate. A longer record that clipping cut this short is not one.
+    /// </summary>
+    [JsonIgnore]
+    public bool IsMomentary =>
+        (_recordStartMills is null ? EndMills : _recordEndMills) - RecordStartMills is > 0 and < 60_000;
+
     /// <summary>
     /// A shallow copy over <paramref name="startMills"/> to <paramref name="endMills"/>. Reference
     /// members such as <see cref="AdditionalProperties"/> are shared with this record.
@@ -146,6 +175,7 @@ public class TempBasal : IV4Record, IDeviceAttributed
     public TempBasal WithSpan(long startMills, long endMills)
     {
         var copy = (TempBasal)MemberwiseClone();
+        copy._recordEndMills = _recordStartMills is null ? EndMills : _recordEndMills;
         copy._recordStartMills = RecordStartMills;
         copy.StartTimestamp = startMills.ToUtcDateTime();
         copy.EndTimestamp = endMills.ToUtcDateTime();
@@ -153,9 +183,33 @@ public class TempBasal : IV4Record, IDeviceAttributed
     }
 
     /// <summary>
-    /// Origin of this temp basal: <see cref="TempBasalOrigin.Algorithm"/>,
-    /// <see cref="TempBasalOrigin.Scheduled"/>, <see cref="TempBasalOrigin.Manual"/>,
-    /// <see cref="TempBasalOrigin.Suspended"/>, or <see cref="TempBasalOrigin.Inferred"/>.
+    /// Whether this is the later part of an extended bolus whose start another record counts, so that a count of boluses
+    /// leaves it out. Set on a copy for a calculation, never on a stored record.
+    /// </summary>
+    [JsonIgnore]
+    public bool ContinuesABolus { get; set; }
+
+    /// <summary>
+    /// The bolus that counts what this record gave above its schedule, and that rate in U/h; null when this record counts
+    /// all it gave. For a reader that shows the two as one delivery: no total reads it.
+    /// </summary>
+    [JsonIgnore]
+    public (Bolus Bolus, double Rate)? CountedByBolus { get; private set; }
+
+    /// <summary>
+    /// A shallow copy that ran at the schedule's <paramref name="rate"/>, for a record whose insulin above the schedule
+    /// <paramref name="bolus"/> counts.
+    /// </summary>
+    public TempBasal AtSchedule(double rate, Bolus bolus)
+    {
+        var copy = (TempBasal)MemberwiseClone();
+        copy.CountedByBolus = (bolus, Rate!.Value - rate);
+        (copy.Rate, copy.ScheduledRate, copy.Origin) = (rate, rate, TempBasalOrigin.Scheduled);
+        return copy;
+    }
+
+    /// <summary>
+    /// What initiated or determined this temp basal; see <see cref="TempBasalOrigin"/>.
     /// </summary>
     public TempBasalOrigin Origin { get; set; }
 

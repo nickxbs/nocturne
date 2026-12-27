@@ -6,7 +6,9 @@ using Nocturne.API.Services.Caching;
 using Nocturne.API.Services.Devices;
 using Nocturne.Core.Contracts.Devices;
 using Nocturne.Core.Contracts.V4;
+using Nocturne.Core.Contracts.Events;
 using Nocturne.Core.Contracts.V4.Repositories;
+using Nocturne.Core.Models;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.V4;
 
@@ -35,7 +37,9 @@ namespace Nocturne.API.Controllers.V4.Glucose;
 public class MeterGlucoseController(
     IMeterGlucoseRepository repo,
     IPatientDeviceRepository patientDevices,
-    IPatientDeviceStamper deviceStamper)
+    IPatientDeviceStamper deviceStamper,
+    TimeProvider time,
+    IUpstreamDeletion<Entry>? upstreamDeletion = null)
     : V4CrudControllerBase<MeterGlucose, UpsertMeterGlucoseRequest, UpsertMeterGlucoseRequest, IMeterGlucoseRepository>(repo)
 {
     /// <inheritdoc/>
@@ -43,7 +47,15 @@ public class MeterGlucoseController(
     public override string WriteScope => Scope.GlucoseReadWrite;
 
     /// <inheritdoc/>
+    /// <remarks>Removes the copy write-back sent of it too, as the v1 delete of the entry does.</remarks>
+    protected override Task DeleteRecordAsync(Guid id, CancellationToken ct) =>
+        upstreamDeletion.AroundAsync(id, () => base.DeleteRecordAsync(id, ct), ct);
+
+    /// <inheritdoc/>
     protected override V4BulkNaming BulkNaming => new("Meter glucose", "readings");
+
+    /// <inheritdoc/>
+    protected override TimeProvider? FutureDatedClock => time;
 
     /// <inheritdoc/>
     /// <remarks>
@@ -111,7 +123,7 @@ public class MeterGlucoseController(
             [.. models.Select((m, i) => ((IDeviceAttributed)m, requests[i].PatientDeviceId))],
             patientDevices, deviceStamper, DeviceAttributionCategories.MeterGlucose, batchSource: null, ct);
 
-        return error is null ? null : Problem(detail: error, statusCode: 400, title: "Bad Request");
+        return error is null ? null : this.BadRequestProblem(error);
     }
 
     /// <summary>
@@ -125,6 +137,6 @@ public class MeterGlucoseController(
             model, request.PatientDeviceId, existing, patientDevices, deviceStamper,
             DeviceAttributionCategories.MeterGlucose, ct);
 
-        return error is null ? null : Problem(detail: error, statusCode: 400, title: "Bad Request");
+        return error is null ? null : this.BadRequestProblem(error);
     }
 }

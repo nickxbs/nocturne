@@ -13,7 +13,6 @@ using Nocturne.API.Tests.Infrastructure;
 using Nocturne.Core.Contracts.Auth;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models.Authorization;
-using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Infrastructure.Data.Repositories;
 using Nocturne.Infrastructure.Data.Services;
@@ -26,12 +25,6 @@ namespace Nocturne.API.Tests.Services.Auth;
 [Trait("Category", "Unit")]
 public class EmailConfirmationTests : IDisposable
 {
-    private sealed class SharedSqliteFactory(DbContextOptions<NocturneDbContext> options)
-        : IDbContextFactory<NocturneDbContext>
-    {
-        public NocturneDbContext CreateDbContext() => new(options);
-    }
-
     private const string Address = "a@example.test";
 
     private readonly SqliteTestDatabase _db = TestDbContextFactory.CreateSqlite();
@@ -40,6 +33,7 @@ public class EmailConfirmationTests : IDisposable
     private readonly EmailRecoveryTests.RecordingDelivery _delivery = new();
     private readonly LoginCodeService _loginCodes;
     private readonly INocturneDbContextFactory _contexts;
+    private readonly Mock<IEmailConfirmedNotifier> _notifier = new();
 
     public EmailConfirmationTests()
     {
@@ -47,7 +41,7 @@ public class EmailConfirmationTests : IDisposable
         var jwt = new Mock<IJwtService>();
         jwt.Setup(j => j.GenerateRefreshToken()).Returns(() => Guid.NewGuid().ToString("N"));
         _loginCodes = new LoginCodeService(jwt.Object, new Mock<IAuthAuditService>().Object, TimeProvider.System);
-        _contexts = new SharedSqliteFactory(_db.Options).AsNocturneFactory(_tenantId);
+        _contexts = _db.ContextFactory.AsNocturneFactory(_tenantId);
 
         using var seed = _db.CreateContext(Guid.Empty);
         seed.Tenants.Add(new TenantEntity { Id = _tenantId, Slug = "alpha", DisplayName = "Alpha household" });
@@ -69,14 +63,14 @@ public class EmailConfirmationTests : IDisposable
             };
         }
 
-        return new EmailConfirmationController(new SubjectRepository(_contexts, AccountLinkRoutes.Off), _contexts, _loginCodes)
+        return new EmailConfirmationController(new SubjectRepository(_contexts, AccountLinkRoutes.Off, time: TimeProvider.System), _contexts, _loginCodes, _notifier.Object)
         {
             ControllerContext = new ControllerContext { HttpContext = http },
         };
     }
 
     private AccountLinkService Links() => new(
-        _contexts, _loginCodes, new SubjectRepository(_contexts, AccountLinkRoutes.Off), _delivery,
+        _contexts, _loginCodes, new SubjectRepository(_contexts, AccountLinkRoutes.Off, time: TimeProvider.System), _delivery,
         Options.Create(new BaseDomainOptions { BaseDomain = "nocturne.example" }), TimeProvider.System);
 
     private async Task<Guid> SeedMemberAsync(string? email = Address, bool confirmed = false)
@@ -97,13 +91,6 @@ public class EmailConfirmationTests : IDisposable
     {
         await using var db = _db.CreateContext(Guid.Empty);
         return await db.Subjects.AsNoTracking().SingleAsync(s => s.Id == id);
-    }
-
-    private static void ShouldBeProblem(IActionResult result, int status, string code)
-    {
-        var problem = result.Should().BeOfType<ObjectResult>().Subject;
-        problem.StatusCode.Should().Be(status);
-        ((ProblemDetails)problem.Value!).Extensions["code"].Should().Be(code);
     }
 
     private async Task<string> SentCodeAsync(Guid subjectId)
@@ -145,7 +132,7 @@ public class EmailConfirmationTests : IDisposable
         var memberId = await SeedMemberAsync();
         _delivery.IsConfigured = false;
 
-        ShouldBeProblem(await Controller(memberId).Send(Links(), default), 404, AccountLinkProblemCodes.Unavailable);
+        (await Controller(memberId).Send(Links(), default)).ShouldBeProblem(404, AccountLinkProblemCodes.Unavailable);
     }
 
     [Fact]
@@ -153,7 +140,7 @@ public class EmailConfirmationTests : IDisposable
     {
         var memberId = await SeedMemberAsync(email: null);
 
-        ShouldBeProblem(await Controller(memberId).Send(Links(), default), 409, AccountLinkProblemCodes.NoAddress);
+        (await Controller(memberId).Send(Links(), default)).ShouldBeProblem(409, AccountLinkProblemCodes.NoAddress);
     }
 
     [Fact]
@@ -161,7 +148,7 @@ public class EmailConfirmationTests : IDisposable
     {
         var memberId = await SeedMemberAsync(confirmed: true);
 
-        ShouldBeProblem(await Controller(memberId).Send(Links(), default), 409, AccountLinkProblemCodes.AlreadyConfirmed);
+        (await Controller(memberId).Send(Links(), default)).ShouldBeProblem(409, AccountLinkProblemCodes.AlreadyConfirmed);
     }
 
     [Fact]
@@ -170,7 +157,7 @@ public class EmailConfirmationTests : IDisposable
         var memberId = await SeedMemberAsync();
         await Controller(memberId).Send(Links(), default);
 
-        ShouldBeProblem(await Controller(memberId).Send(Links(), default), 429, AccountLinkProblemCodes.Throttled);
+        (await Controller(memberId).Send(Links(), default)).ShouldBeProblem(429, AccountLinkProblemCodes.Throttled);
         _delivery.Sent.Should().ContainSingle();
     }
 
@@ -184,8 +171,10 @@ public class EmailConfirmationTests : IDisposable
         var result = await controller.Redeem(new EmailConfirmationRedeemRequest { Code = code }, default);
 
         result.Should().BeOfType<NoContentResult>();
-        (await SubjectAsync(memberId)).EmailConfirmedAt.Should().NotBeNull();
+        var confirmedAt = (await SubjectAsync(memberId)).EmailConfirmedAt;
+        confirmedAt.Should().NotBeNull();
         controller.HttpContext.Response.Headers.SetCookie.Should().BeEmpty("confirming an address starts no session");
+        _notifier.Verify(n => n.NotifyAsync(memberId), Times.Once);
     }
 
     [Fact]
@@ -201,8 +190,9 @@ public class EmailConfirmationTests : IDisposable
 
         var result = await Controller().Redeem(new EmailConfirmationRedeemRequest { Code = code }, default);
 
-        ShouldBeProblem(result, 400, AccountLinkProblemCodes.InvalidLink);
+        result.ShouldBeProblem(400, AccountLinkProblemCodes.InvalidLink);
         (await SubjectAsync(memberId)).EmailConfirmedAt.Should().BeNull();
+        _notifier.VerifyNoOtherCalls();
     }
 
     [Fact]
@@ -212,9 +202,7 @@ public class EmailConfirmationTests : IDisposable
         var code = await SentCodeAsync(memberId);
         await Controller().Redeem(new EmailConfirmationRedeemRequest { Code = code }, default);
 
-        ShouldBeProblem(
-            await Controller().Redeem(new EmailConfirmationRedeemRequest { Code = code }, default),
-            400, AccountLinkProblemCodes.InvalidLink);
+        (await Controller().Redeem(new EmailConfirmationRedeemRequest { Code = code }, default)).ShouldBeProblem(400, AccountLinkProblemCodes.InvalidLink);
     }
 
     [Theory]
@@ -232,7 +220,7 @@ public class EmailConfirmationTests : IDisposable
 
         var result = await Controller().Redeem(new EmailConfirmationRedeemRequest { Code = code }, default);
 
-        ShouldBeProblem(result, 400, AccountLinkProblemCodes.InvalidLink);
+        result.ShouldBeProblem(400, AccountLinkProblemCodes.InvalidLink);
         (await SubjectAsync(memberId)).EmailConfirmedAt.Should().BeNull();
         await using var check = _db.CreateContext(_tenantId);
         (await _loginCodes.FindLiveAsync(check, code, [purpose])).Should().NotBeNull();

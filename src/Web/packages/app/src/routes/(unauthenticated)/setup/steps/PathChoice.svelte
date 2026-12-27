@@ -3,6 +3,7 @@
   import Sprout from "@lucide/svelte/icons/sprout";
   import Cable from "@lucide/svelte/icons/cable";
   import * as RadioGroup from "#lib/components/ui/radio-group/index.js";
+  import ChoiceCard from "#lib/components/wizard/ChoiceCard.svelte";
 
   import type { PatientVoice } from "#lib/onboarding/patient-voice.svelte.js";
 
@@ -44,7 +45,7 @@
           ? "I already run Nightscout. Copy my history across without changing my Nightscout site."
           : voice.kind === "named"
             ? `${voice.name} already has a Nightscout site. Copy ${voice.name}'s history across without changing that site.`
-            : "There's already a Nightscout site. Copy its history across without changing that site.",
+            : "There is already a Nightscout site. Copy its history across without changing that site.",
       bullets: [
         "Point at the existing Nightscout address",
         "Import entries, treatments, and profiles",
@@ -64,8 +65,7 @@
       How are you <em class="not-italic font-light text-primary">arriving</em>?
     </h1>
     <p class="max-w-140 text-base leading-relaxed text-muted-foreground">
-      Nocturne can copy the history from a Nightscout site, or start with no
-      data.
+      Nocturne can copy the history from a Nightscout site, or start with no data.
     </p>
   </div>
 
@@ -78,36 +78,28 @@
     }}
   >
     {#each PATHS as option (option.value)}
-      <RadioGroup.Card value={option.value}>
-        {#snippet children({ checked })}
-          <span class="flex w-full flex-col gap-5 p-2">
-            <span
-              class="absolute right-4 top-4 block h-5 w-5 rounded-full border-2 transition-colors {checked
-                ? 'border-primary bg-primary inset-ring-4 inset-ring-card'
-                : 'border-border'}"
-            ></span>
+      <ChoiceCard value={option.value}>
+        <span class="flex w-full flex-col gap-5 p-2">
+          <option.icon class="size-6 text-primary" aria-hidden="true" />
 
-            <option.icon class="size-6 text-primary" aria-hidden="true" />
-
-            <span class="font-brand text-xl font-normal leading-snug text-foreground">
-              {option.title}
-            </span>
-
-            <span class="text-sm leading-relaxed text-muted-foreground">
-              {option.description}
-            </span>
-
-            <span class="flex flex-col gap-2.5">
-              {#each option.bullets as bullet (bullet)}
-                <span class="flex items-start gap-2.5 text-sm text-foreground">
-                  <Check class="mt-0.5 h-4 w-4 shrink-0 text-primary" />
-                  {bullet}
-                </span>
-              {/each}
-            </span>
+          <span class="font-brand text-xl font-normal leading-snug text-foreground">
+            {option.title}
           </span>
-        {/snippet}
-      </RadioGroup.Card>
+
+          <span class="text-sm leading-relaxed text-muted-foreground">
+            {option.description}
+          </span>
+
+          <span class="flex flex-col gap-2.5">
+            {#each option.bullets as bullet (bullet)}
+              <span class="flex items-start gap-2.5 text-sm text-foreground">
+                <Check class="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+                {bullet}
+              </span>
+            {/each}
+          </span>
+        </span>
+      </ChoiceCard>
     {/each}
   </RadioGroup.Root>
 </div>

@@ -75,7 +75,7 @@ public class OAuthClientServiceRegistrationTests : IDisposable
         info.SoftwareId.Should().Be(Trio);
         info.DisplayName.Should().Be("Trio");
         info.ClientUri.Should().Be("https://triodocs.org");
-        info.LogoUri.Should().Be("/logos/trio.svg");
+        info.LogoUri.Should().Be("/logos/trio.jpg");
     }
 
     [Fact]
@@ -106,6 +106,19 @@ public class OAuthClientServiceRegistrationTests : IDisposable
 
         info.IsKnown.Should().BeTrue();
         info.DisplayName.Should().Be("Nocturne Tray");
+    }
+
+    [Fact]
+    public async Task Register_RockitWithItsCallback_IsVerifiedWithNoHomepageOrLogo()
+    {
+        using var context = NewContext();
+
+        var info = await Register(CreateService(context), "app.rockit.aid", "app.rockit.aid://oauth/callback");
+
+        info.IsKnown.Should().BeTrue();
+        info.DisplayName.Should().Be("Rockit");
+        info.ClientUri.Should().BeNull();
+        info.LogoUri.Should().BeNull();
     }
 
     [Fact]

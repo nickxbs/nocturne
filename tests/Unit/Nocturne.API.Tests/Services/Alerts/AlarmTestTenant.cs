@@ -15,7 +15,6 @@ using Nocturne.Core.Models.V4;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Tests.Shared.Infrastructure;
-using Nocturne.Tests.Shared.Mocks;
 
 namespace Nocturne.API.Tests.Services.Alerts;
 
@@ -28,24 +27,14 @@ internal sealed class AlarmTestTenant
     public static readonly Guid Tenant = Guid.Parse("dddddddd-dddd-dddd-dddd-dddddddddddd");
     public static readonly DateTime Now = new(2026, 10, 24, 3, 0, 0, DateTimeKind.Utc);
 
-    private sealed class SharedInMemoryFactory(string dbName, Guid tenantId) : IDbContextFactory<NocturneDbContext>
-    {
-        public NocturneDbContext CreateDbContext()
-        {
-            var ctx = TestDbContextFactory.CreateInMemoryContext(dbName);
-            ctx.TenantId = tenantId;
-            return ctx;
-        }
-    }
-
     private readonly string _dbName = $"engine_alarm_{Guid.NewGuid()}";
 
     public AlarmTestTenant()
     {
-        Contexts = new SharedInMemoryFactory(_dbName, Tenant);
+        Contexts = TestDbContextFactory.ForInMemoryDatabase(_dbName, Tenant);
         Broadcast
-            .Setup(b => b.BroadcastEngineAlarmAsync(It.IsAny<string>(), It.IsAny<NotificationBase>()))
-            .Callback((string eventName, NotificationBase notify) => Sent.Add(new EngineAlarm(eventName, notify)))
+            .Setup(b => b.BroadcastEngineAlarmAsync(It.IsAny<HubEvent>(), It.IsAny<NotificationBase>()))
+            .Callback((HubEvent hubEvent, NotificationBase notify) => Sent.Add(new EngineAlarm(hubEvent, notify)))
             .Returns(Task.CompletedTask);
         Canonical.Setup(c => c.GetLatestAsync(It.IsAny<CancellationToken>())).ReturnsAsync((SensorGlucose?)null);
         Units(null);
@@ -59,9 +48,9 @@ internal sealed class AlarmTestTenant
     public Mock<ITenantService> SetupDefaults { get; } = new();
     public List<EngineAlarm> Sent { get; } = [];
 
-    public IEnumerable<EngineAlarm> Clears => Sent.Where(a => a.EventName == EngineAlarmEvents.ClearAlarm);
+    public IEnumerable<EngineAlarm> Clears => Sent.Where(a => a.Event == HubEvent.EngineClearAlarm);
 
-    public ITenantAccessor Accessor => MockTenantAccessor.Create(Tenant).Object;
+    public ITenantAccessor Accessor => SettableTenantAccessor.Resolved(Tenant);
 
     public EngineAlarmRelay Relay() => new(
         Contexts.AsNocturneFactory(),
@@ -82,10 +71,10 @@ internal sealed class AlarmTestTenant
             .Setup(t => t.GetDefaultGlucoseUnitsAsync(Tenant, It.IsAny<CancellationToken>()))
             .ReturnsAsync(units);
 
-    public void LatestReading(double mgdl, double minutesAgo = 2) =>
+    public void LatestReading(double mgdl, double minutesAgo = 2, SensorGlucoseQuality? quality = null, SensorRangeSide? outside = null) =>
         Canonical
             .Setup(c => c.GetLatestAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new SensorGlucose { Timestamp = Now.AddMinutes(-minutesAgo), Mgdl = mgdl });
+            .ReturnsAsync(new SensorGlucose { Timestamp = Now.AddMinutes(-minutesAgo), Mgdl = mgdl, Quality = quality, OutsideSensorRange = outside });
 
     public sealed record Seeded(Guid ExcursionId, Guid InstanceId);
 
@@ -101,17 +90,21 @@ internal sealed class AlarmTestTenant
         bool inHysteresis = false,
         string? suppressionReason = null,
         bool ruleEnabled = true,
-        Guid? tenantId = null)
+        Guid? tenantId = null,
+        AlertConditionType conditionType = AlertConditionType.Threshold,
+        RuleScopeClass scopeClass = RuleScopeClass.Undirected)
     {
         var tenant = tenantId ?? Tenant;
-        await using var db = new SharedInMemoryFactory(_dbName, tenant).CreateDbContext();
+        await using var db = TestDbContextFactory.CreateInMemoryContext(_dbName);
+        db.TenantId = tenant;
         var rule = new AlertRuleEntity
         {
             Id = Guid.NewGuid(),
             TenantId = tenant,
             Name = name,
             Severity = severity,
-            ConditionType = AlertConditionType.Threshold,
+            ConditionType = conditionType,
+            ScopeClass = scopeClass,
             IsEnabled = ruleEnabled,
         };
         var started = triggeredAt ?? Now.AddMinutes(-30);
@@ -155,14 +148,14 @@ internal sealed class AlarmTestTenant
         await db.SaveChangesAsync();
     }
 
-    public async Task MuteAsync(Guid excursionId)
+    public async Task MuteAsync(Guid excursionId, Guid? subjectId = null)
     {
         await using var db = await Contexts.CreateDbContextAsync();
         db.AlertExcursionMutes.Add(new AlertExcursionMuteEntity
         {
             Id = Guid.NewGuid(),
             TenantId = Tenant,
-            SubjectId = Guid.NewGuid(),
+            SubjectId = subjectId ?? Guid.NewGuid(),
             AlertExcursionId = excursionId,
             CreatedAt = Now,
         });

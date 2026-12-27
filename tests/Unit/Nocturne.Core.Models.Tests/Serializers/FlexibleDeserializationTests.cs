@@ -1,8 +1,8 @@
-using System.Globalization;
 using System.Text.Json;
 using FluentAssertions;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Serializers;
+using Nocturne.Tests.Shared.Infrastructure;
 using Xunit;
 
 namespace Nocturne.Core.Models.Tests.Serializers;
@@ -117,6 +117,40 @@ public class FlexibleDeserializationTests
     // and one unrepresentable value must never fail the payload around it
     // ========================================================================
 
+    [Theory]
+    [InlineData("\"0,8\"", true)]
+    [InlineData("\"NaN\"", true)]
+    [InlineData("1e999", true)]
+    [InlineData("true", true)]
+    [InlineData("{\"a\":1}", true)]
+    [InlineData("[1]", true)]
+    [InlineData("null", false)]
+    [InlineData("\" \"", false)]
+    [InlineData("\"0.8\"", false)]
+    [InlineData("0", false)]
+    public void ARateOrDurationThatIsThereAndIsNotANumber_IsMarkedUnread(string value, bool unread)
+    {
+        var treatment = JsonSerializer.Deserialize<Treatment>($$"""{"rate":{{value}},"duration":{{value}},"notes":"after"}""")!;
+
+        (treatment.RateIsUnread, treatment.DurationIsUnread).Should().Be((unread, unread));
+        (double.IsNaN(treatment.Rate ?? 0), double.IsNaN(treatment.Duration ?? 0)).Should().Be((false, false));
+        treatment.Notes.Should().Be("after");
+    }
+
+    [Fact]
+    public void AnUnreadRateOrDuration_LeavesTheValueHeld_UntilANumberReplacesIt()
+    {
+        var treatment = new Treatment { Rate = 0.8, Duration = 30 };
+
+        treatment.Rate = double.NaN;
+        treatment.DurationOnWire = double.NaN;
+        (treatment.Rate, treatment.Duration, treatment.RateIsUnread, treatment.DurationIsUnread).Should().Be((0.8, 30d, true, true));
+
+        treatment.Rate = 1.2;
+        treatment.DurationOnWire = 45;
+        (treatment.Rate, treatment.Duration, treatment.RateIsUnread, treatment.DurationIsUnread).Should().Be((1.2, 45d, false, false));
+    }
+
     private static readonly JsonSerializerOptions NumberOptions = new()
     {
         Converters =
@@ -191,6 +225,77 @@ public class FlexibleDeserializationTests
         var result = JsonSerializer.Deserialize<int>(jsonValue, NumberOptions);
 
         result.Should().Be(expected);
+    }
+
+    private static readonly JsonSerializerOptions BooleanOptions = new()
+    {
+        Converters = { new FlexibleBooleanJsonConverter(), new FlexibleNonNullableBooleanJsonConverter() },
+    };
+
+    [Theory]
+    [InlineData("true", true)]
+    [InlineData("false", false)]
+    [InlineData("1", true)]
+    [InlineData("0", false)]
+    [InlineData("2", null)]
+    [InlineData("1.5", null)]
+    [InlineData("1e12", null)]
+    [InlineData("\"false\"", false)]
+    [InlineData("\"on\"", true)]
+    [InlineData("\"maybe\"", null)]
+    [InlineData("null", null)]
+    [InlineData("{}", null)]
+    [InlineData("[]", null)]
+    public void NullableBool_CoercesEveryWireForm(string jsonValue, bool? expected)
+    {
+        var result = JsonSerializer.Deserialize<bool?>(jsonValue, BooleanOptions);
+
+        result.Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData("true", true)]
+    [InlineData("1", true)]
+    [InlineData("0", false)]
+    [InlineData("2", false)]
+    [InlineData("1.5", false)]
+    [InlineData("\"yes\"", true)]
+    [InlineData("null", false)]
+    [InlineData("{\"a\": 1}", false)]
+    [InlineData("[1]", false)]
+    public void Bool_CoercesEveryWireForm(string jsonValue, bool expected)
+    {
+        var result = JsonSerializer.Deserialize<bool>(jsonValue, BooleanOptions);
+
+        result.Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    [InlineData(16)]
+    public async Task A_stream_read_skips_an_object_or_array_wherever_the_buffer_splits(int bufferSize)
+    {
+        var options = new JsonSerializerOptions(BooleanOptions) { DefaultBufferSize = bufferSize, PropertyNameCaseInsensitive = true };
+        foreach (var converter in NumberOptions.Converters)
+            options.Converters.Add(converter);
+        var json = """{"flag": {"nested": [true, {"deep": 1}]}, "count": [1, 2, 3], "after": "true", "n": "5"}""";
+        await using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(json));
+
+        var result = await JsonSerializer.DeserializeAsync<StreamRead>(stream, options);
+
+        result.Should().Be(new StreamRead(null, null, true, 5));
+    }
+
+    private sealed record StreamRead(bool? Flag, int? Count, bool? After, int? N);
+
+    [Fact]
+    public void Bool_ReadsTheFieldsAfterAnObjectItSkipped()
+    {
+        var result = JsonSerializer.Deserialize<Dictionary<string, bool?>>(
+            """{"a": {"nested": true}, "b": "true"}""", BooleanOptions);
+
+        result.Should().Equal(new Dictionary<string, bool?> { ["a"] = null, ["b"] = true });
     }
 
     /// <summary>
@@ -389,18 +494,10 @@ public class FlexibleDeserializationTests
     [Fact]
     public void NumberConverters_ParseStringsInvariantlyUnderACommaDecimalCulture()
     {
-        var original = CultureInfo.CurrentCulture;
-        CultureInfo.CurrentCulture = new CultureInfo("de-DE");
-        try
-        {
-            JsonSerializer.Deserialize<int?>("\"29.999999966\"", NumberOptions).Should().Be(30);
-            JsonSerializer.Deserialize<long?>("\"29.999999966\"", NumberOptions).Should().Be(30);
-            JsonSerializer.Deserialize<double?>("\"1.5\"", NumberOptions).Should().Be(1.5);
-            JsonSerializer.Deserialize<decimal?>("\"29.5\"", NumberOptions).Should().Be(29.5m);
-        }
-        finally
-        {
-            CultureInfo.CurrentCulture = original;
-        }
+        using var _ = new CultureScope("de-DE");
+        JsonSerializer.Deserialize<int?>("\"29.999999966\"", NumberOptions).Should().Be(30);
+        JsonSerializer.Deserialize<long?>("\"29.999999966\"", NumberOptions).Should().Be(30);
+        JsonSerializer.Deserialize<double?>("\"1.5\"", NumberOptions).Should().Be(1.5);
+        JsonSerializer.Deserialize<decimal?>("\"29.5\"", NumberOptions).Should().Be(29.5m);
     }
 }

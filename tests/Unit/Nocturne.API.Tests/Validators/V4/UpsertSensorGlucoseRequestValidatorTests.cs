@@ -68,4 +68,53 @@ public class UpsertSensorGlucoseRequestValidatorTests
         var result = _validator.TestValidate(request);
         result.ShouldNotHaveValidationErrorFor(x => x.Direction);
     }
+
+    [Fact]
+    public void Quality_and_sensor_status_pass()
+    {
+        var request = ValidRequest();
+        request.Quality = SensorGlucoseQuality.Invalid;
+        request.SensorStatus = "G7:Errors/info2";
+        _validator.TestValidate(request).ShouldNotHaveAnyValidationErrors();
+    }
+
+    [Fact]
+    public void Undefined_quality_fails()
+    {
+        var request = ValidRequest();
+        request.Quality = (SensorGlucoseQuality)999;
+        _validator.TestValidate(request).ShouldHaveValidationErrorFor(x => x.Quality);
+    }
+
+    [Fact]
+    public void Undefined_side_of_the_sensors_range_fails()
+    {
+        var request = ValidRequest();
+        request.OutsideSensorRange = SensorRangeSide.Below;
+        _validator.TestValidate(request).ShouldNotHaveAnyValidationErrors();
+        request.OutsideSensorRange = (SensorRangeSide)999;
+        _validator.TestValidate(request).ShouldHaveValidationErrorFor(x => x.OutsideSensorRange);
+    }
+
+    [Fact]
+    public void Sensor_status_longer_than_its_column_fails()
+    {
+        var request = ValidRequest();
+        request.SensorStatus = new string('x', 65);
+        _validator.TestValidate(request).ShouldHaveValidationErrorFor(x => x.SensorStatus);
+    }
+
+    [Theory]
+    [InlineData("Smoothed", true)]
+    [InlineData("unsmoothed", true)]
+    [InlineData("5", false)]
+    [InlineData("0", false)]
+    [InlineData("Smoothed,Unsmoothed", false)]
+    public void Only_a_defined_name_passes_as_the_processing(string processing, bool accepted)
+    {
+        var request = ValidRequest();
+        request.GlucoseProcessing = processing;
+        _validator.TestValidate(request).Errors.Select(e => e.PropertyName)
+            .Should().Equal(accepted ? [] : [nameof(request.GlucoseProcessing)]);
+    }
 }

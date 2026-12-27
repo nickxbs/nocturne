@@ -43,8 +43,24 @@ public interface ILoopAnalysisService
     Task<SettingsEvidenceReport> GetSettingsEvidenceAsync(
         LoopAnalysisFilter filter, TimeZoneInfo zone, CancellationToken ct = default);
 
-    /// <inheritdoc cref="GetDailyProfileAsync"/>
-    /// <param name="definition">The cohorts and window, already narrowed to the caller.</param>
+    /// <remarks>
+    /// Takes and returns as <see cref="GetDailyProfileAsync"/> does; the cohorts and window of
+    /// <paramref name="definition"/> are already narrowed to the caller.
+    /// </remarks>
     Task<EventResponseReport> GetEventResponseAsync(
         LoopAnalysisFilter filter, EventResponseDefinition definition, TimeZoneInfo zone, CancellationToken ct = default);
+
+    /// <summary>
+    /// The temporary targets and overrides this request's analysis counts as exercise, read once per
+    /// request: the same marks every page of the request applies.
+    /// </summary>
+    Task<AppliedExerciseAdjustments> GetAppliedExerciseAsync(CancellationToken ct = default);
+
+    /// <remarks>
+    /// Takes and returns as <see cref="GetDailyProfileAsync"/> does; lists occurrences for the primary
+    /// range only. <paramref name="siteChanges"/> reads site changes, which date a long high by its site
+    /// day; it is false for a caller without devices.read.
+    /// </remarks>
+    Task<RecurringEventsReport> GetRecurringEventsAsync(
+        LoopAnalysisFilter filter, TimeZoneInfo zone, bool siteChanges, CancellationToken ct = default);
 }

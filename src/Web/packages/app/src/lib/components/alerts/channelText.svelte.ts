@@ -1,4 +1,6 @@
-import { ChannelType } from "@nocturne/api-client";
+import { platformName } from "@nocturne/bot/platform-names";
+import { ChannelType, ChannelUnavailableReason } from "@nocturne/api-client";
+import type { ChannelStatusEntry } from "@nocturne/api-client";
 import type { ChannelKind, ChannelMetaEntry } from "./channelMeta";
 
 export function channelLabel(kind: ChannelKind): string {
@@ -63,6 +65,46 @@ export function channelDescription(kind: ChannelKind): string {
   }
 }
 
+/** The service that carries this kind of channel, or the channel's own name when none does. */
+function channelService(kind: ChannelKind): string {
+  switch (kind) {
+    case ChannelType.DiscordDm:
+    case ChannelType.DiscordChannel:
+      return platformName("discord");
+    case ChannelType.SlackDm:
+    case ChannelType.SlackChannel:
+      return platformName("slack");
+    case ChannelType.TelegramDm:
+    case ChannelType.TelegramGroup:
+      return platformName("telegram");
+    case ChannelType.WhatsAppDm:
+      return platformName("whatsapp");
+    default:
+      return channelLabel(kind);
+  }
+}
+
+/**
+ * Why the server does not deliver on this kind of channel now, or null when it does or when the
+ * server does not know. It promises no fallback: a channel that has stopped, and a fallback channel
+ * itself, have none.
+ */
+export function channelUnavailableText(
+  kind: ChannelKind,
+  status: Pick<ChannelStatusEntry, "reason"> | undefined
+): string | null {
+  switch (status?.reason) {
+    case ChannelUnavailableReason.AdapterNotConfigured:
+      return `${channelService(kind)} is not set up on this server, or it did not start. This channel sends nothing.`;
+    case ChannelUnavailableReason.HeartbeatStale:
+      return "The Nocturne bot does not respond now. Alerts to this channel may not arrive.";
+    case ChannelUnavailableReason.RelayUnavailable:
+      return "This channel uses Nocturne Relay, which does not send alerts now.";
+    default:
+      return null;
+  }
+}
+
 /** The label of the destination field, or undefined for a kind with no destination typed in. */
 export function channelDestinationLabel(kind: ChannelKind): string | undefined {
   switch (kind) {
@@ -73,14 +115,13 @@ export function channelDestinationLabel(kind: ChannelKind): string | undefined {
       return "Channel ID";
     case ChannelType.TelegramGroup:
       return "Chat ID";
-    case ChannelType.WhatsAppDm:
-      return "Phone (E.164)";
     case ChannelType.ResendEmail:
       return "Email address";
     case ChannelType.InApp:
     case ChannelType.DiscordDm:
     case ChannelType.SlackDm:
     case ChannelType.TelegramDm:
+    case ChannelType.WhatsAppDm:
     case ChannelType.DeviceAction:
       return undefined;
     default: {
@@ -90,9 +131,7 @@ export function channelDestinationLabel(kind: ChannelKind): string | undefined {
   }
 }
 
-export function channelDestinationHelper(
-  kind: ChannelKind
-): string | undefined {
+export function channelDestinationHelper(kind: ChannelKind): string | undefined {
   switch (kind) {
     case ChannelType.DiscordDm:
       return "Sent to the Discord account you linked.";
@@ -107,7 +146,7 @@ export function channelDestinationHelper(
     case ChannelType.TelegramGroup:
       return "Add the bot to the group, then use its chat ID (a negative number) or the group's @username.";
     case ChannelType.WhatsAppDm:
-      return "Include the + and country code. Without the +, WhatsApp prepends the sending business number's country code.";
+      return "Sent to the WhatsApp account you linked.";
     case ChannelType.InApp:
     case ChannelType.Webhook:
     case ChannelType.ResendEmail:
@@ -121,9 +160,7 @@ export function channelDestinationHelper(
 }
 
 /** Shown when the destination does not match the kind's `destinationPattern`. */
-export function channelDestinationPatternMessage(
-  kind: ChannelKind
-): string | undefined {
+export function channelDestinationPatternMessage(kind: ChannelKind): string | undefined {
   switch (kind) {
     case ChannelType.DiscordChannel:
       return "A channel ID is 17-20 digits.";
@@ -131,13 +168,12 @@ export function channelDestinationPatternMessage(
       return "A channel ID starts with C, G or D.";
     case ChannelType.TelegramGroup:
       return "A group chat ID is a negative number, or an @username.";
-    case ChannelType.WhatsAppDm:
-      return "A phone number starts with + and a country code, digits only.";
     case ChannelType.InApp:
     case ChannelType.Webhook:
     case ChannelType.DiscordDm:
     case ChannelType.SlackDm:
     case ChannelType.TelegramDm:
+    case ChannelType.WhatsAppDm:
     case ChannelType.ResendEmail:
     case ChannelType.DeviceAction:
       return undefined;
@@ -150,8 +186,8 @@ export function channelDestinationPatternMessage(
 
 /**
  * Validation message for the destination of a channel that requires one, or null when it is
- * acceptable. The API runs the same checks and is authoritative; this only shortens the
- * feedback loop.
+ * acceptable. The API runs the same checks and is authoritative; this only shortens the feedback
+ * loop.
  */
 export function destinationError(
   meta: ChannelMetaEntry | undefined,

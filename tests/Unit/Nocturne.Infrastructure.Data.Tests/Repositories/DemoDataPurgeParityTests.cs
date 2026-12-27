@@ -30,7 +30,10 @@ public class DemoDataPurgeParityTests : IDisposable
 
     private static readonly TenantContext Tenant = new(TenantId, "demo", "Nocturne Demo", true, true);
 
-    /// <summary>Number of rows <see cref="SeedOneDemoRowOfEveryType"/> writes.</summary>
+    /// <summary>
+    /// Number of rows <see cref="SeedOneDemoRowOfEveryType"/> writes that a purge counts: all but its site
+    /// placement, which is a part of its device event.
+    /// </summary>
     private const int SeededRows = 18;
 
     private readonly SqliteTestDatabase _db;
@@ -71,21 +74,21 @@ public class DemoDataPurgeParityTests : IDisposable
     private DemoDataPurgeRepository PlatformAdminPurge()
     {
         var services = new ServiceCollection();
-        services.AddScoped<ITenantAccessor, ScopeTenantAccessor>();
+        services.AddScoped<ITenantAccessor, SettableTenantAccessor>();
         services.AddScoped(_ => Mock.Of<ICategoryReadContext>());
         services.AddScoped<IRecordChangePublisher>(
             sp => new TenantRecordingChanges(sp.GetRequiredService<ITenantAccessor>(), _tenantReports));
 
         return new DemoDataPurgeRepository(
             TenantlessScopeFactory(), TimeProvider.System,
-            services.BuildServiceProvider().GetRequiredService<IServiceScopeFactory>());
+            services.BuildServiceProvider().GetRequiredService<IServiceScopeFactory>(), Mock.Of<IStatusOverrideKeeper>());
     }
 
     private DemoDataPurgeRepository ScopePurge() =>
-        new(NewContext().AsFactory(), TimeProvider.System, Mock.Of<IServiceScopeFactory>(), _scopeReads.Object);
+        new(NewContext().AsFactory(), TimeProvider.System, Mock.Of<IServiceScopeFactory>(), Mock.Of<IStatusOverrideKeeper>(), _scopeReads.Object);
 
     private DemoDataPurgeRepository ScopePurgeOver(NocturneDbContext context) =>
-        new(context.AsFactory(), TimeProvider.System, Mock.Of<IServiceScopeFactory>(), _scopeReads.Object);
+        new(context.AsFactory(), TimeProvider.System, Mock.Of<IServiceScopeFactory>(), Mock.Of<IStatusOverrideKeeper>(), _scopeReads.Object);
 
     /// <summary>One demo row in every table the demo purge reaches.</summary>
     private void SeedOneDemoRowOfEveryType(bool softDeleted = false)
@@ -140,6 +143,16 @@ public class DemoDataPurgeParityTests : IDisposable
         {
             Id = Guid.CreateVersion7(), TenantId = TenantId, DataSource = DataSources.DemoService,
             Timestamp = timestamp, EventType = "SiteChange", DeletedAt = deletedAt,
+        });
+        db.SitePlacements.Add(new SitePlacementEntity
+        {
+            Id = Guid.CreateVersion7(),
+            TenantId = TenantId,
+            DataSource = DataSources.DemoService,
+            Timestamp = timestamp,
+            Kind = "InfusionSite",
+            BodySite = "BackLeftButtock",
+            DeletedAt = deletedAt,
         });
         db.BolusCalculations.Add(new BolusCalculationEntity
         {
@@ -217,7 +230,8 @@ public class DemoDataPurgeParityTests : IDisposable
             + await db.BasalInjections.IgnoreQueryFilters().LongCountAsync()
             + await db.PumpSnapshots.IgnoreQueryFilters().LongCountAsync()
             + await db.UploaderSnapshots.IgnoreQueryFilters().LongCountAsync()
-            + await db.SensorStateReports.IgnoreQueryFilters().LongCountAsync();
+            + await db.SensorStateReports.IgnoreQueryFilters().LongCountAsync()
+            + await db.SitePlacements.IgnoreQueryFilters().LongCountAsync();
     }
 
     private async Task<long> TenantPurgeAsync()
@@ -310,6 +324,7 @@ public class DemoDataPurgeParityTests : IDisposable
             typeof(Bolus), typeof(CarbIntake), typeof(BGCheck), typeof(Note), typeof(DeviceEvent),
             typeof(BolusCalculation), typeof(TempBasal), typeof(StateSpan), typeof(ApsSnapshot),
             typeof(BasalInjection), typeof(PumpSnapshot), typeof(UploaderSnapshot), typeof(SensorStateReport),
+            typeof(SitePlacement),
         ]);
     }
 
@@ -373,6 +388,7 @@ public class DemoDataPurgeParityTests : IDisposable
             typeof(BolusCalculation), typeof(TempBasal), typeof(ProfileActivation), typeof(StateSpan),
             typeof(CompressionLowSuggestion), typeof(LabHbA1cResult), typeof(ApsSnapshot),
             typeof(BasalInjection), typeof(PumpSnapshot), typeof(UploaderSnapshot), typeof(SensorStateReport),
+            typeof(SitePlacement),
         ]);
     }
 
@@ -503,17 +519,6 @@ public class DemoDataPurgeParityTests : IDisposable
         (await verify.CompressionLowSuggestions.Select(s => s.Id).ToListAsync())
             .Should().ContainSingle().Which.Should().Be(realSuggestion);
         (await verify.StateSpans.CountAsync()).Should().Be(0);
-    }
-
-    private sealed class ScopeTenantAccessor : ITenantAccessor
-    {
-        public Guid TenantId => Context?.TenantId ?? Guid.Empty;
-
-        public bool IsResolved => Context is not null;
-
-        public TenantContext? Context { get; private set; }
-
-        public void SetTenant(TenantContext context) => Context = context;
     }
 
     private sealed class TenantRecordingChanges(

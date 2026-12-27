@@ -1,11 +1,12 @@
 using Nocturne.API.Multitenancy;
 using Nocturne.API.Services.Connectors;
-using Nocturne.Connectors.GoogleHealth.Configurations;
 using Nocturne.Connectors.Core.Models;
+using Nocturne.Connectors.GoogleHealth.Configurations;
 using Nocturne.Connectors.GoogleHealth.Models;
 using Nocturne.Connectors.GoogleHealth.Services;
 using Nocturne.Core.Contracts.Connectors;
 using Nocturne.Core.Contracts.Multitenancy;
+using Nocturne.Core.Models.Connectors;
 using Nocturne.Infrastructure.Data.Services;
 
 namespace Nocturne.API.Services.Health.GoogleHealth;
@@ -17,6 +18,9 @@ public sealed class GoogleHealthWorker(
     ILogger<GoogleHealthWorker> logger) : BackgroundService
 {
     private static readonly string ConnectorId = ConnectorNames.Canonical(GoogleHealthConnectorService.ConnectorName);
+
+    /// <summary>How long a queued sync waits before asking again while the connector's ledger row is held.</summary>
+    internal static readonly TimeSpan LedgerRetry = TimeSpan.FromSeconds(10);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -79,7 +83,7 @@ public sealed class GoogleHealthWorker(
                     var error = ex as GoogleHealthException;
                     logger.LogError(ex,
                         "Queued Google Health sync failed for tenant {TenantId} with code {Code} at stage {Stage}. Exception: {Message}",
-                        tenantId, error?.Message ?? "internal_sync", error?.Stage ?? "worker", ex.Message);
+                        tenantId, error?.Code ?? "internal_sync", error?.Stage ?? "worker", ex.Message);
                 }
                 finally
                 {
@@ -103,6 +107,12 @@ public sealed class GoogleHealthWorker(
             if (!result.AlreadyRunning) break;
             logger.LogInformation(
                 "Google Health worker for tenant {TenantId} ({Slug}) is waiting to retry after an active run", id, slug);
+            if (result.LedgerHeld)
+            {
+                // The coordinator gate says nothing of a ledger holder, which may be on another instance.
+                await Task.Delay(LedgerRetry, time, ct);
+                continue;
+            }
             await using (await coordinator.AcquireAsync(id, ct)) { }
             // The connector releases its operation lock just before the outer run guard.
             await Task.Delay(TimeSpan.FromMilliseconds(100), ct);
@@ -117,6 +127,7 @@ public sealed class GoogleHealthWorker(
                 lastSyncAttempt: now,
                 lastSuccessfulSync: now,
                 lastErrorMessage: result.Message,
+                lastErrorReason: result.Reason,
                 lastErrorAt: string.IsNullOrWhiteSpace(result.Message) ? DateTime.MinValue : now,
                 isHealthy: true,
                 ct: ct);
@@ -131,6 +142,7 @@ public sealed class GoogleHealthWorker(
             GoogleHealthConnectorService.ConnectorName,
             lastSyncAttempt: now,
             lastErrorMessage: result.Message,
+            lastErrorReason: result.Reason ?? ConnectorSyncReason.Failed,
             lastErrorAt: now,
             isHealthy: false,
             ct: ct);

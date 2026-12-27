@@ -5,11 +5,8 @@ using Microsoft.AspNetCore.Mvc;
 using Nocturne.API.Attributes;
 using Nocturne.API.Controllers.Authentication;
 using Nocturne.API.Controllers.V1;
-using Nocturne.API.Controllers.V3;
 using Nocturne.API.Tests.Authorization;
 using Xunit;
-using V1StatusController = Nocturne.API.Controllers.V1.StatusController;
-using V3StatusController = Nocturne.API.Controllers.V3.StatusController;
 
 namespace Nocturne.API.Tests.Middleware;
 
@@ -24,6 +21,7 @@ namespace Nocturne.API.Tests.Middleware;
 /// by controller, so a new action on one of those passes until its controller is converted.
 /// </remarks>
 [Trait("Category", "Unit")]
+[Trait("Category", "Guard")]
 public class ErrorEnvelopeCoverageTests
 {
     private const string ControllersNamespace = "Nocturne.API.Controllers.";
@@ -42,14 +40,6 @@ public class ErrorEnvelopeCoverageTests
             "A 500 whose body is the exception message alone, so a superuser sees why the read failed.",
         [(typeof(PebbleController), nameof(PebbleController.GetPebbleData))] =
             "A 500 carrying an empty Pebble response, the shape the watch face parses.",
-        [(typeof(V1StatusController), nameof(V1StatusController.GetStatus))] =
-            "A 200 status body with status error from its own catch, so a probe never reads as down.",
-        [(typeof(LastModifiedController), nameof(LastModifiedController.GetLastModified))] =
-            "A 200 V3 envelope with only the server time from its own catch, so a sync client keeps its shape.",
-        [(typeof(V3StatusController), nameof(V3StatusController.GetStatus))] =
-            "A 200 V3 status body with status error from its own catch, so a probe never reads as down.",
-        [(typeof(VersionController), nameof(VersionController.GetVersion))] =
-            "A 200 V3 version body with an unknown storage version from its own catch, so a probe never reads as down.",
     };
 
     /// <summary>Controllers whose protocol has an error body of its own, so the envelope would break clients.</summary>
@@ -197,7 +187,6 @@ public class ErrorEnvelopeCoverageTests
     /// </summary>
     private static readonly HashSet<string> PartlyConvertedActions =
     [
-        "V4.Analytics.AnalyticsController.GetPrivacyInformation",
         "V4.Analytics.PredictionController.GetStatus",
         "V4.Connectors.WebhookSettingsController.GetWebhookSettings",
         "V4.Connectors.WebhookSettingsController.SaveWebhookSettings",
@@ -209,8 +198,6 @@ public class ErrorEnvelopeCoverageTests
         "V4.DevOnly.DevAdminController.SeedSampleData",
         "V4.DevOnly.DevAdminController.SeedTenant",
         "V4.DevOnly.DevAdminController.SyncAll",
-        "V4.Platform.CompatibilityController.GetConfiguration",
-        "V4.Platform.CompatibilityController.TestApiComparison",
         "V4.Platform.ServicesController.DeleteConnectionRecords",
         "V4.Platform.ServicesController.GetApiInfo",
         "V4.Platform.ServicesController.GetAvailableConnectors",

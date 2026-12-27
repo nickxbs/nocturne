@@ -7,8 +7,10 @@ using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Alerts;
 using Nocturne.Core.Models.Authorization;
+using Nocturne.Core.Models.V4;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
+using Nocturne.Infrastructure.Data.Entities.V4;
 using Nocturne.Infrastructure.Data.Interceptors;
 using Nocturne.Infrastructure.Data.Repositories;
 using Nocturne.Infrastructure.Data.Services;
@@ -35,27 +37,20 @@ public class RecordDatasetPostgresTests(RecordDatasetPostgresTests.Database data
     private static readonly string[] Scopes =
         [Scope.GlucoseRead, Scope.AlertsRead, Scope.SleepRead, Scope.TherapyRead, Scope.HeartRateRead];
 
-    public sealed class Database : IAsyncLifetime
+    public sealed class Database() : MigratedDatabase("report_records")
     {
-        public string AppConnectionString { get; private set; } = string.Empty;
-        public string MigratorConnectionString { get; private set; } = string.Empty;
-
         /// <summary>Two tenants seeded alike, so a read that crossed tenants would count each row twice.</summary>
         public Guid Tenant { get; private set; }
         public Guid Other { get; private set; }
         public DateTimeOffset Now { get; private set; }
 
-        public async Task InitializeAsync()
+        public override async Task InitializeAsync()
         {
-            var db = await SharedPostgres.CreateMigratedDatabaseAsync("report_records");
-            AppConnectionString = db.AppConnectionString;
-            MigratorConnectionString = db.MigratorConnectionString;
+            await base.InitializeAsync();
             Now = DateTimeOffset.UtcNow;
             Tenant = await SeedTenantAsync();
             Other = await SeedTenantAsync();
         }
-
-        public Task DisposeAsync() => Task.CompletedTask;
 
         public DbContextOptions<NocturneDbContext> Options =>
             TestContexts.Options(AppConnectionString);
@@ -66,14 +61,7 @@ public class RecordDatasetPostgresTests(RecordDatasetPostgresTests.Database data
             await using (var conn = new NpgsqlConnection(MigratorConnectionString))
             {
                 await conn.OpenAsync();
-                await using var cmd = conn.CreateCommand();
-                cmd.CommandText = """
-                    INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-                    VALUES (@id, @slug, 'report-records-test', true, now(), now())
-                    """;
-                cmd.Parameters.AddWithValue("id", tenant);
-                cmd.Parameters.AddWithValue("slug", $"report-records-{tenant:N}");
-                await cmd.ExecuteNonQueryAsync();
+                await conn.SeedTenantAsync(tenant, $"report-records-{tenant:N}", "report-records-test");
             }
 
             var now = Now.UtcDateTime;
@@ -82,20 +70,29 @@ public class RecordDatasetPostgresTests(RecordDatasetPostgresTests.Database data
 
             var definition = new TrackerDefinitionEntity
             {
-                Id = Guid.CreateVersion7(), CreatedBy = "owner", Name = "Site", Category = TrackerCategory.Cannula,
+                Id = Guid.CreateVersion7(),
+                CreatedBy = "owner",
+                Name = "Site",
+                Category = TrackerCategory.Cannula,
             };
             db.TrackerDefinitions.Add(definition);
             db.TrackerInstances.AddRange(
                 new TrackerInstanceEntity { Id = Guid.CreateVersion7(), CreatedBy = "owner", DefinitionId = definition.Id, StartedAt = now.AddDays(-6) },
                 new TrackerInstanceEntity
                 {
-                    Id = Guid.CreateVersion7(), CreatedBy = "owner", DefinitionId = definition.Id,
-                    StartedAt = now.AddDays(-5), CompletedAt = now.AddDays(-2),
+                    Id = Guid.CreateVersion7(),
+                    CreatedBy = "owner",
+                    DefinitionId = definition.Id,
+                    StartedAt = now.AddDays(-5),
+                    CompletedAt = now.AddDays(-2),
                 },
                 new TrackerInstanceEntity
                 {
-                    Id = Guid.CreateVersion7(), CreatedBy = "owner", DefinitionId = definition.Id,
-                    StartedAt = now.AddDays(-3), CompletedAt = now.AddHours(-1),
+                    Id = Guid.CreateVersion7(),
+                    CreatedBy = "owner",
+                    DefinitionId = definition.Id,
+                    StartedAt = now.AddDays(-3),
+                    CompletedAt = now.AddHours(-1),
                 });
 
             var rule = new AlertRuleEntity { Id = Guid.CreateVersion7(), Name = "Low" };
@@ -109,31 +106,49 @@ public class RecordDatasetPostgresTests(RecordDatasetPostgresTests.Database data
                 new AlertInstanceEntity { Id = Guid.CreateVersion7(), AlertExcursionId = open.Id, TriggeredAt = now.AddDays(-3) },
                 new AlertInstanceEntity
                 {
-                    Id = Guid.CreateVersion7(), AlertExcursionId = open.Id, TriggeredAt = now.AddDays(-4), ResolvedAt = now.AddDays(-2), Status = "resolved",
+                    Id = Guid.CreateVersion7(),
+                    AlertExcursionId = open.Id,
+                    TriggeredAt = now.AddDays(-4),
+                    ResolvedAt = now.AddDays(-2),
+                    Status = "resolved",
                 },
                 new AlertInstanceEntity
                 {
-                    Id = Guid.CreateVersion7(), AlertExcursionId = open.Id, TriggeredAt = now.AddHours(-30), ResolvedAt = now.AddHours(-1), Status = "resolved",
+                    Id = Guid.CreateVersion7(),
+                    AlertExcursionId = open.Id,
+                    TriggeredAt = now.AddHours(-30),
+                    ResolvedAt = now.AddHours(-1),
+                    Status = "resolved",
                 });
 
             // Neither a standing notice that the rule cannot be evaluated nor a test fire is a time the
             // alert was raised, so neither changes any count below.
             var notice = new AlertExcursionEntity
             {
-                Id = Guid.CreateVersion7(), AlertRuleId = rule.Id, StartedAt = now.AddHours(-2),
-                EndedAt = AlertExcursionEntity.NoticeStandingEnd, UnevaluableConditionVersion = "v1",
+                Id = Guid.CreateVersion7(),
+                AlertRuleId = rule.Id,
+                StartedAt = now.AddHours(-2),
+                EndedAt = AlertExcursionEntity.NoticeStandingEnd,
+                UnevaluableConditionVersion = "v1",
             };
             var testFire = new AlertExcursionEntity
             {
-                Id = Guid.CreateVersion7(), AlertRuleId = rule.Id, StartedAt = now.AddHours(-2), EndedAt = now.AddHours(-2),
+                Id = Guid.CreateVersion7(),
+                AlertRuleId = rule.Id,
+                StartedAt = now.AddHours(-2),
+                EndedAt = now.AddHours(-2),
             };
             db.AlertExcursions.AddRange(notice, testFire);
             db.AlertInstances.AddRange(
                 new AlertInstanceEntity { Id = Guid.CreateVersion7(), AlertExcursionId = notice.Id, TriggeredAt = now.AddHours(-2) },
                 new AlertInstanceEntity
                 {
-                    Id = Guid.CreateVersion7(), AlertExcursionId = testFire.Id, TriggeredAt = now.AddHours(-2),
-                    ResolvedAt = now.AddHours(-2), Status = "test", IsTest = true,
+                    Id = Guid.CreateVersion7(),
+                    AlertExcursionId = testFire.Id,
+                    TriggeredAt = now.AddHours(-2),
+                    ResolvedAt = now.AddHours(-2),
+                    Status = "test",
+                    IsTest = true,
                 });
 
             // A window on now, one that ran out three days ago, one turned off three days ago with no expiry (hidden from
@@ -142,25 +157,43 @@ public class RecordDatasetPostgresTests(RecordDatasetPostgresTests.Database data
                 new DndWindowEntity { Id = Guid.CreateVersion7(), Scope = DndScope.Lows, StartedAt = now.AddHours(-2), EndsAt = now.AddHours(1), CreatedAt = now },
                 new DndWindowEntity
                 {
-                    Id = Guid.CreateVersion7(), Scope = DndScope.All, StartedAt = now.AddDays(-3), EndsAt = now.AddDays(-3).AddHours(8),
-                    ClearedAt = now.AddDays(-3).AddHours(2), CreatedAt = now.AddDays(-3),
+                    Id = Guid.CreateVersion7(),
+                    Scope = DndScope.All,
+                    StartedAt = now.AddDays(-3),
+                    EndsAt = now.AddDays(-3).AddHours(8),
+                    ClearedAt = now.AddDays(-3).AddHours(2),
+                    CreatedAt = now.AddDays(-3),
                 },
                 new DndWindowEntity
                 {
-                    Id = Guid.CreateVersion7(), Scope = DndScope.Highs, StartedAt = now.AddDays(-4), ClearedAt = now.AddDays(-3), CreatedAt = now.AddDays(-4),
+                    Id = Guid.CreateVersion7(),
+                    Scope = DndScope.Highs,
+                    StartedAt = now.AddDays(-4),
+                    ClearedAt = now.AddDays(-3),
+                    CreatedAt = now.AddDays(-4),
                 },
                 new DndWindowEntity { Id = Guid.CreateVersion7(), Scope = DndScope.All, StartedAt = now.AddDays(-5), CreatedAt = now.AddDays(-5) });
 
             db.CompressionLowSuggestions.AddRange(
                 new CompressionLowSuggestionEntity
                 {
-                    Id = Guid.CreateVersion7(), StartMills = Mills(now.AddHours(-3)), EndMills = Mills(now.AddHours(-1)), Confidence = 0.9,
-                    NightOf = DateOnly.FromDateTime(now), CreatedAt = Mills(now), LowestGlucose = 52,
+                    Id = Guid.CreateVersion7(),
+                    StartMills = Mills(now.AddHours(-3)),
+                    EndMills = Mills(now.AddHours(-1)),
+                    Confidence = 0.9,
+                    NightOf = DateOnly.FromDateTime(now),
+                    CreatedAt = Mills(now),
+                    LowestGlucose = 52,
                 },
                 new CompressionLowSuggestionEntity
                 {
-                    Id = Guid.CreateVersion7(), StartMills = Mills(now.AddDays(-3).AddHours(-2)), EndMills = Mills(now.AddDays(-3)), Confidence = 0.8,
-                    NightOf = DateOnly.FromDateTime(now.AddDays(-3)), CreatedAt = Mills(now), Status = "Dismissed",
+                    Id = Guid.CreateVersion7(),
+                    StartMills = Mills(now.AddDays(-3).AddHours(-2)),
+                    EndMills = Mills(now.AddDays(-3)),
+                    Confidence = 0.8,
+                    NightOf = DateOnly.FromDateTime(now.AddDays(-3)),
+                    CreatedAt = Mills(now),
+                    Status = "Dismissed",
                 });
 
             db.LabHbA1cResults.AddRange(
@@ -173,13 +206,21 @@ public class RecordDatasetPostgresTests(RecordDatasetPostgresTests.Database data
 
             var lastNight = new SleepSessionEntity
             {
-                Id = Guid.CreateVersion7(), StartTime = now.AddHours(-10), EndTime = now.AddHours(-2),
-                Type = "Overnight", DetectionMethod = "Auto", Source = "Fitbit",
+                Id = Guid.CreateVersion7(),
+                StartTime = now.AddHours(-10),
+                EndTime = now.AddHours(-2),
+                Type = "Overnight",
+                DetectionMethod = "Auto",
+                Source = "Fitbit",
             };
             var threeNightsAgo = new SleepSessionEntity
             {
-                Id = Guid.CreateVersion7(), StartTime = now.AddDays(-3).AddHours(-8), EndTime = now.AddDays(-3),
-                Type = "Overnight", DetectionMethod = "Auto", Source = "Fitbit",
+                Id = Guid.CreateVersion7(),
+                StartTime = now.AddDays(-3).AddHours(-8),
+                EndTime = now.AddDays(-3),
+                Type = "Overnight",
+                DetectionMethod = "Auto",
+                Source = "Fitbit",
             };
             db.SleepSessions.AddRange(lastNight, threeNightsAgo);
             db.SleepBiometricSamples.AddRange(
@@ -246,20 +287,25 @@ public class RecordDatasetPostgresTests(RecordDatasetPostgresTests.Database data
     /// <summary>One read of <paramref name="dataset"/> over [<paramref name="from"/>, <paramref name="to"/>) for <paramref name="tenant"/>, as <paramref name="reader"/>.</summary>
     private async Task<ReportDatasetOutput> RunAsync(
         IReportDataset dataset, ReportDatasetParameters parameters, Guid tenant, ICategoryReadContext? reader, DateTimeOffset from, DateTimeOffset to,
-        TimeZoneInfo? zone = null, bool whole = false)
+        TimeZoneInfo? zone = null, bool whole = false, ReportPanelKind kind = ReportPanelKind.Chart, bool compressionLowDetection = true)
     {
+        var settings = new Moq.Mock<Nocturne.Core.Contracts.Profiles.IUISettingsService>();
+        var configuration = new Nocturne.Core.Models.Configuration.UISettingsConfiguration();
+        configuration.DataQuality.CompressionLowDetection.Enabled = compressionLowDetection;
+        settings.Setup(s => s.GetSettingsAsync(Moq.It.IsAny<CancellationToken>())).ReturnsAsync(configuration);
         var seed = new NocturneDbContext(database.Options) { TenantId = tenant }.ReadingFrom(reader: reader);
         var factory = seed.AsFactory();
         await using var services = new ServiceCollection().AddSingleton(factory)
             .AddSingleton<Nocturne.Core.Contracts.Repositories.ISystemEventRepository>(new SystemEventRepository(factory))
-            .AddSingleton<Nocturne.Core.Contracts.Alerts.IDndWindowRepository>(new DndWindowRepository(factory))
-            .AddSingleton<Nocturne.Core.Contracts.Repositories.ISleepSessionRepository>(new SleepSessionRepository(factory))
-            .AddSingleton<Nocturne.Core.Contracts.Repositories.ITrackerRepository>(new TrackerRepository(factory))
+            .AddSingleton<Nocturne.Core.Contracts.Alerts.IDndWindowRepository>(new DndWindowRepository(factory, time: TimeProvider.System))
+            .AddSingleton<Nocturne.Core.Contracts.Repositories.ISleepSessionRepository>(new SleepSessionRepository(factory, time: TimeProvider.System))
+            .AddSingleton<Nocturne.Core.Contracts.Repositories.ITrackerRepository>(new TrackerRepository(factory, timeProvider: TimeProvider.System))
+            .AddSingleton(settings.Object)
             .AddSingleton<Nocturne.Core.Contracts.Repositories.IBodyWeightRepository>(
                 new Nocturne.Infrastructure.Data.Repositories.Health.BodyWeightRepository(factory, TimeProvider.System))
             .BuildServiceProvider();
         var output = await dataset.RunAsync(
-            new ReportDatasetRequest(parameters, ReportPanelKind.Chart, from, to, false, new HashSet<string>([.. Scopes, Scope.DevicesRead]),
+            new ReportDatasetRequest(parameters, kind, from, to, false, new HashSet<string>([.. Scopes, Scope.DevicesRead]),
                 services, new ReportReadLog(), HistoryClamped: reader?.IsHistoryClamped == true, Now: to, Zone: zone ?? TimeZoneInfo.Utc, Whole: whole),
             CancellationToken.None);
         await seed.DisposeAsync();
@@ -273,14 +319,7 @@ public class RecordDatasetPostgresTests(RecordDatasetPostgresTests.Database data
         await using (var conn = new NpgsqlConnection(database.MigratorConnectionString))
         {
             await conn.OpenAsync();
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-                VALUES (@id, @slug, 'report-records-more', true, now(), now())
-                """;
-            cmd.Parameters.AddWithValue("id", tenant);
-            cmd.Parameters.AddWithValue("slug", $"report-records-{tenant:N}");
-            await cmd.ExecuteNonQueryAsync();
+            await conn.SeedTenantAsync(tenant, $"report-records-{tenant:N}", "report-records-more");
         }
         if (seed is not null)
         {
@@ -301,8 +340,11 @@ public class RecordDatasetPostgresTests(RecordDatasetPostgresTests.Database data
         {
             db.SystemEvents.AddRange(Enumerable.Range(0, 2_100).Select(i => new SystemEventEntity
             {
-                Id = Guid.CreateVersion7(), EventType = nameof(SystemEventType.Alarm), Category = nameof(SystemEventCategory.Pump),
-                Code = $"E{i}", Mills = Mills(start.AddMinutes(i)),
+                Id = Guid.CreateVersion7(),
+                EventType = nameof(SystemEventType.Alarm),
+                Category = nameof(SystemEventCategory.Pump),
+                Code = $"E{i}",
+                Mills = Mills(start.AddMinutes(i)),
             }));
             return Task.CompletedTask;
         });
@@ -313,6 +355,45 @@ public class RecordDatasetPostgresTests(RecordDatasetPostgresTests.Database data
         output.Rows[0]["start"].Should().Be(Mills(start), "the read keeps the start of the range");
         output.Rows[^1]["start"].Should().Be(Mills(start.AddMinutes(1_999)));
         output.CutNote.Should().Be($"Only the first 2000 alarms are shown, to {ReportFacts.Instant(start.AddMinutes(1_999), new ReportClock(TimeZoneInfo.Utc))}.");
+    }
+
+    [Fact]
+    public async Task Nocturne_alerts_per_day_count_the_alerts_raised_in_the_range_without_notices_or_test_fires()
+    {
+        var (from, to) = (database.Now.AddMinutes(1).AddDays(-7), database.Now.AddMinutes(1));
+
+        var owner = await RunAsync(new AlertInstancesDataset(), new AlertInstancesParameters(), database.Tenant, null, from, to, kind: ReportPanelKind.StatTiles);
+        var share = await RunAsync(new AlertInstancesDataset(), new AlertInstancesParameters(), database.Tenant, Share(), from, to, kind: ReportPanelKind.StatTiles);
+
+        owner.Rows.Should().ContainSingle().Which["alertsPerDay"].Should().Be(0.4, "three alerts in seven days, not the other tenant's");
+        owner.Sentence.Should().Be("Nocturne alerts: 0.4 a day, 3 alerts in 7 days.");
+        share.Rows[0]["alertsPerDay"].Should().Be(0.4, "alerts are shared under alerts.read");
+    }
+
+    [Fact]
+    public async Task A_period_with_no_alert_raised_reads_none_a_day()
+    {
+        var empty = await TenantAsync();
+
+        var output = await RunAsync(new AlertInstancesDataset(), new AlertInstancesParameters(), empty, null,
+            database.Now.AddDays(-7), database.Now, kind: ReportPanelKind.StatTiles);
+
+        output.Rows[0]["alertsPerDay"].Should().Be(0.0);
+    }
+
+    [Fact]
+    public async Task Compression_lows_per_day_count_those_that_start_in_the_range_and_were_not_dismissed()
+    {
+        var (from, to) = (database.Now.AddMinutes(1).AddDays(-7), database.Now.AddMinutes(1));
+
+        var owner = await RunAsync(new CompressionLowsDataset(), new CompressionLowsParameters(), database.Tenant, null, from, to, kind: ReportPanelKind.StatTiles);
+        var off = await RunAsync(new CompressionLowsDataset(), new CompressionLowsParameters(), database.Tenant, null, from, to,
+            kind: ReportPanelKind.StatTiles, compressionLowDetection: false);
+
+        owner.Rows.Should().ContainSingle().Which["compressionLowsPerDay"].Should().Be(0.14, "one of the two, as the other was dismissed, in seven days");
+        owner.Sentence.Should().Be("Compression lows: 0.14 a day, 1 compression low in 7 days.");
+        off.Rows[0]["compressionLowsPerDay"].Should().BeNull("a night detection does not look at finds none");
+        off.Sentence.Should().Be("Compression lows per day are not shown: compression low detection is turned off.");
     }
 
     [Fact]
@@ -346,7 +427,9 @@ public class RecordDatasetPostgresTests(RecordDatasetPostgresTests.Database data
         {
             db.BodyWeights.AddRange(Enumerable.Range(0, 1_001).Select(i => new BodyWeightEntity
             {
-                Id = Guid.CreateVersion7(), Mills = Mills(start.AddMinutes(10 * i)), WeightKg = i == 1_000 ? 75 : i == 1 ? 70 : 72,
+                Id = Guid.CreateVersion7(),
+                Mills = Mills(start.AddMinutes(10 * i)),
+                WeightKg = i == 1_000 ? 75 : i == 1 ? 70 : 72,
             }));
             return Task.CompletedTask;
         });
@@ -370,13 +453,20 @@ public class RecordDatasetPostgresTests(RecordDatasetPostgresTests.Database data
         {
             var session = new SleepSessionEntity
             {
-                Id = Guid.CreateVersion7(), StartTime = start.UtcDateTime, EndTime = start.AddHours(3).UtcDateTime,
-                Type = "Overnight", DetectionMethod = "Auto", Source = "Fitbit",
+                Id = Guid.CreateVersion7(),
+                StartTime = start.UtcDateTime,
+                EndTime = start.AddHours(3).UtcDateTime,
+                Type = "Overnight",
+                DetectionMethod = "Auto",
+                Source = "Fitbit",
             };
             db.SleepSessions.Add(session);
             db.SleepBiometricSamples.AddRange(Enumerable.Range(0, 180).Select(i => new SleepBiometricSampleEntity
             {
-                Id = Guid.CreateVersion7(), SleepSessionId = session.Id, Timestamp = start.AddMinutes(i).UtcDateTime, HeartRate = 55 + i % 2,
+                Id = Guid.CreateVersion7(),
+                SleepSessionId = session.Id,
+                Timestamp = start.AddMinutes(i).UtcDateTime,
+                HeartRate = 55 + i % 2,
             }));
             return Task.CompletedTask;
         });
@@ -432,17 +522,59 @@ public class RecordDatasetPostgresTests(RecordDatasetPostgresTests.Database data
         await using (var conn = new NpgsqlConnection(database.MigratorConnectionString))
         {
             await conn.OpenAsync();
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-                VALUES (@id, @slug, 'report-records-empty', true, now(), now())
-                """;
-            cmd.Parameters.AddWithValue("id", empty);
-            cmd.Parameters.AddWithValue("slug", $"report-records-{empty:N}");
-            await cmd.ExecuteNonQueryAsync();
+            await conn.SeedTenantAsync(empty, $"report-records-{empty:N}", "report-records-empty");
         }
 
         foreach (var name in Names)
             (await RowsAsync(name, empty, null)).Should().BeEmpty(name);
+    }
+
+    [Fact]
+    public async Task A_compression_low_says_LOW_when_a_reading_of_its_lowest_value_in_its_period_was_past_the_sensors_range()
+    {
+        var start = database.Now.AddHours(-6);
+        var standIn = Guid.CreateVersion7();
+        var measured = Guid.CreateVersion7();
+        CompressionLowSuggestionEntity Low(Guid id, DateTimeOffset from) => new()
+        {
+            Id = id,
+            StartMills = Mills(from),
+            EndMills = Mills(from.AddMinutes(30)),
+            Confidence = 0.9,
+            NightOf = DateOnly.FromDateTime(from.UtcDateTime),
+            CreatedAt = Mills(from),
+            LowestGlucose = 39,
+        };
+        SensorGlucoseEntity Reading(DateTimeOffset at, double mgdl, string? side) => new()
+        {
+            Id = Guid.CreateVersion7(),
+            Timestamp = at.UtcDateTime,
+            Mgdl = mgdl,
+            OutsideSensorRange = side,
+        };
+        var invalid = Reading(start.AddHours(2).AddMinutes(12), 39, nameof(SensorRangeSide.Below));
+        invalid.Quality = nameof(SensorGlucoseQuality.Invalid);
+        var tenant = await TenantAsync(db =>
+        {
+            db.CompressionLowSuggestions.AddRange(Low(standIn, start), Low(measured, start.AddHours(2)));
+            db.SensorGlucose.AddRange(
+                Reading(start.AddMinutes(10), 39, nameof(SensorRangeSide.Below)),
+                Reading(start.AddHours(2).AddMinutes(-1), 39, nameof(SensorRangeSide.Below)),
+                Reading(start.AddHours(2).AddMinutes(10), 39, null),
+                invalid,
+                Reading(start.AddHours(2).AddMinutes(15), 38, nameof(SensorRangeSide.Below)),
+                Reading(start.AddHours(2).AddMinutes(31), 39, nameof(SensorRangeSide.Below)));
+            return Task.CompletedTask;
+        });
+
+        var rows = await RowsAsync(CompressionLowsParameters.Name, tenant, null);
+        rows.Select(r => r["label"]).Should().Equal("Lowest LOW", "Lowest 39 mg/dL");
+
+        await using var db = new NocturneDbContext(database.Options) { TenantId = tenant };
+        var repository = new CompressionLowRepository(db.AsFactory());
+        (await repository.GetSuggestionsAsync()).ToDictionary(s => s.Id, s => s.LowestOutsideSensorRange)
+            .Should().Equal(new Dictionary<Guid, SensorRangeSide?> { [standIn] = SensorRangeSide.Below, [measured] = null });
+        (await repository.GetByIdAsync(standIn))!.LowestOutsideSensorRange.Should().Be(SensorRangeSide.Below);
+        (await repository.GetByIdAsync(measured))!.LowestOutsideSensorRange.Should().BeNull();
     }
 }

@@ -3,12 +3,14 @@ using Microsoft.AspNetCore.Mvc;
 using OpenApi.Remote.Attributes;
 using Nocturne.API.Attributes;
 using Nocturne.API.Models.Requests.V4;
-using Nocturne.API.Validators.V4;
 using Nocturne.API.Services.Caching;
+using Nocturne.Core.Contracts.Treatments;
 using Nocturne.Core.Contracts.V4.Repositories;
+using Nocturne.Core.Models;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.V4;
 using Nocturne.Core.Contracts.V4;
+using Nocturne.Infrastructure.Data;
 
 namespace Nocturne.API.Controllers.V4.Base;
 
@@ -35,6 +37,7 @@ namespace Nocturne.API.Controllers.V4.Base;
 /// <seealso cref="IV4Record"/>
 /// <seealso cref="IV4Repository{TModel}"/>
 /// <seealso cref="RequireDeclaredWriteScopeAttribute"/>
+[SendsTreatmentsUpstream]
 public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateRequest, TRepository>(TRepository repository)
     : V4ReadOnlyControllerBase<TModel, TRepository>(repository), IWriteScopedController
     where TModel : class, IV4Record
@@ -56,6 +59,18 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     protected abstract V4BulkNaming BulkNaming { get; }
 
     /// <summary>
+    /// The clock a write of this controller's records is refused by when it is dated past
+    /// <see cref="FutureDatedReadings.Margin"/>. Null for a type whose dates have no such limit.
+    /// </summary>
+    protected virtual TimeProvider? FutureDatedClock => null;
+
+    /// <summary>
+    /// Whether a created record that names no group gets a <see cref="IV4Record.CorrelationId"/> of its own, so
+    /// that a later record can join it.
+    /// </summary>
+    protected virtual bool MintsGroup => false;
+
+    /// <summary>
     /// Maps a create request DTO to the domain model.
     /// </summary>
     /// <param name="request">The create request DTO.</param>
@@ -75,18 +90,22 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     /// Creates a new record and returns it with a `Location` header pointing to the created resource.
     /// A request with no `Timestamp` is rejected with `400 Bad Request`. A record whose
     /// `(dataSource, syncIdentifier)` is held by a record the owner deleted is refused with
-    /// `409 Conflict`; restore the deleted record instead.
+    /// `409 Conflict`; restore the deleted record instead. Where the request takes a `recordId`, a create whose
+    /// answer was lost can be sent again with the same `recordId` and `isRepeat`, and stores no second record.
     /// </summary>
     /// <param name="request">The data used to create the record.</param>
     /// <param name="ct">Cancellation token.</param>
     /// <remarks>
-    /// `Timestamp` must be set on the mapped model; requests that resolve to a default timestamp are rejected with `400 Bad Request`.
-    ///
     /// On success, responds with `201 Created` and a `Location` header containing the URL of the newly created record.
+    ///
+    /// A `recordId` that a deleted record, or a record the caller cannot reach, holds is refused with `409 Conflict`.
     ///
     /// A record whose `(dataSource, syncIdentifier)` is held by a record the owner deleted is
     /// refused with `409 Conflict` — deleting a record stops that record's source from
     /// re-uploading it. Restore it from `GET deleted` instead.
+    ///
+    /// A credential limited to the last 24 hours is refused with `409 Conflict` when the pair is held by
+    /// a record older than that and the request would move the record into the last 24 hours.
     /// </remarks>
     [HttpPost]
     [RemoteForm]
@@ -98,17 +117,31 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     public virtual async Task<ActionResult<TModel>> Create([FromBody] TCreateRequest request, CancellationToken ct = default)
     {
         var model = MapCreateToModel(request);
+        var once = request is IRepeatableCreateRequest { RecordId: not null } repeatable ? repeatable : null;
+        TModel? repeated = null;
+        if (once is not null)
+        {
+            model.Id = once.RecordId!.Value;
+            repeated = once.IsRepeat ? await Repository.GetByIdAsync(model.Id, ct) : null;
+            model.CorrelationId ??= repeated?.CorrelationId;
+        }
+        await MintGroupsAsync([model], ct);
 
-        if (TimestampRule.IsMissing(model.Timestamp))
-            return this.TimestampRequiredProblem();
-
+        if (FutureDatedProblem([model]) is { } futureDated)
+            return futureDated;
         if (await OnBeforeCreateAsync(model, request, ct) is { } result)
             return result;
 
         var footprint = TenantCacheWriteFootprint.Of(HttpContext);
         await RecordUpsertTargetsAsync(footprint, [model], ct);
-        var created = await Repository.CreateAsync(model, WriteOrigin.Live, ct);
+        if (repeated is not null)
+            footprint?.Add(repeated.Timestamp);
+        var created = once is null
+            ? await CreateRecordAsync(model, ct)
+            : await ((IRepeatableCreateRepository<TModel>)Repository).CreateOnceAsync(model, once.IsRepeat, WriteOrigin.Live, ct);
         footprint?.Add(created.Timestamp);
+        if (repeated is not null && repeated.CorrelationId != created.CorrelationId)
+            HttpContext?.RequestServices?.GetService<IV4TreatmentWrites>()?.Regrouped(created, repeated.CorrelationId);
         created = await OnAfterCreateAsync(created, ct);
         return CreatedAtAction(nameof(GetById), new { id = created.Id }, created);
     }
@@ -131,6 +164,9 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     /// type — calibrations, meter readings and bolus calculations — inserts, as does any item not
     /// carrying both halves of the pair.
     ///
+    /// A credential limited to the last 24 hours cannot move an older record into them: such an
+    /// item is left out, and a request that writes nothing because of it is refused with `409 Conflict`.
+    ///
     /// The payload is validated as a whole — an empty body, more than the cap, an item with an unset
     /// `timestamp`, an item supplying `syncIdentifier` without `dataSource`, or an item any registered
     /// validator rejects, all fail the request with `400 Bad Request` before anything is persisted.
@@ -142,23 +178,29 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     [ProducesResponseType(StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
     public virtual async Task<ActionResult<TModel[]>> CreateBulk(
         [FromBody] IReadOnlyList<TCreateRequest> requests, CancellationToken ct = default)
     {
         var naming = BulkNaming;
         if (await this.ValidateBulkAsync(requests, naming.Subject, naming.Plural, ct) is { } invalid)
             return invalid;
+        if (requests.Any(r => r is IRepeatableCreateRequest { RecordId: not null }))
+            return this.BadRequestProblem("An item of a bulk create cannot have a recordId. Use dataSource and syncIdentifier.");
 
         var models = new List<TModel>(requests.Count);
         foreach (var request in requests)
             models.Add(MapCreateToModel(request));
+        await MintGroupsAsync(models, ct);
 
+        if (FutureDatedProblem(models, bulk: true) is { } futureDated)
+            return futureDated;
         if (await OnBeforeBulkCreateAsync(models, requests, ct) is { } error)
             return error;
 
         var footprint = TenantCacheWriteFootprint.Of(HttpContext);
         await RecordUpsertTargetsAsync(footprint, models, ct);
-        var written = (await Repository.BulkCreateAsync(models, WriteOrigin.Live, ct)).ToArray();
+        var written = await WriteBulkAsync(requests, models, ct);
         footprint?.AddRange(written.Select(w => w.Timestamp));
         var returned = await OnAfterBulkCreateAsync(written, ct);
         await EnrichCommittedAsync(returned, ct);
@@ -174,8 +216,6 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     /// <param name="ct">Cancellation token.</param>
     /// <remarks>
     /// Returns `404 Not Found` if no record with the given <paramref name="id"/> exists.
-    ///
-    /// `Timestamp` must be set on the mapped model; requests that resolve to a default timestamp are rejected with `400 Bad Request`.
     /// </remarks>
     [HttpPut("{id:guid}")]
     [RemoteForm]
@@ -184,6 +224,7 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
     public virtual async Task<ActionResult<TModel>> Update(Guid id, [FromBody] TUpdateRequest request, CancellationToken ct = default)
     {
         var existing = await Repository.GetByIdAsync(id, ct);
@@ -192,15 +233,16 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
 
         var model = MapUpdateToModel(id, request, existing);
 
-        if (TimestampRule.IsMissing(model.Timestamp))
-            return this.TimestampRequiredProblem();
-
+        if (FutureDatedProblem([model]) is { } futureDated)
+            return futureDated;
         if (await OnBeforeUpdateAsync(model, request, existing, ct) is { } result)
             return result;
 
         try
         {
-            var updated = await Repository.UpdateAsync(id, model, WriteOrigin.Live, ct);
+            var updated = await UpdateRecordAsync(existing, model, ct);
+            if (existing.CorrelationId != updated.CorrelationId)
+                HttpContext?.RequestServices?.GetService<IV4TreatmentWrites>()?.Regrouped(updated, existing.CorrelationId);
             TenantCacheWriteFootprint.Of(HttpContext)?.AddRange([existing.Timestamp, updated.Timestamp]);
             await EnrichCommittedAsync([updated], ct);
             return Ok(updated);
@@ -225,7 +267,11 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     {
         try
         {
-            await Repository.DeleteAsync(id, WriteOrigin.Live, ct);
+            await this.AnnouncingRowsAsync(typeof(TModel), [id], async () =>
+            {
+                await DeleteRecordAsync(id, ct);
+                return true;
+            }, ct);
             return NoContent();
         }
         catch (KeyNotFoundException)
@@ -233,6 +279,27 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
             return NotFound();
         }
     }
+
+    /// <summary>
+    /// Creates the record, or updates the one its sync key names. Override where the write reaches further than the repository.
+    /// </summary>
+    protected virtual Task<TModel> CreateRecordAsync(TModel model, CancellationToken ct) =>
+        Repository.CreateAsync(model, WriteOrigin.Live, ct);
+
+    /// <summary>
+    /// Writes <paramref name="model"/> onto <paramref name="existing"/>. Override where the write reaches further than the
+    /// repository.
+    /// </summary>
+    /// <exception cref="KeyNotFoundException">No live record has the id.</exception>
+    protected virtual Task<TModel> UpdateRecordAsync(TModel existing, TModel model, CancellationToken ct) =>
+        Repository.UpdateAsync(existing.Id, model, WriteOrigin.Live, ct);
+
+    /// <summary>
+    /// Deletes the record. Override where the delete reaches further than the repository.
+    /// </summary>
+    /// <exception cref="KeyNotFoundException">No live record has the id.</exception>
+    protected virtual Task DeleteRecordAsync(Guid id, CancellationToken ct) =>
+        Repository.DeleteAsync(id, WriteOrigin.Live, ct);
 
     /// <summary>
     /// Lists soft-deleted records available for restoration, ordered by deletion date (newest
@@ -249,7 +316,6 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     /// satisfies the class-level category read gate.
     /// </remarks>
     [HttpGet("deleted")]
-    [RemoteQuery]
     [RequireDeclaredWriteScope]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
@@ -281,7 +347,6 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     /// never replaces it.
     /// </remarks>
     [HttpPost("{id:guid}/restore")]
-    [RemoteCommand]
     [RequireDeclaredWriteScope]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
@@ -291,7 +356,8 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     {
         try
         {
-            var restored = await Repository.RestoreAsync(id, WriteOrigin.Live, ct);
+            var restored = await this.AnnouncingRowsAsync(
+                typeof(TModel), [id], () => Repository.RestoreAsync(id, WriteOrigin.Live, ct), ct);
             TenantCacheWriteFootprint.Of(HttpContext)?.Add(restored.Timestamp);
             await OnAfterRestoreAsync(restored, ct);
             await EnrichCommittedAsync([restored], ct);
@@ -328,8 +394,11 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     public virtual async Task<ActionResult<BulkRestoreResult<TModel>>> BulkRestore(
         [FromBody] Guid[] ids, CancellationToken ct = default)
     {
-        var result = await Repository.BulkRestoreAsync(ids, WriteOrigin.Live, ct);
+        var result = await this.AnnouncingRowsAsync(
+            typeof(TModel), ids, () => Repository.BulkRestoreAsync(ids, WriteOrigin.Live, ct), ct);
         TenantCacheWriteFootprint.Of(HttpContext)?.AddRange(result.Restored.Select(r => r.Timestamp));
+        foreach (var restored in result.Restored)
+            await OnAfterRestoreAsync(restored, ct);
         await EnrichCommittedAsync([.. result.Restored], ct);
         return Ok(result);
     }
@@ -342,6 +411,43 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     /// <param name="ct">Cancellation token. A cancellation of the request is not swallowed.</param>
     protected Task EnrichCommittedAsync(IReadOnlyCollection<TModel> records, CancellationToken ct)
         => CommittedWriteEnrichment.RunAsync(this, records, () => OnBeforeReturnAsync(records, ct), ct);
+
+    /// <summary>
+    /// A 400 when a record is dated past the margin of <see cref="FutureDatedClock"/>, naming the first
+    /// such item of a bulk payload. A V4 write is refused whole, as for any item that fails validation.
+    /// </summary>
+    private ObjectResult? FutureDatedProblem(IReadOnlyList<TModel> models, bool bulk = false)
+    {
+        if (FutureDatedClock?.GetUtcNow().UtcDateTime is not { } now)
+            return null;
+
+        for (var i = 0; i < models.Count; i++)
+        {
+            if (FutureDatedReadings.IsRefused(models[i].Timestamp, now))
+                return this.BadRequestProblem(bulk
+                    ? $"{BulkNaming.Subject} at index {i} is invalid: Timestamp: {FutureDatedReadings.Message}"
+                    : FutureDatedReadings.Message);
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Gives each of <paramref name="models"/> that names no group one of its own (<see cref="MintsGroup"/>). A record
+    /// sent again by its sync key stays without one: it says nothing of its group, so the stored row keeps the one it
+    /// is in, with what a person added to it.
+    /// </summary>
+    private async Task MintGroupsAsync(IReadOnlyCollection<TModel> models, CancellationToken ct)
+    {
+        if (!MintsGroup || models.Where(m => m.CorrelationId is null).ToList() is not { Count: > 0 } unnamed)
+            return;
+
+        var stored = Repository is ISyncKeyedRepository<TModel> keyed
+            ? (await keyed.OfStoredGroupsAsync(unnamed, ct)).ToHashSet(ReferenceEqualityComparer.Instance)
+            : [];
+        foreach (var model in unnamed.Where(m => !stored.Contains(m)))
+            model.CorrelationId = Guid.CreateVersion7();
+    }
 
     /// <summary>
     /// Records in <paramref name="footprint"/> the stored timestamps of the rows a create of
@@ -414,6 +520,28 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
         => Task.FromResult<ObjectResult?>(null);
 
     /// <summary>
+    /// Persists a validated, mapped bulk payload. The default writes every model in one
+    /// <see cref="IBulkCreateRepository{TRecord}.BulkCreateAsync"/>. Override where the items must be
+    /// written in an order of their own, or where an item is not a create.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="CreateBulk"/> has already validated the payload and run <see cref="OnBeforeBulkCreateAsync"/>,
+    /// and goes on to record the write footprint, run <see cref="OnAfterBulkCreateAsync"/> and enrich the
+    /// result, so an override owns only the write.
+    /// </remarks>
+    /// <param name="requests">The inbound requests, positionally aligned with <paramref name="models"/>.</param>
+    /// <param name="models">The mapped records, one per request, whatever the request asks for.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>
+    /// Every record the write persisted or changed. Each one, created or changed, then runs
+    /// <see cref="OnAfterCreateAsync"/> through <see cref="OnAfterBulkCreateAsync"/>.
+    /// </returns>
+    protected virtual async Task<TModel[]> WriteBulkAsync(
+        IReadOnlyList<TCreateRequest> requests, IReadOnlyList<TModel> models, CancellationToken ct)
+        => [.. await StoreRefusal.LeaveOutClampRefusalsAsync(
+            models, async batch => await Repository.BulkCreateAsync(batch, WriteOrigin.Live, ct))];
+
+    /// <summary>
     /// Hook called after a bulk create. Runs <see cref="OnAfterCreateAsync"/> once per written record,
     /// so a per-record side effect fires exactly as often as it would through <see cref="Create"/>.
     /// Override where the effect is batch-wide rather than per-record.
@@ -436,4 +564,15 @@ public abstract class V4CrudControllerBase<TModel, TCreateRequest, TUpdateReques
     /// <param name="restored">The restored record.</param>
     /// <param name="ct">Cancellation token.</param>
     protected virtual Task OnAfterRestoreAsync(TModel restored, CancellationToken ct) => Task.CompletedTask;
+
+    /// <summary>
+    /// The refusal a delete by sync identifier answers when either half of the pair is empty,
+    /// or null when both are present.
+    /// </summary>
+    /// <param name="dataSource">The uploader's data source.</param>
+    /// <param name="syncIdentifier">The record's id within that source.</param>
+    protected ActionResult? SyncIdentifierRefusal(string? dataSource, string? syncIdentifier) =>
+        string.IsNullOrEmpty(dataSource) || string.IsNullOrEmpty(syncIdentifier)
+            ? this.BadRequestProblem("dataSource and syncIdentifier are required")
+            : null;
 }

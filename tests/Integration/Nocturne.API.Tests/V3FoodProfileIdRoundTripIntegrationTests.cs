@@ -13,12 +13,13 @@ namespace Nocturne.API.Tests.Integration;
 /// A v3 food or profile is read, replaced and deleted by the <c>identifier</c> v3 lists it under, and
 /// by the raw <c>_id</c> v3 served before it was coerced, and each reaches the one stored record.
 /// </summary>
-[Collection(ApiIntegrationShards.One)]
+[Collection(ApiIntegrationShards.Five)]
 [Trait("Category", "Integration")]
 public class V3FoodProfileIdRoundTripIntegrationTests : ApiIntegrationTestBase
 {
-    private const string LegacyId = "5f8d0c1e8a7b4c3d9e5f0001";
-    private const string UppercaseLegacyId = "5F8D0C1E8A7B4C3D9E5F0002";
+    // Fresh per case: an erased document's block holds its ids in the shared database.
+    private readonly string LegacyId = Guid.NewGuid().ToString("N")[..24];
+    private readonly string UppercaseLegacyId = Guid.NewGuid().ToString("N")[..24].ToUpperInvariant();
 
     public V3FoodProfileIdRoundTripIntegrationTests(ApiIntegrationTestFixture fixture, ITestOutputHelper output)
         : base(fixture, output) { }
@@ -32,9 +33,7 @@ public class V3FoodProfileIdRoundTripIntegrationTests : ApiIntegrationTestBase
     private static async Task<JsonElement> ResultAsync(HttpResponseMessage response)
     {
         var body = await response.Content.ReadFromJsonAsync<JsonElement>();
-        return body.ValueKind == JsonValueKind.Object && body.TryGetProperty("result", out var result)
-            ? result
-            : body;
+        return body.GetProperty("result");
     }
 
     private static async Task<JsonElement[]> ListAsync(HttpClient client, string collection)
@@ -49,6 +48,16 @@ public class V3FoodProfileIdRoundTripIntegrationTests : ApiIntegrationTestBase
         var body = await response.Content.ReadAsStringAsync();
         response.StatusCode.Should().Be(HttpStatusCode.OK, body);
         body.Should().Be("{\"status\":200}");
+    }
+
+    private static async Task AssertReplacedAsync(HttpResponseMessage response)
+    {
+        var body = await response.Content.ReadAsStringAsync();
+        response.StatusCode.Should().Be(HttpStatusCode.OK, body);
+        var answer = JsonDocument.Parse(body).RootElement;
+        answer.EnumerateObject().Select(p => p.Name).Should().BeEquivalentTo(["status", "lastModified"]);
+        answer.GetProperty("status").GetInt32().Should().Be(200);
+        answer.GetProperty("lastModified").GetInt64().Should().BeGreaterThan(0);
     }
 
     private static string AddressOf(JsonElement listed, string storedId, Address address) =>
@@ -97,14 +106,18 @@ public class V3FoodProfileIdRoundTripIntegrationTests : ApiIntegrationTestBase
         (await ResultAsync(read)).GetProperty("identifier").GetString().Should().Be(identifier);
 
         var put = await client.PutAsJsonAsync(
-            $"/api/v3/food/{id}", new { date = Now, type = "food", name = "Apple", carbs = 25 });
-        put.StatusCode.Should().Be(HttpStatusCode.OK);
+            $"/api/v3/food/{id}",
+            new { date = listed.TryGetProperty("date", out var date) ? date.GetInt64() : Now, type = "food", name = "Apple", carbs = 25 });
+        await AssertReplacedAsync(put);
         var replaced = (await ListAsync(client, "food")).Should().ContainSingle().Subject;
         replaced.GetProperty("identifier").GetString().Should().Be(identifier);
         replaced.GetProperty("carbs").GetDouble().Should().Be(25);
 
         await AssertDeletedAsync(await client.DeleteAsync($"/api/v3/food/{id}"));
         (await ListAsync(client, "food")).Should().BeEmpty();
+        (await client.GetAsync($"/api/v3/food/{identifier}")).StatusCode.Should().Be(HttpStatusCode.Gone);
+
+        (await client.DeleteAsync($"/api/v3/food/{id}?permanent=true")).StatusCode.Should().Be(HttpStatusCode.OK);
         (await client.GetAsync($"/api/v3/food/{identifier}")).StatusCode.Should().Be(HttpStatusCode.NotFound);
     }
 
@@ -168,8 +181,17 @@ public class V3FoodProfileIdRoundTripIntegrationTests : ApiIntegrationTestBase
                     .StatusCode.Should().Be(HttpStatusCode.Created);
                 break;
             case Seed.V3Created:
-                (await client.PostAsJsonAsync("/api/v3/profile", ProfileDocument(StoreName, 3)))
-                    .StatusCode.Should().Be(HttpStatusCode.Created);
+                // v3 derives the identifier from the moment and the name, and an earlier case's
+                // erasure holds the identifier of its own moment in the shared database.
+                var created = new
+                {
+                    created_at = DateTimeOffset.UtcNow.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
+                    date = Now,
+                    defaultProfile = StoreName,
+                    startDate = DateTimeOffset.UtcNow.AddHours(-1).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
+                    store = new Dictionary<string, object> { [StoreName] = StoreData(3) },
+                };
+                (await client.PostAsJsonAsync("/api/v3/profile", created)).StatusCode.Should().Be(HttpStatusCode.Created);
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(seed));
@@ -195,23 +217,54 @@ public class V3FoodProfileIdRoundTripIntegrationTests : ApiIntegrationTestBase
         read.StatusCode.Should().Be(HttpStatusCode.OK);
         (await ResultAsync(read)).GetProperty("identifier").GetString().Should().Be(identifier);
 
-        var put = await client.PutAsJsonAsync($"/api/v3/profile/{id}", ProfileDocument(StoreName, 6));
-        put.StatusCode.Should().Be(HttpStatusCode.OK);
+        var replacement = JsonSerializer.SerializeToNode(ProfileDocument(StoreName, 6))!.AsObject();
+        replacement.Remove("date");
+        if (listed.TryGetProperty("date", out var date))
+            replacement["date"] = date.GetInt64();
+        var put = await client.PutAsJsonAsync($"/api/v3/profile/{id}", replacement);
+        await AssertReplacedAsync(put);
         var replaced = (await ListAsync(client, "profile")).Should().ContainSingle().Subject;
         replaced.GetProperty("identifier").GetString().Should().Be(identifier);
         replaced.GetProperty("store").GetProperty(StoreName).GetProperty("dia").GetDouble().Should().Be(6);
 
         await AssertDeletedAsync(await client.DeleteAsync($"/api/v3/profile/{id}"));
         (await ListAsync(client, "profile")).Should().BeEmpty();
+        (await client.GetAsync($"/api/v3/profile/{identifier}")).StatusCode.Should().Be(HttpStatusCode.Gone);
+
+        (await client.DeleteAsync($"/api/v3/profile/{id}?permanent=true")).StatusCode.Should().Be(HttpStatusCode.OK);
         (await client.GetAsync($"/api/v3/profile/{identifier}")).StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
+    [Fact]
+    public async Task Profile_PostedTwiceWithoutAnIdentifier_IsOneDocument()
+    {
+        var client = CreateAuthenticatedClient();
+        var body = new
+        {
+            created_at = DateTimeOffset.UtcNow.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
+            defaultProfile = StoreName,
+            startDate = DateTimeOffset.UtcNow.AddHours(-1).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
+            store = new Dictionary<string, object> { [StoreName] = StoreData(3) },
+        };
+
+        var first = await client.PostAsJsonAsync("/api/v3/profile", body);
+        var second = await client.PostAsJsonAsync("/api/v3/profile", body);
+
+        first.StatusCode.Should().Be(HttpStatusCode.Created, await first.Content.ReadAsStringAsync());
+        second.IsSuccessStatusCode.Should().BeTrue(await second.Content.ReadAsStringAsync());
+        var identifier = (await first.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("identifier").GetString();
+        (await second.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("identifier").GetString()
+            .Should().Be(identifier);
+        (await ListAsync(client, "profile")).Should().ContainSingle()
+            .Which.GetProperty("identifier").GetString().Should().Be(identifier);
     }
 
     public static TheoryData<Seed, Address> Cases()
     {
         var data = new TheoryData<Seed, Address>();
         foreach (var seed in Enum.GetValues<Seed>())
-        foreach (var address in Enum.GetValues<Address>())
-            data.Add(seed, address);
+            foreach (var address in Enum.GetValues<Address>())
+                data.Add(seed, address);
         return data;
     }
 
@@ -219,8 +272,8 @@ public class V3FoodProfileIdRoundTripIntegrationTests : ApiIntegrationTestBase
     {
         var data = new TheoryData<Seed, Address>();
         foreach (var seed in new[] { Seed.LegacyId, Seed.UuidKeyed, Seed.V3Created })
-        foreach (var address in Enum.GetValues<Address>())
-            data.Add(seed, address);
+            foreach (var address in Enum.GetValues<Address>())
+                data.Add(seed, address);
         return data;
     }
 }

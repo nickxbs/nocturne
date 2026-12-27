@@ -1,3 +1,6 @@
+using System.ComponentModel;
+using System.ComponentModel.DataAnnotations;
+using System.Text.Json.Serialization;
 using Nocturne.Core.Contracts.Analytics;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Authorization;
@@ -6,21 +9,34 @@ using static Nocturne.API.Reports.Datasets.LoopAnalysisDatasetRun;
 
 namespace Nocturne.API.Reports.Datasets;
 
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+internal sealed record DailyProfileParameters : LoopAnalysisDatasetParameters
+{
+    public const string Name = "daily_profile";
+
+    [Description("Only these local weekdays. Optional; every day when missing.")]
+    [DisplayName("Weekdays")]
+    [Length(1, 7)]
+    public IReadOnlyList<ReportWeekday>? DayOfWeek { get; init; }
+
+    [JsonIgnore]
+    public override IReadOnlyList<ReportWeekday>? Weekdays => DayOfWeek;
+
+    [Description("Only the days that had something, or every other day. Optional; every day when missing.")]
+    public ReportDayFilter? Days { get; init; }
+}
+
 /// <summary>
 /// The Daily profile page (<c>GET /api/v4/loop-analysis/daily-profile</c>) as a dataset: one row
 /// per local five-minute slot of the day, every series as the page computes and narrows it.
 /// </summary>
-internal sealed class DailyProfileDataset : IReportDataset
+internal sealed class DailyProfileDataset : ReportDataset<DailyProfileParameters>
 {
-    public string Name => DailyProfileParameters.Name;
+    public override string Label => "Daily profile";
 
-    public string Label => "Daily profile";
+    public override string Description => "Glucose percentiles for each five minutes of the day, with basal, insulin on board and carbs on board.";
 
-    public string Description => "Glucose percentiles for each five minutes of the day, with basal, insulin on board and carbs on board.";
-
-    public Type ParametersType => typeof(DailyProfileParameters);
-
-    public string RequiredScope => Scope.GlucoseRead;
+    public override string RequiredScope => Scope.GlucoseRead;
 
     private static readonly Dictionary<string, LoopAnalysisSeries> FieldSeries = new()
     {
@@ -39,15 +55,15 @@ internal sealed class DailyProfileDataset : IReportDataset
         ["targetHigh"] = LoopAnalysisSeries.Target,
     };
 
-    public IReadOnlyList<ReportField> Fields { get; } =
+    public override IReadOnlyList<ReportField> Fields { get; } =
     [
         new("minuteOfDay", "Time of day", ReportFieldKind.TimeOfDay, "min", "Start of the slot, minutes after local midnight."),
-        new("glucoseP10", "Glucose P10", ReportFieldKind.Number, ReportField.GlucoseUnit, "10th percentile of the slot's readings, pooled across days.", Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
-        new("glucoseP25", "Glucose P25", ReportFieldKind.Number, ReportField.GlucoseUnit, "25th percentile of the slot's readings.", Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
-        new("glucoseP50", "Glucose median", ReportFieldKind.Number, ReportField.GlucoseUnit, "Median of the slot's readings.",
+        new("glucoseP10", "Glucose P10", ReportFieldKind.Number, ReportField.GlucoseUnit, "10th percentile of the slot's readings, pooled across days.", WordField: ReportField.SensorRangeWordOf("glucoseP10"), Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
+        new("glucoseP25", "Glucose P25", ReportFieldKind.Number, ReportField.GlucoseUnit, "25th percentile of the slot's readings.", WordField: ReportField.SensorRangeWordOf("glucoseP25"), Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
+        new("glucoseP50", "Glucose median", ReportFieldKind.Number, ReportField.GlucoseUnit, "Median of the slot's readings.", WordField: ReportField.SensorRangeWordOf("glucoseP50"),
             Color: ChartColor.GlucoseInRange, GlucoseScale: true, Aggregate: ReportAggregate.Mean),
-        new("glucoseP75", "Glucose P75", ReportFieldKind.Number, ReportField.GlucoseUnit, "75th percentile of the slot's readings.", Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
-        new("glucoseP90", "Glucose P90", ReportFieldKind.Number, ReportField.GlucoseUnit, "90th percentile of the slot's readings.", Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
+        new("glucoseP75", "Glucose P75", ReportFieldKind.Number, ReportField.GlucoseUnit, "75th percentile of the slot's readings.", WordField: ReportField.SensorRangeWordOf("glucoseP75"), Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
+        new("glucoseP90", "Glucose P90", ReportFieldKind.Number, ReportField.GlucoseUnit, "90th percentile of the slot's readings.", WordField: ReportField.SensorRangeWordOf("glucoseP90"), Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
         new("readings", "Readings", ReportFieldKind.Number, null, "Readings in the slot across the range.", Aggregate: ReportAggregate.Sum),
         new("scheduledBasal", "Scheduled basal", ReportFieldKind.Number, "U/h", "Median scheduled basal, including any override's scale.",
             Scope.TherapyRead, ChartColor.InsulinScheduledBasal, Aggregate: ReportAggregate.Mean, Setting: ReportSetting.Profile),
@@ -65,7 +81,7 @@ internal sealed class DailyProfileDataset : IReportDataset
             "One sentence that states the slot's glucose figures; the chart shows it for the slot under the pointer.", Companion: true),
     ];
 
-    public ReportLayerBindings? DefaultBindings(ReportMark mark) => mark switch
+    public override ReportLayerBindings? DefaultBindings(ReportMark mark) => mark switch
     {
         ReportMark.Band => new ReportLayerBindings
         {
@@ -77,19 +93,18 @@ internal sealed class DailyProfileDataset : IReportDataset
         _ => null,
     };
 
-    public IReadOnlyList<ReportPanelKind> PanelKinds { get; } = [ReportPanelKind.Table];
+    public override IReadOnlyList<ReportPanelKind> PanelKinds { get; } = [ReportPanelKind.Table];
 
-    public IReadOnlyList<ReportMark> Marks { get; } = [ReportMark.Band, ReportMark.Line, ReportMark.Area];
+    public override IReadOnlyList<ReportMark> Marks { get; } = [ReportMark.Band, ReportMark.Line, ReportMark.Area];
 
-    public TimeSpan DefaultRange => TimeSpan.FromDays(14);
+    public override TimeSpan DefaultRange => TimeSpan.FromDays(14);
 
-    public TimeSpan MaxRange => LoopAnalysisDatasetRun.MaxRange;
+    public override TimeSpan MaxRange => LoopAnalysisDatasetRun.MaxRange;
 
-    public int PointBudget => 288;
+    public override int PointBudget => 288;
 
-    public IEnumerable<(string Field, string Message)> Validate(ReportDatasetParameters parameters)
+    public override IEnumerable<(string Field, string Message)> Validate(DailyProfileParameters p)
     {
-        var p = (DailyProfileParameters)parameters;
         if (p.ProfileName is { Length: > LoopAnalysisDatasetParameters.MaxProfileNameLength })
             yield return ("profileName", $"Use {LoopAnalysisDatasetParameters.MaxProfileNameLength} characters or fewer.");
         if (p.DayOfWeek is { } days && days.Distinct().Count() != days.Count)
@@ -98,54 +113,60 @@ internal sealed class DailyProfileDataset : IReportDataset
             yield return error;
     }
 
-    public async Task<ReportDatasetOutput> RunAsync(ReportDatasetRequest request, CancellationToken cancellationToken)
+    public override async Task<ReportDatasetOutput> RunAsync(DailyProfileParameters parameters, ReportDatasetRequest request, CancellationToken cancellationToken)
     {
-        var parameters = (DailyProfileParameters)request.Parameters;
         var dayFilter = parameters.Days;
         if (dayFilter is { NeedsTreatments: true } && !request.HasScope(Scope.TreatmentsRead))
             return DayFilterWithheld("Daily profile", dayFilter);
         var resolved = await ResolveAsync(request, parameters, null, cancellationToken);
         var service = request.Services.GetRequiredService<ILoopAnalysisService>();
-        var report = resolved.Filter is { } filter && resolved.Zone is { } zone
-            ? dayFilter is null
-                ? await service.GetDailyProfileAsync(filter, zone, cancellationToken)
-                : await service.GetDailyProfileForDaysAsync(filter, zone, dayFilter.ToCondition(), cancellationToken)
-            : new DailyProfileResponse();
+        var report = await CallServiceAsync(
+            request,
+            resolved,
+            (filter, zone) => dayFilter is null
+                ? service.GetDailyProfileAsync(filter, zone, cancellationToken)
+                : service.GetDailyProfileForDaysAsync(filter, zone, dayFilter.ToCondition(), cancellationToken),
+            () => new DailyProfileResponse());
         report = Serve(resolved, report, request);
 
         var useMmol = request.UseMmol;
-        var rows = report.Primary.Slots.Select(s => (IReadOnlyDictionary<string, object?>)new Dictionary<string, object?>
+        var rows = report.Primary.Slots.Select(s =>
         {
-            ["minuteOfDay"] = s.MinuteOfDay,
-            ["glucoseP10"] = Glucose(s.Glucose?.P10, useMmol),
-            ["glucoseP25"] = Glucose(s.Glucose?.P25, useMmol),
-            ["glucoseP50"] = Glucose(s.Glucose?.P50, useMmol),
-            ["glucoseP75"] = Glucose(s.Glucose?.P75, useMmol),
-            ["glucoseP90"] = Glucose(s.Glucose?.P90, useMmol),
-            ["readings"] = s.Glucose?.N ?? 0,
-            ["scheduledBasal"] = Round(s.ScheduledBasal?.P50, 3),
-            ["deliveredBasal"] = Round(s.DeliveredBasal?.P50, 3),
-            ["netLoopCorrection"] = Round(s.NetLoopCorrection?.Mean, 3),
-            ["iob"] = Round(s.Iob?.P50),
-            ["cob"] = Round(s.Cob?.P50, 1),
-            ["targetLow"] = Glucose(s.TargetLow, useMmol),
-            ["targetHigh"] = Glucose(s.TargetHigh, useMmol),
-            [ReportField.SentenceField] = $"At {Clock(s.MinuteOfDay)}: {EventResponseDataset.GlucoseSpread(s.Glucose, s.Glucose?.N ?? 0, "reading", useMmol)}",
+            var row = new Dictionary<string, object?>
+            {
+                ["minuteOfDay"] = s.MinuteOfDay,
+                ["glucoseP10"] = Glucose(s.Glucose?.P10, useMmol),
+                ["glucoseP25"] = Glucose(s.Glucose?.P25, useMmol),
+                ["glucoseP50"] = Glucose(s.Glucose?.P50, useMmol),
+                ["glucoseP75"] = Glucose(s.Glucose?.P75, useMmol),
+                ["glucoseP90"] = Glucose(s.Glucose?.P90, useMmol),
+                ["readings"] = s.Glucose?.N ?? 0,
+                ["scheduledBasal"] = Round(s.ScheduledBasal?.P50, 3),
+                ["deliveredBasal"] = Round(s.DeliveredBasal?.P50, 3),
+                ["netLoopCorrection"] = Round(s.NetLoopCorrection?.Mean, 3),
+                ["iob"] = Round(s.Iob?.P50),
+                ["cob"] = Round(s.Cob?.P50, 1),
+                ["targetLow"] = Glucose(s.TargetLow, useMmol),
+                ["targetHigh"] = Glucose(s.TargetHigh, useMmol),
+                [ReportField.SentenceField] = $"At {Clock(s.MinuteOfDay)}: {EventResponseDataset.GlucoseSpread(s.Glucose, s.Glucose?.N ?? 0, "reading", useMmol)}",
+            };
+            GlucoseSummary.PutPercentileWords(row, s.Glucose?.OutsideSensorRange);
+            return (IReadOnlyDictionary<string, object?>)row;
         }).ToList();
 
         var readings = report.Primary.Slots.Sum(s => s.Glucose?.N ?? 0);
         if (readings > 0)
-            request.ReadLog.Record("glucose", readings);
+            request.ReadLog.Record(ReportReadCategory.Glucose, readings);
         if (dayFilter is not null && report.Primary.DaySelection is not null)
-            request.ReadLog.Record(DayFilterCategory(dayFilter), 0);
+            RecordDayFilterRead(request.ReadLog, dayFilter, spans: 0, marks: 0);
         if (report.Primary.Days.Count > 0)
         {
             // Categories by the series served; their slot values are aggregates, so no count is given.
             bool Served(params LoopAnalysisSeries[] series) => series.Any(s => !report.WithheldSeries.Contains(s));
             if (Served(LoopAnalysisSeries.DeliveredBasal, LoopAnalysisSeries.NetLoopCorrection, LoopAnalysisSeries.Iob, LoopAnalysisSeries.Cob))
-                request.ReadLog.Record("treatments", 0);
+                request.ReadLog.Record(ReportReadCategory.Treatments, 0);
             if (Served(LoopAnalysisSeries.ScheduledBasal, LoopAnalysisSeries.Target))
-                request.ReadLog.Record("profiles", 0);
+                request.ReadLog.Record(ReportReadCategory.Profiles, 0);
         }
 
         return new ReportDatasetOutput
@@ -174,15 +195,29 @@ internal sealed class DailyProfileDataset : IReportDataset
         days is null ? null : fields.Where(f => f.IsNumber && !f.Companion).ToDictionary(f => f.Name, f => $"{f.Label}, {days.Words()}");
 
     /// <summary>
-    /// The read-audit category that decided which days a filter kept, whether or not it kept any: the spans for
-    /// exercise and illness, the carb records for carbs, the readings for lows.
+    /// The read-audit categories that decided which days a filter kept, whether or not it kept any: the
+    /// spans and the marked adjustments for exercise, the spans for illness, the carb records for carbs,
+    /// the readings and the data exclusions for lows.
     /// </summary>
-    internal static string DayFilterCategory(ReportDayFilter days) => days.Kind switch
+    internal static IReadOnlyList<string> DayFilterCategories(ReportDayFilter days) => days.Kind switch
     {
-        ReportDayKind.Exercise or ReportDayKind.Illness => "state_spans",
-        ReportDayKind.Carbs => "treatments",
-        _ => "glucose",
+        ReportDayKind.Exercise => [ReportReadCategory.Of(StateSpanCategory.Exercise), ReportReadCategory.ExerciseMarks],
+        ReportDayKind.Illness => [ReportReadCategory.Of(StateSpanCategory.Illness)],
+        ReportDayKind.Carbs => [ReportReadCategory.Treatments],
+        _ => [ReportReadCategory.Glucose, ReportReadCategory.Of(StateSpanCategory.DataExclusion)],
     };
+
+    /// <summary>Records <see cref="DayFilterCategories"/> with the spans and marks the filter read, which the other categories do not count.</summary>
+    internal static void RecordDayFilterRead(ReportReadLog log, ReportDayFilter days, int spans, int marks)
+    {
+        foreach (var category in DayFilterCategories(days))
+            log.Record(category, category switch
+            {
+                ReportReadCategory.StateSpans or ReportReadCategory.DataExclusions => spans,
+                ReportReadCategory.ExerciseMarks => marks,
+                _ => 0,
+            });
+    }
 
     /// <summary>The panel of a day filter the token cannot read: no data, never every day.</summary>
     internal static ReportDatasetOutput DayFilterWithheld(string what, ReportDayFilter days)
@@ -204,17 +239,22 @@ internal sealed class DailyProfileDataset : IReportDataset
             var highest = withGlucose.MaxBy(s => s.Glucose!.P50)!;
             var lowest = withGlucose.MinBy(s => s.Glucose!.P50)!;
             var widest = withGlucose.MaxBy(s => s.Glucose!.P90 - s.Glucose!.P10)!;
-            facts.Add(ReportFacts.Glucose("Highest median", highest.Glucose!.P50, useMmol, $"at {Clock(highest.MinuteOfDay)}").Of(GlucoseFields));
-            facts.Add(ReportFacts.Glucose("Lowest median", lowest.Glucose!.P50, useMmol, $"at {Clock(lowest.MinuteOfDay)}").Of(GlucoseFields));
-            facts.Add(new ReportFact("Widest P10 to P90",
-                $"{GlucoseSummary.Format(widest.Glucose!.P10, useMmol)}-{GlucoseSummary.Format(widest.Glucose!.P90, useMmol)}",
+            facts.Add(GlucoseSummary.Fact("Highest median", highest.Glucose!.P50, highest.Glucose.OutsideSensorRange?.P50, useMmol, $"at {Clock(highest.MinuteOfDay)}").Of(GlucoseFields));
+            facts.Add(GlucoseSummary.Fact("Lowest median", lowest.Glucose!.P50, lowest.Glucose.OutsideSensorRange?.P50, useMmol, $"at {Clock(lowest.MinuteOfDay)}").Of(GlucoseFields));
+            var sides = widest.Glucose!.OutsideSensorRange;
+            facts.Add(sides?.P10 is not null || sides?.P90 is not null
+                ? new ReportFact("Widest P10 to P90",
+                    GlucoseSummary.Between(widest.Glucose.P10, sides.P10, widest.Glucose.P90, sides.P90, useMmol),
+                    null, $"at {Clock(widest.MinuteOfDay)}", GlucoseFields)
+                : new ReportFact("Widest P10 to P90",
+                $"{ReportFacts.GlucoseNumber(widest.Glucose!.P10, useMmol)}-{ReportFacts.GlucoseNumber(widest.Glucose!.P90, useMmol)}",
                 ReportFacts.GlucoseUnit(useMmol), $"at {Clock(widest.MinuteOfDay)}", GlucoseFields));
         }
         if (range.Summary.Insulin is { } insulin)
-            facts.Add(new ReportFact("Insulin per day", Number(insulin.Total.P50, "0.#"), "U", $"median of {insulin.Total.N} days",
-                ["deliveredBasal|netLoopCorrection|iob"]));
+            facts.Add(ReportFacts.Figure("Insulin per day", insulin.Total.P50, "U", note: $"median of {insulin.Total.N} days")
+                .Of("deliveredBasal|netLoopCorrection|iob"));
         if (range.Summary.NetLoopCorrectionPerDay is { } perDay)
-            facts.Add(new ReportFact("Net loop correction", Number(perDay, "0.##"), "U/day", About: ["netLoopCorrection"]));
+            facts.Add(ReportFacts.Figure("Net loop correction", perDay, "U/day", "0.##").Of("netLoopCorrection"));
         return facts;
     }
 
@@ -223,7 +263,7 @@ internal sealed class DailyProfileDataset : IReportDataset
     private static readonly string[] GlucoseFields = ["glucoseP10|glucoseP25|glucoseP50|glucoseP75|glucoseP90"];
 
     /// <summary>The fields <see cref="SentenceOf"/> is about, as it chose its sentence.</summary>
-    public IReadOnlyList<string>? RowSentenceAbout => GlucoseFields;
+    public override IReadOnlyList<string>? RowSentenceAbout => GlucoseFields;
 
     internal static IReadOnlyList<string>? SentenceAboutOf(DailyProfileResponse report) =>
         !report.Primary.Slots.Any(s => s.Glucose is not null) ? null
@@ -250,17 +290,16 @@ internal sealed class DailyProfileDataset : IReportDataset
         var summary = range.Summary;
         lines.Add($"Days with data: {summary.DaysWithData}.");
 
-        var unit = useMmol ? "mmol/L" : "mg/dL";
-        string G(double mgdl) => Number(Glucose(mgdl, useMmol)!.Value, useMmol ? "0.0" : "0");
+        string Median(LoopAnalysisAggregate glucose) => GlucoseSummary.WithUnit(glucose.P50, glucose.OutsideSensorRange?.P50, useMmol);
         var withGlucose = range.Slots.Where(s => s.Glucose is not null).ToList();
         if (withGlucose.Count > 0)
         {
             var highest = withGlucose.MaxBy(s => s.Glucose!.P50)!;
             var lowest = withGlucose.MinBy(s => s.Glucose!.P50)!;
-            lines.Add($"Median glucose is highest at {Clock(highest.MinuteOfDay)} ({G(highest.Glucose!.P50)} {unit}) "
-                + $"and lowest at {Clock(lowest.MinuteOfDay)} ({G(lowest.Glucose!.P50)} {unit}).");
+            lines.Add($"Median glucose is highest at {Clock(highest.MinuteOfDay)} ({Median(highest.Glucose!)}) "
+                + $"and lowest at {Clock(lowest.MinuteOfDay)} ({Median(lowest.Glucose!)}).");
             var widest = withGlucose.MaxBy(s => s.Glucose!.P90 - s.Glucose!.P10)!;
-            lines.Add($"The spread from P10 to P90 is widest at {Clock(widest.MinuteOfDay)}: {G(widest.Glucose!.P10)} to {G(widest.Glucose!.P90)} {unit}.");
+            lines.Add($"The spread from P10 to P90 is widest at {Clock(widest.MinuteOfDay)}: {GlucoseSummary.Between(widest.Glucose!.P10, widest.Glucose.OutsideSensorRange?.P10, widest.Glucose.P90, widest.Glucose.OutsideSensorRange?.P90, useMmol)}.");
         }
         else
         {

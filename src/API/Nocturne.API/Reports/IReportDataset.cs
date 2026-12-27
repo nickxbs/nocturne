@@ -1,8 +1,12 @@
+using System.Runtime.Serialization;
 using System.Text.Json.Serialization;
 using Nocturne.API.Extensions;
+using Nocturne.API.Services.ChartData;
 using Nocturne.Core.Constants;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Authorization;
+using Nocturne.Core.Models.Identity;
+using Nocturne.Core.Models.V4;
 
 namespace Nocturne.API.Reports;
 
@@ -10,36 +14,36 @@ namespace Nocturne.API.Reports;
 [JsonConverter(typeof(JsonStringEnumConverter<ReportFieldKind>))]
 internal enum ReportFieldKind
 {
-    [JsonStringEnumMemberName("time")]
+    [EnumMember(Value = "time"), JsonStringEnumMemberName("time")]
     Time,
 
-    [JsonStringEnumMemberName("number")]
+    [EnumMember(Value = "number"), JsonStringEnumMemberName("number")]
     Number,
 
-    [JsonStringEnumMemberName("category")]
+    [EnumMember(Value = "category"), JsonStringEnumMemberName("category")]
     Category,
 
-    [JsonStringEnumMemberName("percent")]
+    [EnumMember(Value = "percent"), JsonStringEnumMemberName("percent")]
     Percent,
 
     /// <summary>Minutes from an event's anchor, negative before it.</summary>
-    [JsonStringEnumMemberName("offset")]
+    [EnumMember(Value = "offset"), JsonStringEnumMemberName("offset")]
     Offset,
 
     /// <summary>Minutes after local midnight.</summary>
-    [JsonStringEnumMemberName("time_of_day")]
+    [EnumMember(Value = "time_of_day"), JsonStringEnumMemberName("time_of_day")]
     TimeOfDay,
 
     /// <summary>A local calendar day: its midnight, Unix milliseconds.</summary>
-    [JsonStringEnumMemberName("day")]
+    [EnumMember(Value = "day"), JsonStringEnumMemberName("day")]
     Day,
 
     /// <summary>A value of a scatter's first source, along its horizontal axis.</summary>
-    [JsonStringEnumMemberName("value")]
+    [EnumMember(Value = "value"), JsonStringEnumMemberName("value")]
     Value,
 
     /// <summary>Minutes one source is shifted against another.</summary>
-    [JsonStringEnumMemberName("lag")]
+    [EnumMember(Value = "lag"), JsonStringEnumMemberName("lag")]
     Lag,
 }
 
@@ -48,22 +52,22 @@ internal enum ReportFieldKind
 internal enum ReportAggregate
 {
     /// <summary>Amounts given in the slot: a bolus, carbs, an injection.</summary>
-    [JsonStringEnumMemberName("sum")]
+    [EnumMember(Value = "sum"), JsonStringEnumMemberName("sum")]
     Sum,
 
     /// <summary>A value that holds until the next one: a basal rate, a reservoir, a battery. Carried into a slot with none.</summary>
-    [JsonStringEnumMemberName("last")]
+    [EnumMember(Value = "last"), JsonStringEnumMemberName("last")]
     Last,
 
     /// <summary>Samples of a level: glucose, insulin on board.</summary>
-    [JsonStringEnumMemberName("mean")]
+    [EnumMember(Value = "mean"), JsonStringEnumMemberName("mean")]
     Mean,
 
-    [JsonStringEnumMemberName("max")]
+    [EnumMember(Value = "max"), JsonStringEnumMemberName("max")]
     Max,
 
     /// <summary>The lowest value in the slot: a range's low edge.</summary>
-    [JsonStringEnumMemberName("min")]
+    [EnumMember(Value = "min"), JsonStringEnumMemberName("min")]
     Min,
 }
 
@@ -73,7 +77,9 @@ internal enum ReportAggregate
 /// <param name="Kind">What it holds.</param>
 /// <param name="Unit">
 /// Its unit as printed, null for none. <c>glucose</c> stands for the tenant's display unit until
-/// <see cref="ResolveUnit"/>, and so does a leading <c>glucose/</c> (<c>glucose/U</c> for an ISF).
+/// <see cref="ResolveUnit"/>, and so does a leading <c>glucose/</c> (<c>glucose/U</c> for an ISF);
+/// <c>a1c</c> stands for the caller's HbA1c unit, percent or mmol/mol, until a resolve that knows it: the validator
+/// does not, so a validated layer keeps the token and the run writes it out (<see cref="ReportA1c.Shown"/>).
 /// </param>
 /// <param name="Description">What it is.</param>
 /// <param name="Scope">The read scope it needs beyond the dataset's own, or null.</param>
@@ -81,6 +87,11 @@ internal enum ReportAggregate
 /// <param name="GlucoseScale">Drawn on the glucose scale and coloured by the glucose thresholds.</param>
 /// <param name="Marker">The dashboard glyph a markers layer draws at each value.</param>
 /// <param name="Step">The value holds until the next row, so a line of it is drawn as steps.</param>
+/// <param name="WordField">
+/// The key a row carries a word under when the word is shown in place of this field's number: LOW or HIGH for one that
+/// stands in for a reading past the sensor's range (<see cref="SensorRangeSide"/>). The runner sends it in the rows
+/// with the field. It is no field of its own.
+/// </param>
 /// <param name="Companion">
 /// Sent with every row of the panel, bound or not: a row's sentence, or the cohort and range a band
 /// row belongs to, which the view needs to colour and name what it draws.
@@ -88,6 +99,11 @@ internal enum ReportAggregate
 /// <param name="ColorField">
 /// The field each row carries its theme colour in, for a bar or a span of this category; the runner
 /// sends it with the field, so the colour is the data's, never the view's.
+/// </param>
+/// <param name="RunField">
+/// The <see cref="Companion"/> field that says <c>yes</c> in each row a run of this field's values starts at
+/// (<see cref="StartsRunField"/>), so a line of it breaks before the row. Only a chart layer that draws such a
+/// field is sent it.
 /// </param>
 /// <param name="Aggregate">How the field folds onto a panel's grid; null for a field that cannot be folded.</param>
 /// <param name="Setting">
@@ -106,11 +122,23 @@ internal sealed record ReportField(
     ReportMarkerKind? Marker = null,
     bool Step = false,
     string? ColorField = null,
+    string? WordField = null,
+    string? RunField = null,
     bool Companion = false,
     ReportAggregate? Aggregate = null,
     ReportSetting Setting = ReportSetting.None)
 {
     public const string GlucoseUnit = "glucose";
+
+    /// <summary>The unit of an HbA1c field: the caller's HbA1c unit (<see cref="ReportDatasetRequest.A1cMmolMol"/>).</summary>
+    public const string A1cUnit = "a1c";
+    public const string GlucoseRateUnit = GlucoseUnit + "/min";
+
+    /// <summary>The <see cref="WordField"/> of a glucose reading.</summary>
+    public const string SensorRangeWord = "sensorRange";
+
+    /// <summary>The <see cref="WordField"/> of <paramref name="field"/> in a row that holds several glucose figures.</summary>
+    public static string SensorRangeWordOf(string field) => field + "SensorRange";
 
     /// <summary>
     /// A row field holding one sentence the API wrote about the row; a <see cref="Companion"/> field.
@@ -120,11 +148,40 @@ internal sealed record ReportField(
     /// <summary>A row field that says, as <c>yes</c>, that the algorithm gave the row's bolus; a markers layer draws it outlined.</summary>
     public const string AutomaticField = "automatic";
 
+    /// <summary>A row field that says, as <c>yes</c>, that readings are missing before the row's one.</summary>
+    public const string StartsRunField = "startsRun";
+
     /// <summary>
     /// On a layer result: the texture the field is drawn with, because an earlier series on its track has its colour
     /// and its mark (<see cref="ReportSpecRunner.Texture"/>); null to draw it plain.
     /// </summary>
     public string? Texture { get; init; }
+
+    /// <summary>
+    /// On a result: the highest of the field's values that a chart's axis reaches to, where a higher one would flatten
+    /// the chart and is cut at the edge (<see cref="ReportDatasetOutput.AxisMaxima"/>). Null when every value sets the
+    /// axis.
+    /// </summary>
+    public double? AxisMax { get; init; }
+
+    /// <summary>
+    /// Whether a flag rule may judge the field, and how; null for a field that is not one number per person in the
+    /// dataset's stat tiles row. Set on the field in <see cref="IReportDataset.FieldsFor"/> of
+    /// <see cref="ReportPanelKind.StatTiles"/>, which is where the catalogue and the evaluator look for it.
+    /// </summary>
+    public ReportFlagFact? FlagFact { get; init; }
+
+    /// <summary>
+    /// A figures or table panel shows the field only when it names it: the field is not among the columns a panel gets
+    /// when it names none, nor among those the catalogue lists for a kind of panel.
+    /// </summary>
+    public bool OnRequest { get; init; }
+
+    /// <summary>
+    /// A row without the field says that its value is not known from there, so the last value before it is not held
+    /// past it. Without this, such a row says nothing about a <see cref="Step"/> field.
+    /// </summary>
+    public bool NullEnds { get; init; }
 
     public bool IsNumber => Kind is ReportFieldKind.Number or ReportFieldKind.Percent;
 
@@ -144,14 +201,121 @@ internal sealed record ReportField(
     /// <summary>Whether the field's values are glucose, or glucose per something, so written in the display unit.</summary>
     public bool InGlucoseUnit => Unit is not null && (Unit == GlucoseUnit || Unit.StartsWith(GlucoseUnit + "/", StringComparison.Ordinal));
 
-    public ReportField ResolveUnit(bool useMmol) =>
-        InGlucoseUnit ? this with { Unit = (useMmol ? "mmol/L" : "mg/dL") + Unit![GlucoseUnit.Length..] } : this;
+    /// <summary>What the field's values measure in glucose, read off the unit before <see cref="ResolveUnit"/> replaces it.</summary>
+    public FlagFactGlucose Glucose => Unit switch
+    {
+        GlucoseUnit => FlagFactGlucose.Level,
+        GlucoseRateUnit => FlagFactGlucose.RatePerMinute,
+        _ => FlagFactGlucose.None,
+    };
+
+    public ReportField ResolveUnit(bool useMmol, bool? a1cMmolMol = null) =>
+        InGlucoseUnit ? this with { Unit = (useMmol ? "mmol/L" : "mg/dL") + Unit![GlucoseUnit.Length..] }
+        : Unit == A1cUnit && a1cMmolMol is { } mmolMol ? this with { Unit = ReportA1c.Unit(mmolMol) }
+        : this;
 }
+
+/// <summary>How fresh a flag fact is read: over a range and kept for a while, or as it is now on every read.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<ReportFlagFactKind>))]
+internal enum ReportFlagFactKind
+{
+    /// <summary>A figure over the last N days, kept per person, fact and range for up to fifteen minutes.</summary>
+    [EnumMember(Value = "period"), JsonStringEnumMemberName("period")]
+    Period,
+
+    /// <summary>A value as it is now, read on every judgement; it takes no range.</summary>
+    [EnumMember(Value = "live"), JsonStringEnumMemberName("live")]
+    Live,
+}
+
+/// <summary>The glucose band a time figure is the share of the time of.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<FlagFactBandKind>))]
+public enum FlagFactBandKind
+{
+    /// <summary>Below the very low limit.</summary>
+    [EnumMember(Value = "veryLow"), JsonStringEnumMemberName("veryLow")]
+    VeryLow,
+
+    /// <summary>Below the target range, very low included.</summary>
+    [EnumMember(Value = "below"), JsonStringEnumMemberName("below")]
+    Below,
+
+    /// <summary>In the target range.</summary>
+    [EnumMember(Value = "inRange"), JsonStringEnumMemberName("inRange")]
+    InRange,
+
+    /// <summary>Above the target range, very high included.</summary>
+    [EnumMember(Value = "above"), JsonStringEnumMemberName("above")]
+    Above,
+
+    /// <summary>Above the very high limit.</summary>
+    [EnumMember(Value = "veryHigh"), JsonStringEnumMemberName("veryHigh")]
+    VeryHigh,
+}
+
+/// <summary>The target range a glucose time figure is measured against.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<ReportRangeFamily>))]
+internal enum ReportRangeFamily
+{
+    /// <summary>Not a figure against a target range.</summary>
+    [EnumMember(Value = "none"), JsonStringEnumMemberName("none")]
+    None,
+
+    /// <summary>The consensus target range, one range for everyone.</summary>
+    [EnumMember(Value = "consensus"), JsonStringEnumMemberName("consensus")]
+    Consensus,
+
+    /// <summary>The person's own target range, whose bound the judgement states.</summary>
+    [EnumMember(Value = "own"), JsonStringEnumMemberName("own")]
+    Own,
+}
+
+/// <summary>What makes a field a flag fact.</summary>
+/// <param name="Kind">Whether it is judged over a range of days (period) or as it is now (live).</param>
+/// <param name="Range">The target range the figure is measured against, if any.</param>
+/// <param name="CoverageField">
+/// The field of the same row that says how much of the range the data covers, as a percent; a judgement below
+/// <see cref="Core.Models.DataSufficiencyAssessment.MinimumCompleteness"/> of it says there was too little data.
+/// Null for a fact with no coverage.
+/// </param>
+internal sealed record ReportFlagFact(ReportFlagFactKind Kind, ReportRangeFamily Range, string? CoverageField)
+{
+    public bool OwnRange => Range == ReportRangeFamily.Own;
+
+    /// <summary>For a time-in-band figure, the band whose share of the time it is; null for any other fact.</summary>
+    public CustomReportFlagFactBand? Band { get; init; }
+
+    /// <summary>
+    /// The fields of the same row that hold the range the figure was measured against, which its judgement states;
+    /// null for a fact whose judgement states no bound.
+    /// </summary>
+    public ReportFlagBoundFields? BoundFields { get; init; }
+
+    /// <summary>
+    /// The fields of the same row that hold the consensus target range the figure was measured against, which differs
+    /// per person (<see cref="Core.Models.TargetGroups"/>); null for a fact whose range is not one.
+    /// </summary>
+    public ReportFlagRangeFields? RangeFields { get; init; }
+
+    public static readonly ReportFlagFact Live = new(ReportFlagFactKind.Live, ReportRangeFamily.None, null);
+
+    public static readonly ReportFlagFact Period = new(ReportFlagFactKind.Period, ReportRangeFamily.None, null);
+}
+
+/// <summary>The row fields a flag fact's bound is read from (<see cref="ReportFlagFact.BoundFields"/>).</summary>
+/// <param name="Low">The field holding the low edge.</param>
+/// <param name="High">The field holding the high edge.</param>
+/// <param name="Varies">The field that is <c>yes</c> when the range changes over the day.</param>
+internal sealed record ReportFlagBoundFields(string Low, string High, string Varies);
+
+/// <summary>The row fields a flag fact's consensus range is read from (<see cref="ReportFlagFact.RangeFields"/>).</summary>
+internal sealed record ReportFlagRangeFields(string Low, string High);
 
 /// <summary>
 /// A dataset the report spec may name. Datasets are stateless singletons; a run gets the
 /// request's services through <see cref="ReportDatasetRequest"/>, so it reads under the request's
-/// tenant, credential and read context.
+/// tenant, credential and read context. Every non-abstract one in this assembly is registered
+/// (<see cref="ReportServiceExtensions.AddCustomReports"/>); each derives <see cref="ReportDataset{TParameters}"/>.
 /// </summary>
 internal interface IReportDataset
 {
@@ -183,6 +347,9 @@ internal interface IReportDataset
     /// <summary>The bindings a layer drawn as <paramref name="mark"/> gets when it sends none, or null for the mark's own defaults.</summary>
     ReportLayerBindings? DefaultBindings(ReportMark mark) => null;
 
+    /// <summary>The bindings a layer of <paramref name="parameters"/> drawn as <paramref name="mark"/> gets when it sends none.</summary>
+    ReportLayerBindings? DefaultBindings(ReportMark mark, ReportDatasetParameters parameters) => DefaultBindings(mark);
+
     /// <summary>The range a panel gets when neither it nor the report gives one.</summary>
     TimeSpan DefaultRange { get; }
 
@@ -203,6 +370,12 @@ internal interface IReportDataset
     /// Null for a dataset that reads the same rows for every shape, so its layers and sources share one read.
     /// </summary>
     string? ReadVariant(ReportReadShape shape) => null;
+
+    /// <summary>
+    /// How a figures or table panel showing <paramref name="columns"/> reads it: <see cref="ReportReadShape.Panel"/>, or
+    /// for a dataset that reads some fields only when they are shown, those fields (<see cref="ReportDatasetRequest.Fields"/>).
+    /// </summary>
+    ReportReadShape PanelShape(IReadOnlyList<string> columns) => ReportReadShape.Panel;
 
     /// <summary>
     /// A chart layer of it that a grid folds reads every row (<see cref="ReportDatasetRequest.Whole"/>): its point
@@ -241,18 +414,47 @@ internal interface IReportDataset
     /// <summary>Errors in the parameters, as messages naming the parameter.</summary>
     IEnumerable<(string Field, string Message)> Validate(ReportDatasetParameters parameters);
 
+    /// <summary>
+    /// Errors in a chart layer's parameters that depend on its <paramref name="mark"/> and on the bindings it sends
+    /// (<paramref name="sentBindings"/>, by key), by the parameter they name. Checked before the bindings are read.
+    /// </summary>
+    IEnumerable<(string Field, string Message)> ValidateLayer(ReportDatasetParameters parameters, ReportMark mark, IReadOnlySet<string> sentBindings) => [];
+
+    /// <summary>
+    /// Whether <see cref="ValidateLayer"/> refuses a layer drawn as <paramref name="mark"/> that names no parameter and sends
+    /// no bindings.
+    /// </summary>
+    bool RefusesLayerWithoutParameters(ReportMark mark) => false;
+
     /// <summary>Errors in a chart layer's bindings that only the dataset knows of, by the binding they name.</summary>
     IEnumerable<(string Field, string Message)> ValidateBindings(ReportLayerBindings bindings) => [];
+
+    /// <summary>Errors in a chart layer's bindings that depend on the layer's <paramref name="parameters"/>.</summary>
+    IEnumerable<(string Field, string Message)> ValidateBindings(ReportLayerBindings bindings, ReportDatasetParameters parameters) =>
+        ValidateBindings(bindings);
 
     Task<ReportDatasetOutput> RunAsync(ReportDatasetRequest request, CancellationToken cancellationToken);
 }
 
 /// <summary>One read of a dataset, for a panel or a layer.</summary>
+/// <param name="Parameters">The dataset's query, as the spec gives it.</param>
 /// <param name="Kind">The kind of panel the rows are for; a chart's layers and sources read as <see cref="ReportPanelKind.Chart"/>.</param>
+/// <param name="From">The start of the range, already cut to the last 24 hours for a history-clamped caller.</param>
+/// <param name="To">The end of the range.</param>
+/// <param name="UseMmol">Whether glucose values are given in mmol/L rather than mg/dL.</param>
+/// <param name="GrantedScopes">The caller's scopes, which decide the fields the read may fill.</param>
+/// <param name="Services">The scope the dataset takes its services from, whose database context is the caller's.</param>
+/// <param name="ReadLog">Where the dataset records what it read, for the read audit.</param>
+/// <param name="HistoryClamped">Whether the caller reads only the last 24 hours.</param>
+/// <param name="RunCache">The reads the run shares between its panels; null outside a run.</param>
 /// <param name="Now">The instant the runner resolved <see cref="From"/> and <see cref="To"/> against; null outside a run.</param>
 /// <param name="X">The field a chart layer lays along, for a dataset whose rows take the shape they are drawn in.</param>
+/// <param name="Zone">The time zone days are cut in and times are written in. When it is null, words use UTC and a dataset that cuts days resolves the tenant's own zone.</param>
+/// <param name="Fields">The fields the read is for, so a dataset can skip work no one draws; null when none are named.</param>
+/// <param name="Whole">Whether to read every row, for a derived source, rather than thin the rows to a point budget.</param>
 /// <param name="Hour12">Whether the tenant reads a 12-hour clock, for times written in words; null when it chose none.</param>
 /// <param name="Region">The reader's region format, for the order dates are written in (<see cref="ReportClock"/>); null for none.</param>
+/// <param name="A1cMmolMol">Whether the caller reads HbA1c in mmol/mol (IFCC) rather than percent (NGSP).</param>
 internal sealed record ReportDatasetRequest(
     ReportDatasetParameters Parameters,
     ReportPanelKind Kind,
@@ -270,7 +472,8 @@ internal sealed record ReportDatasetRequest(
     IReadOnlyList<string>? Fields = null,
     bool Whole = false,
     bool? Hour12 = null,
-    string? Region = null)
+    string? Region = null,
+    bool A1cMmolMol = false)
 {
     /// <summary>
     /// The most rows a <see cref="Whole"/> read of a dense series keeps, so a run holds a bounded number however long
@@ -332,6 +535,9 @@ internal sealed record ReportDatasetOutput
     /// <summary>The range the dataset read, where it differs from the one asked for: whole local days, say.</summary>
     public ReportWindow? Window { get; init; }
 
+    /// <inheritdoc cref="ReportPanelResult.Periods"/>
+    public IReadOnlyList<ReportWindow>? Periods { get; init; }
+
     /// <summary>Every cohort the panel asked for, in order, with its label, shown or not.</summary>
     public IReadOnlyList<ReportCohort> Cohorts { get; init; } = [];
 
@@ -370,6 +576,18 @@ internal sealed record ReportDatasetOutput
 
     /// <summary>Labels that replace a field's catalogue label for this run: a comparison's period names, say.</summary>
     public IReadOnlyDictionary<string, string>? FieldLabels { get; init; }
+
+    /// <summary>
+    /// Each field's <see cref="ReportField.AxisMax"/> for this run: a basal rate held for a moment
+    /// (<see cref="Core.Models.V4.TempBasal.IsMomentary"/>) does not scale a chart.
+    /// </summary>
+    public IReadOnlyDictionary<string, double> AxisMaxima { get; init; } = new Dictionary<string, double>();
+
+    /// <summary><see cref="AxisMaxima"/> of one basal rate field, whose rows round a rate to three decimals.</summary>
+    public static IReadOnlyDictionary<string, double> BasalAxisMaxima(string field, IEnumerable<(double? Rate, bool IsMomentary)> rates) =>
+        BasalAxis.CutAbove(rates) is { } max
+            ? new Dictionary<string, double> { [field] = ScaledRounding.Round(max, 3) }
+            : new Dictionary<string, double>();
 
     /// <summary>The hue a chart layer of these rows is drawn in, where the data names one: an event group's own hue.</summary>
     public ChartColor? Color { get; init; }
@@ -443,15 +661,19 @@ internal sealed partial record ReportBandSpan(string Label, string Low, string H
     private static partial System.Text.RegularExpressions.Regex Percentile();
 }
 
-/// <summary>An event cohort a panel asked for: its number (1 to 6, in the order sent) and the label that names its filter.</summary>
-/// <param name="Omitted">Why the group is not shown, or null when it is.</param>
+/// <summary>
+/// An event cohort a panel asked for: its number (1 to 6, in the order sent), the label that names its filter, and in
+/// <paramref name="Omitted"/> why the group is not shown, or null when it is.
+/// </summary>
 internal sealed record ReportCohort(
     int Number,
     string Label,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ReportCohortOmission? Omitted = null);
 
-/// <summary>Why an asked event group is not shown, as data.</summary>
-/// <param name="Reason"><c>scope</c>: the token lacks <paramref name="Scope"/>; <c>sibling</c>: an all-others group whose group <paramref name="Group"/> is not shown.</param>
+/// <summary>
+/// Why an asked event group is not shown, as data. <paramref name="Reason"/> is <c>scope</c> when the token lacks
+/// <paramref name="Scope"/>, or <c>sibling</c> for an all-others group whose group <paramref name="Group"/> is not shown.
+/// </summary>
 internal sealed record ReportCohortOmission(
     string Reason,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Scope = null,
@@ -474,10 +696,20 @@ internal sealed record ReportDayCounts(int Kept, int Total, int Matching, int No
         selection.Matching, selection.NotMatching, selection.Partial, selection.Undecided);
 }
 
-internal sealed record ReportOmittedField(string Field, string Scope);
+internal sealed record ReportOmittedField(string Field, string Scope)
+{
+    /// <summary>Each of <paramref name="fields"/> whose scope <paramref name="request"/> lacks, in their order.</summary>
+    public static IReadOnlyList<ReportOmittedField> Of(IEnumerable<ReportField> fields, ReportDatasetRequest request) =>
+        [.. fields.Where(f => f.Scope is not null && !request.HasScope(f.Scope)).Select(f => new ReportOmittedField(f.Name, f.Scope!))];
 
-/// <summary>A treatment marker on a markers layer: when, which, and its amount (units of insulin, grams of carbs, glucose).</summary>
-/// <param name="Automatic">A bolus the algorithm gave, drawn outlined as the dashboard draws it.</param>
+    /// <summary>The summary's line that names the fields left out.</summary>
+    public static string Line(IEnumerable<string> fields) => $"Fields omitted: {string.Join(", ", fields)} (scope not granted).";
+}
+
+/// <summary>
+/// A treatment marker on a markers layer: when, which, and its amount (units of insulin, grams of carbs, glucose). An
+/// <paramref name="Automatic"/> one is a bolus the algorithm gave, drawn outlined as the dashboard draws it.
+/// </summary>
 internal sealed record ReportMarker(long Time, ReportMarkerKind Kind, double Amount, bool Automatic = false);
 
 /// <summary>How the rows were spaced: the interval asked for and the one the point budget allowed.</summary>

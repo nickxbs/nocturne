@@ -24,6 +24,16 @@ public class DelegatedConfigurationGuardTests
         public bool WriteBackEnabled { get; set; }
     }
 
+    [Theory]
+    [InlineData("", false, false)]
+    [InlineData("s", false, true)]
+    [InlineData("", true, true)]
+    public void AConfigurationCarriesSomethingWhenItHoldsASecretOrSendsRecords(string secret, bool sends, bool expected)
+    {
+        DelegatedConfigurationGuard.Carries(
+            new GuardedConfig { Url = "https://a.example", ApiSecret = secret, WriteBackEnabled = sends }).Should().Be(expected);
+    }
+
     private static IReadOnlyList<string> Refused(string? stored, string proposed, bool holdsSecret) =>
         DelegatedConfigurationGuard.RefusedKeys(
             new GuardedConfig(),
@@ -38,6 +48,15 @@ public class DelegatedConfigurationGuardTests
             .Should().Equal("url");
         Refused("""{"url":"https://a.example"}""", """{"url":"https://b.example"}""", holdsSecret: false)
             .Should().BeEmpty();
+    }
+
+    [Fact]
+    public void AChangeOnlyToThePathOrQueryOfTheUrl_IsRefusedWhileASecretIsHeld()
+    {
+        Refused("""{"url":"https://a.example/one"}""", """{"url":"https://a.example/two"}""", holdsSecret: true)
+            .Should().Equal("url");
+        Refused("""{"url":"https://a.example/one"}""", """{"url":"https://a.example/one?token=t"}""", holdsSecret: true)
+            .Should().Equal("url");
     }
 
     [Fact]

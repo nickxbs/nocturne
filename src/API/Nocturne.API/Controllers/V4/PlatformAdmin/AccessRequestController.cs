@@ -1,10 +1,10 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Nocturne.API.Controllers.V4.Base;
 using OpenApi.Remote.Attributes;
 using Nocturne.API.Authorization;
 using Nocturne.Core.Contracts.Auth;
 using Nocturne.Core.Contracts.Identity;
-using Nocturne.Core.Contracts.Notifications;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Authorization;
@@ -32,12 +32,10 @@ namespace Nocturne.API.Controllers.V4.PlatformAdmin;
 [Authorize(Roles = "platform_admin")]
 [AllowDuringSetup]
 public class AccessRequestController(
-    ITenantMembershipRepository members,
     ISubjectRepository subjects,
     ISubjectDeletion subjectDeletion,
     IAccessRequestService accessRequests,
     ITenantAccessor tenantAccessor,
-    IInAppNotificationService notificationService,
     ILogger<AccessRequestController> logger) : ControllerBase
 {
     [HttpGet]
@@ -60,6 +58,8 @@ public class AccessRequestController(
     [HttpPost("{subjectId:guid}/approve")]
     [RemoteCommand(Invalidates = ["GetPendingRequests"])]
     [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     [ProducesResponseType(StatusCodes.Status409Conflict)]
     public async Task<ActionResult> Approve(
@@ -70,28 +70,46 @@ public class AccessRequestController(
         if (await HttpContext.IsCallerInactiveAsync(ct))
             return Challenge();
 
-        var result = await accessRequests.ApproveAsync(
-            subjectId,
-            tenantAccessor.Context?.TenantId,
-            request.RoleIds,
-            request.DirectPermissions,
-            request.LimitTo24Hours,
-            HttpContext.GetGrantedScopes(),
-            HttpContext.GetSubjectId(),
-            ct);
+        if (HttpContext.CallerGrantCeiling() is not { } ceiling)
+            return this.CallerAccessFromTeamProblem();
+
+        ApproveAccessRequestResult result;
+        try
+        {
+            result = await accessRequests.ApproveAsync(
+                subjectId,
+                tenantAccessor.Context?.TenantId,
+                request.RoleIds,
+                request.DirectPermissions,
+                HttpContext.InheritGivenHistoryClamp(request.LimitTo24Hours),
+                HttpContext.InheritAccessEnd(null),
+                ceiling.Scopes,
+                HttpContext.GetSubjectId(),
+                HttpContext.MemberCaller(),
+                ct);
+        }
+        catch (CallerAccessLoweredException lowered)
+        {
+            return (ActionResult)await this.JudgeAgainAsync(
+                lowered, requiredScope: null, async () => await Approve(subjectId, request, ct));
+        }
 
         switch (result.Outcome)
         {
             case ApproveAccessRequestOutcome.Approved:
                 return Ok();
             case ApproveAccessRequestOutcome.NothingGranted:
-                return Problem(detail: "At least one role or direct permission is required", statusCode: 400, title: "Bad Request");
-            case ApproveAccessRequestOutcome.RoleGrantRefused:
-                var foreignRole = result.RoleGrant!.ErrorCode == RoleGrantValidation.ForeignRole;
+                return this.BadRequestProblem("At least one role or direct permission is required");
+            case ApproveAccessRequestOutcome.GrantRefused when result.Refusal is { } refusal:
+                var exceedsCaller = refusal.Code == GrantCeilingViolation.ExceedsGranter;
                 return Problem(
-                    detail: result.RoleGrant.ErrorDescription,
-                    statusCode: foreignRole ? 400 : 403,
-                    title: foreignRole ? "Bad Request" : "Forbidden");
+                    detail: refusal.Description,
+                    statusCode: exceedsCaller ? 403 : 400,
+                    title: exceedsCaller ? "Forbidden" : "Bad Request");
+            case ApproveAccessRequestOutcome.ExemptFromHistoryClamp:
+                return this.BadRequestProblem(MemberScopeResolver.ExemptFromHistoryClampDetail);
+            case ApproveAccessRequestOutcome.OwnerAccessEnds:
+                return this.BadRequestProblem(AccessEndRequest.OwnerDetail);
             case ApproveAccessRequestOutcome.AlreadyMember:
                 return Problem(detail: "The subject is already a member.", statusCode: 409, title: "Conflict");
             case ApproveAccessRequestOutcome.NotFound:
@@ -123,30 +141,14 @@ public class AccessRequestController(
                 $"The subject is the only owner, or the last owner who can sign in, of: {string.Join(", ", lastOwnerOf.OwnedTenants.Select(t => t.Slug))}.",
             SubjectChange.LastManagerOf lastManagerOf =>
                 $"The subject is the only manager, or the last manager who can sign in, of the team: {string.Join(", ", lastManagerOf.ManagedTeams.Select(t => t.Name))}.",
+            SubjectChange.LastActivePlatformAdmin => "The subject is the last active platform admin.",
             _ => null,
         };
         if (refusal is not null)
             return Problem(detail: refusal, statusCode: StatusCodes.Status409Conflict, title: "Conflict");
 
-        var denyTenantContext = tenantAccessor.Context;
-        if (denyTenantContext != null)
-        {
-            var ownerIds = await members.GetOwnerSubjectIdsAsync(denyTenantContext.TenantId, ct);
-
-            foreach (var ownerId in ownerIds)
-            {
-                await notificationService.ArchiveBySourceAsync(
-                    ownerId.ToString(),
-                    NotificationSubjectNaming.AnonymousLoginRequest,
-                    subjectId.ToString(),
-                    NotificationArchiveReason.Dismissed,
-                    ct);
-            }
-        }
-
         logger.LogInformation(
-            "Access request denied: subject {SubjectId} ({Name}) deleted",
-            subjectId, subject.Name);
+            "Access request denied: subject {SubjectId} deleted", subjectId);
 
         return Ok();
     }

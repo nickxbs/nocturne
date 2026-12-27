@@ -1,5 +1,6 @@
 //! When a rule's evaluation can next differ if every context fact and all
-//! state stand still and only `now` advances (engine-semantics.md §5.3).
+//! state stand still and only `now` advances, but for the target range, whose
+//! next move the context names (engine-semantics.md §5.3).
 //!
 //! Each flip is found by searching the very comparison evaluation makes, so
 //! the double and decimal rounding of §1.3 moves the instant with it rather
@@ -33,8 +34,8 @@ pub const RESOLUTION: TimeDelta = TimeDelta::nanoseconds(100);
 
 /// The earliest instant strictly after `now` at which an evaluation of
 /// `rule` from `state`, the state this one left, can do anything other than
-/// repeat this one's root and leaves with no transition, or `None` when none
-/// can. A lower bound on the 100 ns tick grid: nothing observable changes at
+/// repeat this one's root and leaves with no transition and no interval
+/// repeat, or `None` when none can. A lower bound on the 100 ns tick grid: nothing observable changes at
 /// a tick before it.
 ///
 /// `evaluated_open` is whether this evaluation found the excursion open. A
@@ -72,7 +73,7 @@ pub(crate) fn next_change_at(
     if let Some(tracker) = state.tracker.state(rule.id) {
         match tracker.state {
             TrackerStateKind::Hysteresis => {
-                if let Some(window) = hysteresis_window(tracker, rule.hysteresis_minutes) {
+                if let Some(window) = hysteresis_window(tracker) {
                     if window.truth(now).is_true() {
                         scan.candidate(due_now);
                     } else {
@@ -81,6 +82,13 @@ pub(crate) fn next_change_at(
                 }
             }
             TrackerStateKind::Idle | TrackerStateKind::Active => {}
+        }
+        if let Some(due) = rule
+            .renotify
+            .as_ref()
+            .and_then(|policy| state.tracker.repeat_due_at(rule.id, policy))
+        {
+            scan.candidate(if due > now { Some(due) } else { due_now });
         }
         if !tracker.hold_bound_reported()
             && let Some(bound) = tracker.hold_bound()
@@ -174,8 +182,12 @@ impl Scan<'_> {
                     {
                         self.elapsed(e);
                     }
-                    if leaf_reads(payload).contains(&ContextFact::SensorState) {
+                    let reads = leaf_reads(payload);
+                    if reads.contains(&ContextFact::SensorState) {
                         self.candidate(self.ctx.sensor_state_lapses(self.now));
+                    }
+                    if reads.contains(&ContextFact::TargetRange) {
+                        self.candidate(self.ctx.target_range_holds_until);
                     }
                 }
             }

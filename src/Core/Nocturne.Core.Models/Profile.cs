@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using Nocturne.Core.Models.Serializers;
 using Nocturne.Core.Models.Attributes;
@@ -17,10 +18,16 @@ namespace Nocturne.Core.Models;
 public class Profile
 {
     /// <summary>
-    /// MongoDB ObjectId
+    /// MongoDB ObjectId, or a uuid in lower case (<see cref="LegacyIdCase.Stored"/>).
     /// </summary>
+    /// <remarks>
+    /// NIGHTSCOUT-COMPAT: Nightscout 15.0.9 keeps the <c>_id</c> as sent, so it holds one profile document for each
+    /// case of one uuid. This is one document, as every other record type's uuid id is.
+    /// </remarks>
     [JsonPropertyName("_id")]
-    public string? Id { get; set; }
+    public string? Id { get => _id; set => _id = LegacyIdCase.Stored(value); }
+
+    private string? _id;
 
     /// <summary>
     /// Name of the default profile in the store
@@ -39,7 +46,7 @@ public class Profile
     /// Nightscout may send this as either a number or a string
     /// </summary>
     [JsonPropertyName("mills")]
-    [JsonConverter(typeof(FlexibleLongConverter))]
+    [JsonConverter(typeof(FlexibleMillsConverter))]
     public long Mills { get; set; }
 
     /// <summary>
@@ -84,6 +91,22 @@ public class Profile
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? IsValid { get; set; }
 
+    /// <summary>The application that uploaded the document, served as uploaded; null when it sent none.</summary>
+    [JsonPropertyName("app")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? App { get; set; }
+
+    /// <summary>The document's time in Unix milliseconds, served as uploaded; null when it sent none.</summary>
+    [JsonPropertyName("date")]
+    [JsonConverter(typeof(FlexibleNullableMillsConverter))]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? Date { get; set; }
+
+    /// <summary>The uploader's UTC offset in minutes, served as uploaded; null when it sent none.</summary>
+    [JsonPropertyName("utcOffset")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? UtcOffset { get; set; }
+
     /// <summary>
     /// Units used for blood glucose values (mg/dL or mmol/L)
     /// </summary>
@@ -101,6 +124,23 @@ public class Profile
     public string? EnteredBy { get; set; }
 
     /// <summary>
+    /// The connector that published this profile, one of <see cref="Core.Constants.DataSources"/>, stored on the
+    /// rows it decomposes into and read by the events that follow its write.
+    /// </summary>
+    /// <remarks>
+    /// Never read from a body: the setter is not public, so the member matches its key and skips the value, and
+    /// only <see cref="PublishedBy"/> sets it. An uploader or an imported document cannot name the connector its
+    /// rows belong to.
+    /// </remarks>
+    [JsonPropertyName("data_source")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [NocturneOnly]
+    public string? DataSource { get; private set; }
+
+    /// <summary>Sets <see cref="DataSource"/> on a profile a connector publishes in-process.</summary>
+    public void PublishedBy(string? source) => DataSource = source;
+
+    /// <summary>
     /// Loop-specific settings for this profile.
     /// This is critical for Loop compatibility - contains device tokens, dosing settings,
     /// override presets, and schedule overrides.
@@ -116,6 +156,75 @@ public class Profile
     [JsonPropertyName("isAPNSProduction")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? IsAPNSProduction { get; set; }
+
+    /// <summary>
+    /// APNs device token Trio uploads at the top level of its profile, which caregiver apps read to
+    /// send it remote commands. Loop sends its token in <see cref="LoopSettings"/> instead.
+    /// </summary>
+    [JsonPropertyName("deviceToken")]
+    [JsonConverter(typeof(FlexibleStringConverter))]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DeviceToken { get; set; }
+
+    /// <summary>Bundle identifier of the Trio build that registered <see cref="DeviceToken"/>.</summary>
+    [JsonPropertyName("bundleIdentifier")]
+    [JsonConverter(typeof(FlexibleStringConverter))]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? BundleIdentifier { get; set; }
+
+    /// <summary>Apple developer team ID of the Trio build that registered <see cref="DeviceToken"/>.</summary>
+    [JsonPropertyName("teamID")]
+    [JsonConverter(typeof(FlexibleStringConverter))]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TeamId { get; set; }
+
+    /// <summary>When the uploading Trio build expires, served as uploaded.</summary>
+    [JsonPropertyName("expirationDate")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonElement? ExpirationDate { get; set; }
+
+    /// <summary>Trio's override presets, which caregiver apps offer as remote overrides; served as uploaded.</summary>
+    [JsonPropertyName("overridePresets")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonElement? OverridePresets { get; set; }
+
+    /// <summary>The remote command types the uploading build accepts; served as uploaded.</summary>
+    [JsonPropertyName("remoteCommands")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonElement? RemoteCommands { get; set; }
+
+    /// <summary>The values a remote profile editor may offer; served as uploaded.</summary>
+    [JsonPropertyName("profileEditLimits")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonElement? ProfileEditLimits { get; set; }
+
+    /// <summary>The weekly profile starts the uploader runs; served as uploaded.</summary>
+    [JsonPropertyName("scheduledSwitches")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonElement? ScheduledSwitches { get; set; }
+
+    /// <summary>The uploader's fingerprint of <see cref="ScheduledSwitches"/>, which a remote edit names.</summary>
+    [JsonPropertyName("scheduledSwitchesFingerprint")]
+    [JsonConverter(typeof(FlexibleStringConverter))]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ScheduledSwitchesFingerprint { get; set; }
+
+    /// <summary>The uploader's fingerprint of each store entry, by profile name, which a remote edit names.</summary>
+    [JsonPropertyName("profileFingerprints")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonElement? ProfileFingerprints { get; set; }
+
+    /// <summary>NSClient's own id for the document, served as uploaded, which Nightscout's socket <c>dbAdd</c> finds a re-sent profile by.</summary>
+    [JsonPropertyName("NSCLIENT_ID")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public JsonElement? NsClientId { get; set; }
+
+    /// <summary>
+    /// The top-level fields the document carried that no property here names, served as uploaded, so a field
+    /// an uploader adds (Trio's <c>watchDeviceToken</c>) comes back without a change here.
+    /// </summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtensionData { get; set; }
 
     /// <summary>
     /// Whether this profile is managed by an external service (e.g. Glooko)
@@ -136,25 +245,26 @@ public class Profile
 public class ProfileData
 {
     /// <summary>
-    /// Duration of insulin action in hours
+    /// Duration of insulin action in hours; null when the profile does not set one
     /// </summary>
     [JsonPropertyName("dia")]
-    [JsonConverter(typeof(FlexibleDoubleConverter))]
-    public double Dia { get; set; } = 3.0;
+    [JsonConverter(typeof(FlexibleNullableDoubleConverter))]
+    public double? Dia { get; set; }
 
     /// <summary>
-    /// Carbs absorption rate in grams per hour
+    /// Carbs absorption rate in grams per hour; null when the profile does not set one
     /// </summary>
     [JsonPropertyName("carbs_hr")]
-    [JsonConverter(typeof(FlexibleIntConverter))]
-    public int CarbsHr { get; set; } = 20;
+    [JsonConverter(typeof(FlexibleNullableIntConverter))]
+    public int? CarbsHr { get; set; }
 
     /// <summary>
-    /// Carb absorption delay in minutes
+    /// Carb absorption delay in minutes; null (and left out) when nothing sets one, as on a projected profile
     /// </summary>
     [JsonPropertyName("delay")]
-    [JsonConverter(typeof(FlexibleIntConverter))]
-    public int Delay { get; set; } = 20;
+    [JsonConverter(typeof(FlexibleNullableIntConverter))]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Delay { get; set; } = 20;
 
     [JsonPropertyName("timezone")]
     public string? Timezone { get; set; }
@@ -262,6 +372,7 @@ public class TimeValue
     public string Time { get; set; } = "00:00";
 
     [JsonPropertyName("value")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     [JsonConverter(typeof(FlexibleDoubleConverter))]
     public double Value { get; set; }
 

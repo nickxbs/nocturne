@@ -22,15 +22,7 @@ namespace Nocturne.Infrastructure.Data.Tests.Repositories;
 public class TeamRepositoryPostgresTests(TeamRepositoryPostgresTests.Database database)
     : IClassFixture<TeamRepositoryPostgresTests.Database>
 {
-    public sealed class Database : IAsyncLifetime
-    {
-        public string AppConnectionString { get; private set; } = string.Empty;
-
-        public async Task InitializeAsync() =>
-            AppConnectionString = (await SharedPostgres.CreateMigratedDatabaseAsync("team_repo")).AppConnectionString;
-
-        public Task DisposeAsync() => Task.CompletedTask;
-    }
+    public sealed class Database() : MigratedDatabase("team_repo");
 
     private static readonly DateTime Now = DateTime.UtcNow;
 
@@ -42,7 +34,10 @@ public class TeamRepositoryPostgresTests(TeamRepositoryPostgresTests.Database da
 
     private TeamRepository Teams(Guid? caller = null) => new(Contexts(caller));
 
-    private SubjectRepository Subjects() => new(new SuppliedContextFactory(() => Context()), AccountLinkRoutes.Off);
+    private SubjectRepository Subjects() => new(new SuppliedContextFactory(() => Context()), AccountLinkRoutes.Off, time: TimeProvider.System);
+
+    private Task<SubjectChange> DeleteSubjectAsync(Guid subjectId) =>
+        SubjectDeletions.DeleteAsync(new SuppliedContextFactory(() => Context()), AccountLinkRoutes.Off, subjectId, default);
 
     private Task<Guid> NewSubjectAsync(string name = "person") =>
         Subjects().CreateAsync(new NewSubject($"{name}-{Guid.NewGuid():N}"), CancellationToken.None);
@@ -284,7 +279,7 @@ public class TeamRepositoryPostgresTests(TeamRepositoryPostgresTests.Database da
         var a = await NewSubjectAsync();
         var team = await Teams(a).CreateInviteTeamAsync(a);
 
-        (await Subjects().DeleteAsync(a, default)).Should().BeOfType<SubjectChange.Changed>();
+        (await DeleteSubjectAsync(a)).Should().BeOfType<SubjectChange.Changed>();
 
         await using (var db = Context())
             (await db.Teams.AnyAsync(t => t.Id == team)).Should().BeFalse();
@@ -302,7 +297,7 @@ public class TeamRepositoryPostgresTests(TeamRepositoryPostgresTests.Database da
         (await Subjects().UpdateAsync(b, new SubjectEdit(IsActive: false), default)).Should().BeOfType<SubjectChange.Changed>(
             "deactivating a manager is allowed and leaves the team as it is");
 
-        var refused = await Subjects().DeleteAsync(a, default);
+        var refused = await DeleteSubjectAsync(a);
 
         refused.Should().BeEquivalentTo(new SubjectChange.LastManagerOf([new LastManagerTeam(team, "Invite team")]));
         (await Subjects().GetAsync(a, default)).Should().NotBeNull();
@@ -316,7 +311,7 @@ public class TeamRepositoryPostgresTests(TeamRepositoryPostgresTests.Database da
         var team = await Teams(a).CreateInviteTeamAsync(a);
         var b = await AddManagerAsync(team, a, await NewSubjectAsync());
 
-        (await Subjects().DeleteAsync(b, default)).Should().BeOfType<SubjectChange.Changed>();
+        (await DeleteSubjectAsync(b)).Should().BeOfType<SubjectChange.Changed>();
 
         (await Teams().GetAsync(team, a, Now, default))!.Managers.Select(m => m.SubjectId).Should().Equal(a);
         (await AuditOfAsync(team)).Should().NotContain(r => r.EventType == AuthAuditEventType.TeamDeleted);

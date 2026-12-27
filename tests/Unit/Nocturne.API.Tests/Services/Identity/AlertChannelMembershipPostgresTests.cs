@@ -1,4 +1,9 @@
+using Nocturne.Core.Models.V4;
+using Nocturne.Core.Models.SetupHub;
+using Nocturne.Core.Contracts.Profiles.Resolvers;
+using Nocturne.API.Services.Profiles;
 using System.Net;
+using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
@@ -11,15 +16,19 @@ using Moq;
 using Nocturne.API.Models.Requests.V4;
 using Nocturne.API.Services.Alerts;
 using Nocturne.API.Services.Alerts.Providers;
+using Nocturne.API.Tests.Infrastructure;
+using Nocturne.API.Tests.Services.Alerts;
+using Nocturne.API.Tests.Services.Chat;
 using Nocturne.API.Services.Auth;
 using Nocturne.API.Services.Chat;
 using Nocturne.API.Services.Identity;
 using Nocturne.API.Services.Realtime;
+using Nocturne.API.Tests.Services.Relay;
 using Nocturne.Core.Contracts.Auth;
-using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Alerts;
 using Nocturne.Core.Models.Authorization;
+using Nocturne.Core.Models.Configuration;
 using Nocturne.Core.Models.Identity;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
@@ -28,6 +37,7 @@ using Nocturne.Infrastructure.Data.Repositories;
 using Nocturne.Tests.Shared.Infrastructure;
 using Npgsql;
 using Xunit;
+using Nocturne.API.Tests.Services.Auth;
 
 namespace Nocturne.API.Tests.Services.Identity;
 
@@ -44,20 +54,7 @@ public class AlertChannelMembershipPostgresTests(AlertChannelMembershipPostgresT
 {
     private static readonly DateTimeOffset Now = new(2026, 11, 22, 9, 0, 0, TimeSpan.Zero);
 
-    public sealed class Database : IAsyncLifetime
-    {
-        public string AppConnectionString { get; private set; } = string.Empty;
-        public string MigratorConnectionString { get; private set; } = string.Empty;
-
-        public async Task InitializeAsync()
-        {
-            var database = await SharedPostgres.CreateMigratedDatabaseAsync("alert_channel_membership");
-            AppConnectionString = database.AppConnectionString;
-            MigratorConnectionString = database.MigratorConnectionString;
-        }
-
-        public Task DisposeAsync() => Task.CompletedTask;
-    }
+    public sealed class Database() : MigratedDatabase("alert_channel_membership");
 
     /// <summary>Records every dispatch the chat provider makes to the bot service.</summary>
     private sealed class BotService : HttpMessageHandler
@@ -86,31 +83,24 @@ public class AlertChannelMembershipPostgresTests(AlertChannelMembershipPostgresT
         public DateTime UtcNow => clock.GetUtcNow().UtcDateTime;
     }
 
-    /// <summary>A tenant with a caretaker, the guest, whose membership ends at <paramref name="accessEndsAt"/>.</summary>
-    private async Task<Site> SeedAsync(string slug, DateTime? accessEndsAt)
+    /// <summary>A tenant with a guest, a caretaker unless <paramref name="role"/> says otherwise, whose membership ends at <paramref name="accessEndsAt"/>.</summary>
+    private async Task<Site> SeedAsync(string slug, DateTime? accessEndsAt, string role = RoleSeeds.Caretaker)
     {
         var tenant = Guid.NewGuid();
         var fullSlug = $"{slug}-{tenant:N}";
         await using (var conn = new NpgsqlConnection(database.MigratorConnectionString))
         {
             await conn.OpenAsync();
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-                VALUES (@id, @slug, 'alert-channel-test', true, now(), now())
-                """;
-            cmd.Parameters.Add(new NpgsqlParameter("@id", tenant));
-            cmd.Parameters.Add(new NpgsqlParameter("@slug", fullSlug));
-            await cmd.ExecuteNonQueryAsync();
+            await conn.SeedTenantAsync(tenant, fullSlug, "alert-channel-test");
         }
 
         var contexts = new SuppliedContextFactory(() => Context(tenant));
         var members = new TenantMembershipRepository(contexts, AccountLinkRoutes.Off);
         await members.SeedRolesAsync(tenant, CancellationToken.None);
-        var caretaker = (await members.FindRoleIdBySlugAsync(tenant, RoleSeeds.Caretaker, CancellationToken.None))!.Value;
-        var guest = await new SubjectRepository(contexts, AccountLinkRoutes.Off)
+        var roleId = (await members.FindRoleIdBySlugAsync(tenant, role, CancellationToken.None))!.Value;
+        var guest = await new SubjectRepository(contexts, AccountLinkRoutes.Off, time: TimeProvider.System)
             .CreateAsync(new NewSubject($"{slug}-guest"), CancellationToken.None);
-        (await members.AddMemberAsync(new NewTenantMember(tenant, guest, [caretaker], AccessEndsAt: accessEndsAt) { How = MembershipJoinHow.Direct, By = null }, CancellationToken.None))
+        (await members.AddMemberAsync(new NewTenantMember(tenant, guest, [roleId], AccessEndsAt: accessEndsAt) { How = MembershipJoinHow.Direct, By = null }, CancellationToken.None))
             .Should().BeTrue();
         return new Site(tenant, fullSlug, guest, contexts, new FakeTimeProvider(Now), new BotService());
     }
@@ -126,6 +116,21 @@ public class AlertChannelMembershipPostgresTests(AlertChannelMembershipPostgresT
                 Mock.Of<ILogger<ChatIdentityDirectoryService>>())
             .CreateLinkAsync("discord", platformUser, site.Tenant, site.Guest, "home", "Home", CancellationToken.None);
         return platformUser;
+    }
+
+    private static string PhoneNumber() => $"+614{Random.Shared.Next(10_000_000, 99_999_999)}";
+
+    /// <summary>
+    /// Links <paramref name="number"/> to the guest as WhatsApp sends it, without its <c>+</c>, on the site or on
+    /// <paramref name="tenant"/>.
+    /// </summary>
+    private async Task LinkWhatsAppAsync(Site site, string number, Guid? tenant = null)
+    {
+        var platform = new SuppliedContextFactory(() => Context(Guid.Empty));
+        await new ChatIdentityDirectoryService(
+                platform, new TenantMembershipRepository(platform, AccountLinkRoutes.Off), site.Clock,
+                Mock.Of<ILogger<ChatIdentityDirectoryService>>())
+            .CreateLinkAsync("whatsapp", number.TrimStart('+'), tenant ?? site.Tenant, site.Guest, "home", "Home", CancellationToken.None);
     }
 
     /// <summary>A rule with one channel, as the rule editor saves it for <paramref name="saver"/>.</summary>
@@ -144,7 +149,7 @@ public class AlertChannelMembershipPostgresTests(AlertChannelMembershipPostgresT
         return await new AlertRuleRepository(site.Contexts, site.Clock).CreateAsync(
             new NewAlertRule(
                 new AlertRuleWrite(
-                    "Urgent low", null, AlertConditionType.Threshold, """{"direction":"below","value":55}""",
+                    "Urgent low", null, AlertConditionType.Threshold, """{"schema_version":2,"operator":"<","value":55}""",
                     RuleScopeClass.Low, AlertRuleSeverity.Critical, IsEnabled: true, SortOrder: 0,
                     AllowThroughDnd: true, AutoResolveEnabled: false, AutoResolveParams: null, ClientConfiguration: "{}"),
                 channels),
@@ -156,24 +161,31 @@ public class AlertChannelMembershipPostgresTests(AlertChannelMembershipPostgresT
         .Single();
 
     /// <summary>Fires the rule once through its channel and returns the delivery row the fire left.</summary>
-    private async Task<AlertDeliveryEntity> FireAsync(Site site, Guid ruleId)
+    private async Task<AlertDeliveryEntity> FireAsync(
+        Site site, Guid ruleId, MissingTherapySetting? missingSetting = null, IServiceCollection? services = null)
     {
         var instanceId = Guid.CreateVersion7();
         await using (var db = Context(site.Tenant))
         {
             var excursion = new AlertExcursionEntity
             {
-                Id = Guid.CreateVersion7(), TenantId = site.Tenant, AlertRuleId = ruleId, StartedAt = site.UtcNow,
+                Id = Guid.CreateVersion7(),
+                TenantId = site.Tenant,
+                AlertRuleId = ruleId,
+                StartedAt = site.UtcNow,
             };
             db.AlertExcursions.Add(excursion);
             db.AlertInstances.Add(new AlertInstanceEntity
             {
-                Id = instanceId, TenantId = site.Tenant, AlertExcursionId = excursion.Id, TriggeredAt = site.UtcNow,
+                Id = instanceId,
+                TenantId = site.Tenant,
+                AlertExcursionId = excursion.Id,
+                TriggeredAt = site.UtcNow,
             });
             await db.SaveChangesAsync();
         }
 
-        await Delivery(site).DispatchAsync(instanceId, [await ChannelAsync(site, ruleId)], new AlertPayload
+        await Delivery(site, services).DispatchAsync(instanceId, [await ChannelAsync(site, ruleId)], new AlertPayload
         {
             AlertType = AlertConditionType.Threshold,
             RuleName = "Urgent low",
@@ -187,13 +199,15 @@ public class AlertChannelMembershipPostgresTests(AlertChannelMembershipPostgresT
             ExcursionId = Guid.NewGuid(),
             InstanceId = instanceId,
             ActiveExcursionCount = 1,
+            Kind = missingSetting is null ? AlertPayloadKind.Excursion : AlertPayloadKind.ForecastOff,
+            MissingSetting = missingSetting,
         }, CancellationToken.None);
 
         await using var read = Context(site.Tenant);
         return await read.AlertDeliveries.AsNoTracking().SingleAsync(d => d.AlertInstanceId == instanceId);
     }
 
-    private static AlertDeliveryService Delivery(Site site)
+    private static AlertDeliveryService Delivery(Site site, IServiceCollection? more = null)
     {
         var configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
@@ -202,25 +216,20 @@ public class AlertChannelMembershipPostgresTests(AlertChannelMembershipPostgresT
                 ["INSTANCE_KEY"] = "test-instance-key",
             })
             .Build();
-        var tenantAccessor = new Mock<ITenantAccessor>();
-        tenantAccessor.Setup(a => a.TenantId).Returns(site.Tenant);
-        tenantAccessor.Setup(a => a.Context).Returns(new TenantContext(site.Tenant, site.Slug, "Site", true, IsDemo: false));
+        var tenantAccessor = SettableTenantAccessor.Resolved(site.Tenant, site.Slug, "Site");
         var http = new Mock<IHttpClientFactory>();
         http.Setup(f => f.CreateClient("ChatBot")).Returns(() => new HttpClient(site.Bot, disposeHandler: false));
 
-        var services = new ServiceCollection()
-            .AddSingleton(new ChatBotProvider(http.Object, configuration, tenantAccessor.Object, NullLogger<ChatBotProvider>.Instance))
+        var services = (more ?? new ServiceCollection())
+            .AddSingleton(new ChatBotProvider(http.Object, configuration, tenantAccessor, NullLogger<ChatBotProvider>.Instance))
             .BuildServiceProvider();
 
-        return new AlertDeliveryService(
+        return DeliveryServices.Build(
             site.Contexts,
-            site.Members,
-            tenantAccessor.Object,
-            Mock.Of<ISignalRBroadcastService>(),
-            Mock.Of<IEngineAlarmRelay>(),
-            services,
-            NullLogger<AlertDeliveryService>.Instance,
-            site.Clock);
+            tenantAccessor,
+            providers: services,
+            members: site.Members,
+            clock: site.Clock);
     }
 
     private async Task<Guid> MemberIdAsync(Site site) =>
@@ -234,10 +243,10 @@ public class AlertChannelMembershipPostgresTests(AlertChannelMembershipPostgresT
         var (outcome, _) = await unit.CommitAsync(async ct =>
         {
             var change = await members.SetAccessEndUnlessOwnerAsync(site.Tenant, memberId, accessEndsAt, site.UtcNow, ct);
-            if (change == OwnerGuardedChange.Changed && accessEndsAt is { } end)
+            if (change.Outcome == OwnerGuardedChange.Changed && change.AccessEndLoweredTo is { } end)
                 await MemberCreations.CapAsync(unit, site.Guest, end, site.UtcNow, ct);
             await unit.Context.SaveChangesAsync(ct);
-            return (change, 0);
+            return (change.Outcome, 0);
         });
         outcome.Should().Be(OwnerGuardedChange.Changed);
     }
@@ -245,11 +254,9 @@ public class AlertChannelMembershipPostgresTests(AlertChannelMembershipPostgresT
     private async Task RemoveGuestAsync(Site site)
     {
         await using var unit = await DbUnitOfWork.OpenForTenantAsync(site.Contexts, site.Tenant);
-        var members = new TenantMembershipRepository(unit, AccountLinkRoutes.Off);
-        var member = (await members.FindMemberAsync(site.Tenant, site.Guest, CancellationToken.None))!;
-        var (outcome, _) = await unit.CommitAsync(ct => MembershipRemoval.StageAsync(
-            unit, members, new GrantRevocationService(new GuestSessionCacheService(new MemoryCache(new MemoryCacheOptions()))),
-            site.Tenant, member, MembershipEndHow.Removed, site.UtcNow, ct));
+        var (outcome, _) = await unit.CommitAsync(ct => MembershipRemovals.StageAsync(
+            unit, new GrantRevocationService(new GuestSessionCacheService(new MemoryCache(new MemoryCacheOptions())), new MemoryCache(new MemoryCacheOptions())),
+            site.Tenant, site.Guest, site.UtcNow, ct));
         outcome.Should().Be(OwnerGuardedChange.Changed);
     }
 
@@ -287,6 +294,84 @@ public class AlertChannelMembershipPostgresTests(AlertChannelMembershipPostgresT
         await SetAccessEndAsync(site, Now.UtcDateTime.AddDays(7));
         await FireAsync(site, rule);
         site.Bot.Bodies.Should().HaveCount(2, "the channel sends again with no edit once the access is live");
+    }
+
+    [Theory]
+    [InlineData(RoleSeeds.Owner, true, true, true)]
+    [InlineData(RoleSeeds.Admin, true, true, false)]
+    [InlineData(RoleSeeds.Caretaker, false, true, false)]
+    [InlineData(RoleSeeds.Clinician, false, false, false)]
+    public async Task A_direct_message_tells_the_bot_what_its_recipient_may_change_and_a_channel_tells_it_nothing(
+        string role, bool canSetTherapy, bool canChangeRule, bool hasFullAccess)
+    {
+        var site = await SeedAsync($"recipient-{role}", accessEndsAt: null, role);
+        await FireAsync(site, await SaveRuleAsync(site, ChannelType.DiscordDm, await LinkDiscordAsync(site)));
+        await FireAsync(site, await SaveRuleAsync(site, ChannelType.DiscordChannel, Snowflake(), site.Guest));
+
+        site.Bot.Bodies.Select(RecipientIn).Should().Equal(
+            (canSetTherapy, canChangeRule, hasFullAccess),
+            (false, false, false));
+    }
+
+    [Theory]
+    [InlineData(RoleSeeds.Owner, MissingTherapySetting.CarbRatio, "Synced", "Loop")]
+    [InlineData(RoleSeeds.Owner, MissingTherapySetting.AbsorptionRate, null, null)]
+    [InlineData(RoleSeeds.Clinician, MissingTherapySetting.CarbRatio, null, null)]
+    public async Task A_forecast_notice_tells_who_manages_the_profile_only_to_someone_who_can_set_therapy(
+        string role, MissingTherapySetting missing, string? source, string? app)
+    {
+        var site = await SeedAsync($"origin-{role}-{missing}".ToLowerInvariant(), accessEndsAt: null, role);
+        var profiles = new Mock<IActiveProfileResolver>();
+        profiles.Setup(p => p.GetProfileNameAsync(It.IsAny<long>(), It.IsAny<CancellationToken>())).ReturnsAsync("Default");
+        var origins = new Mock<IProfileOrigins>();
+        origins.Setup(o => o.OfAsync("Default", It.IsAny<CancellationToken>())).ReturnsAsync(new ProfileOrigin
+        {
+            ProfileName = "Default", Source = TherapySource.Synced, SourceName = "Loop",
+        });
+
+        await FireAsync(
+            site, await SaveRuleAsync(site, ChannelType.DiscordDm, await LinkDiscordAsync(site)), missing,
+            new ServiceCollection().AddSingleton(profiles.Object).AddSingleton(origins.Object));
+
+        using var document = JsonDocument.Parse(site.Bot.Bodies.Single());
+        var recipient = document.RootElement.GetProperty("recipient");
+        recipient.GetProperty("profileSource").GetString().Should().Be(source);
+        recipient.GetProperty("profileApp").GetString().Should().Be(app);
+    }
+
+    [Theory]
+    [InlineData(ChannelType.DiscordDm, "Mmol", "24")]
+    [InlineData(ChannelType.DiscordChannel, "MgDl", "12")]
+    public async Task A_message_is_in_the_members_units_and_clock_and_a_groups_in_the_sites_with_the_sites_zone(
+        ChannelType type, string units, string timeFormat)
+    {
+        var site = await SeedAsync($"display-{type}".ToLowerInvariant(), accessEndsAt: null);
+        var subjects = new Mock<ISubjectRepository>();
+        subjects.Setup(s => s.GetAsync(site.Guest, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(ChatDisplaysTests.Member(site.Guest, GlucoseUnitDefaults.Mmol, "24"));
+        var destination = type == ChannelType.DiscordDm ? await LinkDiscordAsync(site) : Snowflake();
+
+        await FireAsync(
+            site, await SaveRuleAsync(site, type, destination),
+            services: new ServiceCollection().AddSingleton(
+                ChatDisplaysTests.Over(
+                    subjects, site: GlucoseUnitDefaults.MgDl, zone: "America/New_York", ownerTimeFormat: "12")));
+
+        using var document = JsonDocument.Parse(site.Bot.Bodies.Single());
+        var display = document.RootElement.GetProperty("recipient").GetProperty("display");
+        display.GetProperty("glucoseUnits").GetString().Should().Be(units);
+        display.GetProperty("timeZone").GetString().Should().Be("America/New_York");
+        display.GetProperty("timeFormat").GetString().Should().Be(timeFormat);
+    }
+
+    private static (bool CanSetTherapy, bool CanChangeRule, bool HasFullAccess) RecipientIn(string body)
+    {
+        using var document = JsonDocument.Parse(body);
+        var recipient = document.RootElement.GetProperty("recipient");
+        return (
+            recipient.GetProperty("canSetTherapy").GetBoolean(),
+            recipient.GetProperty("canChangeRule").GetBoolean(),
+            recipient.GetProperty("hasFullAccess").GetBoolean());
     }
 
     [Fact]
@@ -374,6 +459,70 @@ public class AlertChannelMembershipPostgresTests(AlertChannelMembershipPostgresT
         site.Bot.Bodies.Should().ContainSingle();
     }
 
+    [Fact]
+    public async Task Removing_a_member_stops_a_number_typed_in_before_they_linked_it()
+    {
+        var site = await SeedAsync("typed-linked-remove", accessEndsAt: null);
+        var number = PhoneNumber();
+        var rule = await SaveRuleAsync(site, ChannelType.WhatsAppDm, number);
+        await LinkWhatsAppAsync(site, number);
+        await FireAsync(site, rule);
+        site.Bot.Bodies.Should().ContainSingle("the number goes to the guest who linked it");
+
+        await RemoveGuestAsync(site);
+        var delivery = await FireAsync(site, rule);
+
+        site.Bot.Bodies.Should().ContainSingle("the removed guest's number gets no more of the site's alerts");
+        delivery.Status.Should().Be("failed");
+        delivery.LastError.Should().StartWith("Stopped at");
+        (await ChannelAsync(site, rule)).StopsAt.Should().Be(Now.UtcDateTime);
+    }
+
+    [Fact]
+    public async Task Removing_a_member_leaves_a_number_they_never_linked_a_stop_that_is_sooner_and_a_direct_message()
+    {
+        var site = await SeedAsync("typed-linked-others", accessEndsAt: null);
+        var stranger = await SaveRuleAsync(site, ChannelType.WhatsAppDm, PhoneNumber());
+        var otherSite = await SeedAsync("typed-linked-other-site", accessEndsAt: null);
+        var otherCaretaker = (await otherSite.Members.FindRoleIdBySlugAsync(otherSite.Tenant, RoleSeeds.Caretaker, CancellationToken.None))!.Value;
+        (await otherSite.Members.AddMemberAsync(
+                new NewTenantMember(otherSite.Tenant, site.Guest, [otherCaretaker]) { How = MembershipJoinHow.Direct, By = null },
+                CancellationToken.None))
+            .Should().BeTrue();
+        var linkedElsewhereNumber = PhoneNumber();
+        var linkedElsewhere = await SaveRuleAsync(site, ChannelType.WhatsAppDm, linkedElsewhereNumber);
+        await LinkWhatsAppAsync(site, linkedElsewhereNumber, otherSite.Tenant);
+        var number = PhoneNumber();
+        var sooner = Now.UtcDateTime.AddHours(-1);
+        var stopped = await SaveRuleAsync(site, ChannelType.WhatsAppDm, number, site.Guest, sooner);
+        await LinkWhatsAppAsync(site, number);
+        var toMember = await SaveRuleAsync(site, ChannelType.WhatsAppDm, number);
+        (await ChannelAsync(site, toMember)).RecipientSubjectId.Should().Be(site.Guest);
+
+        await RemoveGuestAsync(site);
+
+        (await ChannelAsync(site, stranger)).StopsAt.Should().BeNull();
+        (await ChannelAsync(site, linkedElsewhere)).StopsAt.Should().BeNull("the guest linked that number on another site, and that link stays");
+        (await ChannelAsync(site, stopped)).StopsAt.Should().Be(sooner);
+        (await ChannelAsync(site, toMember)).StopsAt.Should().BeNull("a channel to a member is judged by that member, not by a stop");
+    }
+
+    [Fact]
+    public async Task Deleting_an_account_stops_a_number_typed_in_before_it_was_linked()
+    {
+        var site = await SeedAsync("typed-linked-deleted", accessEndsAt: null);
+        var number = PhoneNumber();
+        var rule = await SaveRuleAsync(site, ChannelType.WhatsAppDm, number);
+        await LinkWhatsAppAsync(site, number);
+
+        await DeleteGuestAsync(site);
+        var delivery = await FireAsync(site, rule);
+
+        site.Bot.Bodies.Should().BeEmpty();
+        delivery.LastError.Should().StartWith("Stopped at");
+        (await ChannelAsync(site, rule)).StopsAt.Should().Be(Now.UtcDateTime);
+    }
+
     /// <summary>
     /// The notices one reconcile of <paramref name="ruleIds"/> raises for an owner who holds none, by
     /// channel id, with the metadata each carries.
@@ -385,27 +534,30 @@ public class AlertChannelMembershipPostgresTests(AlertChannelMembershipPostgresT
         var notifications = new Mock<Nocturne.Core.Contracts.Notifications.IInAppNotificationService>();
         notifications.Setup(n => n.GetActiveNotificationsAsync(owner, It.IsAny<CancellationToken>())).ReturnsAsync([]);
         notifications.Setup(n => n.CreateNotificationUnlessActiveAsync(
-                owner, NotificationSubjectNaming.AlertChannelNotSending, It.IsAny<string>(), It.IsAny<string>(),
+                owner, InAppNotificationType.AlertChannelNotSending, It.IsAny<string>(), It.IsAny<string>(),
                 It.IsAny<Nocturne.Core.Models.NotificationCategory?>(), It.IsAny<string?>(), It.IsAny<string?>(),
                 It.IsAny<Dictionary<string, object>?>(), It.IsAny<CancellationToken>()))
-            .Callback((string _, string _, string _, string sourceId, Nocturne.Core.Models.NotificationCategory? _, string? _,
+            .Callback((string _, InAppNotificationType _, string _, string sourceId, Nocturne.Core.Models.NotificationCategory? _, string? _,
                 string? _, Dictionary<string, object>? metadata, CancellationToken _) => raised[sourceId] = metadata)
             .ReturnsAsync(true);
         var owners = new Mock<Nocturne.Core.Contracts.Identity.ITenantOwnerResolver>();
         owners.Setup(o => o.GetOwnerSubjectIdsAsync(site.Tenant, It.IsAny<CancellationToken>())).ReturnsAsync([owner]);
-        var tenantAccessor = new Mock<ITenantAccessor>();
-        tenantAccessor.Setup(a => a.TenantId).Returns(site.Tenant);
+        var tenantAccessor = SettableTenantAccessor.Resolved(site.Tenant);
         AlertRuleSnapshot[] enabled =
         [
             .. ruleIds.Select(rule => new AlertRuleSnapshot(
                 rule, site.Tenant, "Urgent low", AlertConditionType.Threshold, "{}", AlertRuleSeverity.Critical, "{}", 0, false, null)),
         ];
         await new AlertChannelNotice(
-                new AlertRuleRepository(site.Contexts, site.Clock), site.Members,
-                new SubjectRepository(site.Contexts, AccountLinkRoutes.Off), site.Contexts, owners.Object,
-                notifications.Object, tenantAccessor.Object, new AlertChannelNoticeLog(site.Clock),
+                new SubjectRepository(site.Contexts, AccountLinkRoutes.Off, time: TimeProvider.System), owners.Object,
+                notifications.Object, tenantAccessor, new AlertChannelNoticeLog(site.Clock),
                 NullLogger<AlertChannelNotice>.Instance)
-            .CheckAsync(enabled, site.UtcNow, CancellationToken.None);
+            .CheckAsync(
+                enabled,
+                await RuleChannelStates.LoadAsync(
+                    [.. ruleIds], new AlertRuleRepository(site.Contexts, site.Clock), site.Tenant, site.UtcNow,
+                    site.Members, site.Contexts, TestRelayGate.Off, CancellationToken.None),
+                CancellationToken.None);
         return raised;
     }
 
@@ -414,10 +566,10 @@ public class AlertChannelMembershipPostgresTests(AlertChannelMembershipPostgresT
         var contexts = new SuppliedContextFactory(() => Context(Guid.Empty));
         var deletion = new SubjectDeletion(
             contexts,
-            new SubjectRepository(contexts, AccountLinkRoutes.Off),
-            new TenantMembershipRepository(contexts, AccountLinkRoutes.Off),
-            new GrantRevocationService(new GuestSessionCacheService(new MemoryCache(new MemoryCacheOptions()))),
-            Mock.Of<IAuthAuditService>(),
+            new SubjectRepository(contexts, AccountLinkRoutes.Off, time: TimeProvider.System),
+            AccountLinkRoutes.Off,
+            new GrantRevocationService(new GuestSessionCacheService(new MemoryCache(new MemoryCacheOptions())), new MemoryCache(new MemoryCacheOptions())),
+            new NoProviderGrants(),
             site.Clock,
             InertTeamStaff.Announcer(),
             InertTeamStaff.Sites(),
@@ -486,16 +638,7 @@ public class AlertChannelMembershipPostgresTests(AlertChannelMembershipPostgresT
     private async Task RejoinAsync(Site site)
     {
         var caretaker = (await site.Members.FindRoleIdBySlugAsync(site.Tenant, RoleSeeds.Caretaker, CancellationToken.None))!.Value;
-        await using var unit = await DbUnitOfWork.OpenForTenantAsync(site.Contexts, site.Tenant);
-        var members = new TenantMembershipRepository(unit, AccountLinkRoutes.Off);
-        await unit.CommitAsync(async ct =>
-        {
-            (await MembershipRemoval.ReplaceEndedAsync(
-                unit, members, new GrantRevocationService(new GuestSessionCacheService(new MemoryCache(new MemoryCacheOptions()))),
-                site.Tenant, site.Guest, site.UtcNow, ct)).Should().NotBeNull();
-            (await members.AddMemberAsync(new NewTenantMember(site.Tenant, site.Guest, [caretaker]) { How = MembershipJoinHow.Direct, By = null }, ct)).Should().BeTrue();
-            await unit.Context.SaveChangesAsync(ct);
-        });
+        (await TestTenantService.Build(site.Contexts, time: site.Clock).AddMemberAsync(site.Tenant, site.Guest, [caretaker], caller: null)).Should().BeTrue();
     }
 
     [Fact]

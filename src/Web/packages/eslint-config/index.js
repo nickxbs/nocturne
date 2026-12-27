@@ -38,6 +38,7 @@ const TEST_FILES = [
   "**/*.test-stub.svelte",
   "**/*-test-wrapper.svelte",
   "src/lib/test-stubs/**",
+  "src/lib/test-utils/**",
   "src/lib/test-fixtures/**",
   "e2e/**",
   "vitest.browser.setup.ts"
@@ -48,14 +49,67 @@ const BUILD_OUTPUT = ["build/", ".svelte-kit/", "dist/"];
 // The files the shadcn plugin is registered for; a block naming a shadcn rule must stay within them.
 export const SHADCN_FILES = ["**/*.svelte", "**/*.ts"];
 
+// A remote query's `error` is the unwrapped App.Error body, never an HttpError, so
+// isHttpError is false on it whatever the API answered. Only a rejected await or a caught
+// command error is an HttpError.
+const QUERY_ERROR_MESSAGE = "A query's `error` is the plain error body, not an HttpError, so isHttpError is always false on it. Read the status with errorStatus (in the app, from #lib/forms/submit-error.js).";
+const QUERY_ERROR_SYNTAX = [
+  {
+    selector: 'CallExpression[callee.name="isHttpError"][arguments.0.type="MemberExpression"][arguments.0.property.name="error"]',
+    message: QUERY_ERROR_MESSAGE
+  },
+  {
+    selector: 'CallExpression[callee.name="isHttpError"][arguments.0.type="ChainExpression"][arguments.0.expression.property.name="error"]',
+    message: QUERY_ERROR_MESSAGE
+  }
+];
+
+const queryErrorRules = {
+  files: ["**/*.ts"],
+  rules: { "no-restricted-syntax": ["error", ...QUERY_ERROR_SYNTAX] }
+};
+
+const RUNES = "state|derived|effect|props|bindable|inspect|host";
+const STORE_READ_MESSAGE =
+  "`$name` reads a svelte store, and this repository has none. Read the value without the `$`; `page` comes from $app/state.";
+const NOT_A_MEMBER_NAME = [
+  "MemberExpression[computed=false] > .property",
+  "Property[computed=false] > .key",
+  "PropertyDefinition[computed=false] > .key",
+  "MethodDefinition[computed=false] > .key",
+  "TSPropertySignature[computed=false] > .key",
+  "TSMethodSignature[computed=false] > .key",
+  "ImportSpecifier > .imported"
+].map((name) => `:not(${name})`).join("");
+// A rune is only ever called: `$state()`, `$state.raw()`, `$inspect().with()`.
+const NOT_CALLED = [
+  "CallExpression > .callee",
+  "CallExpression > MemberExpression.callee > .object",
+  "CallExpression > MemberExpression.callee > MemberExpression.object > .object"
+].map((call) => `:not(${call})`).join("");
+// svelte-check-native types `$name` as any when `name` is not a store, and svelte only fails on
+// it when it runs. No package uses stores.
+const STORE_READ_SYNTAX = [
+  {
+    selector: `Identifier[name=/^\\$(?!(?:${RUNES})$)[^$]/]${NOT_A_MEMBER_NAME}`,
+    message: STORE_READ_MESSAGE
+  },
+  {
+    selector: `Identifier[name=/^\\$(?:${RUNES})$/]${NOT_A_MEMBER_NAME}${NOT_CALLED}`,
+    message: STORE_READ_MESSAGE
+  }
+];
+
 // svelte-check types the bindings destructured from $props<T>() as any inside the
 // component. Beside a top-level binding named after a rune, svelte-check reads that
 // rune's other calls as store reads and leaves them untyped.
 const COMPONENT_SCRIPT_SYNTAX = [
+  ...STORE_READ_SYNTAX,
   {
     selector: 'CallExpression[callee.name="$props"][typeArguments]',
     message: "Type props with an interface: `let { a, b }: Props = $props()`. With $props<T>() svelte-check types the destructured props as any."
   },
+  ...QUERY_ERROR_SYNTAX,
   ...["state", "derived", "effect", "props"].flatMap((rune) =>
     [
       `VariableDeclaration > VariableDeclarator[id.name="${rune}"]`,
@@ -208,6 +262,7 @@ export function nodeConfig({ ignores = [] } = {}) {
     { languageOptions: { globals: { ...globals.node } } },
     { ignores: [...BUILD_OUTPUT, ...ignores] },
     typeRules,
+    queryErrorRules,
     iconImports(),
     testFilePolicy
   );
@@ -263,6 +318,11 @@ export function svelteConfig({
       rules: { "svelte/comment-directive": ["error", { reportUnusedDisableDirectives: true }] }
     },
     {
+      // A text that wuchale skips takes its comment in the expression: `label={/* @wc-include */ "min"}`.
+      files: ["**/*.svelte"],
+      rules: { "svelte/no-useless-mustaches": ["error", { ignoreIncludesComment: true }] }
+    },
+    {
       languageOptions: {
         globals: {
           ...globals.browser,
@@ -311,6 +371,7 @@ export function svelteConfig({
         ]
       : []),
     typeRules,
+    queryErrorRules,
     iconImports(restrictedImports),
     testFilePolicy,
     {

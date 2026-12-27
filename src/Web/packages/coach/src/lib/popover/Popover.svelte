@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { prefersReducedMotion } from "svelte/motion";
   import { Key } from "@nocturne/ui/keys";
   import {
     computePosition,
@@ -97,7 +98,11 @@
   $effect(() => {
     if (!overlayVisible) return;
     sentinel.push();
-    return () => sentinel.release();
+    ctx.setTipShown(true);
+    return () => {
+      sentinel.release();
+      ctx.setTipShown(false);
+    };
   });
 
   function updateSpotlightRect(element: Element) {
@@ -202,8 +207,10 @@
   // until the target arrives.
   function bringOnScreen(el: HTMLElement | undefined) {
     if (!el || isOnScreen(el)) return;
-    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    el.scrollIntoView({ block: "center", behavior: reduced ? "instant" : "smooth" });
+    el.scrollIntoView({
+      block: "center",
+      behavior: prefersReducedMotion.current ? "instant" : "smooth",
+    });
     revealedTarget = el;
   }
 
@@ -212,7 +219,8 @@
     if (!done) return;
     ctx.complete(done);
     const next = ctx.activeKey;
-    if (next && ctx.inSameSequence(done, next)) bringOnScreen(ctx.getMountedSteps(next)[0]?.element);
+    if (next && ctx.inSameSequence(done, next))
+      bringOnScreen(ctx.getMountedSteps(next)[0]?.element);
   }
   function handleBack() {
     if (localStep === 0) return;
@@ -261,8 +269,10 @@
       type="button"
       class="coach-popover__close"
       aria-label={ctx.labels.dismiss}
-      onclick={handleDismiss}>&times;</button
+      onclick={handleDismiss}
     >
+      &times;
+    </button>
     <h3 class="coach-popover__title">{currentRegistration.title}</h3>
     <p class="coach-popover__description">{currentRegistration.description}</p>
     <StepControls

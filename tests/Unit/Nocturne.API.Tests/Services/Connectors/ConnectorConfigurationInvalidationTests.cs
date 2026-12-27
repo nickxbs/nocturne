@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -63,14 +64,14 @@ public class ConnectorConfigurationInvalidationTests : IDisposable
         var nudge = new ConnectorPollerNudge();
         nudge.Subscribe(CanonicalName, _nudged.Add);
 
-        _configurations = new ConnectorConfigurationRepository(_dbContext.AsFactory());
+        _configurations = new ConnectorConfigurationRepository(_dbContext.AsFactory(), time: TimeProvider.System);
         _service = new ConnectorConfigurationService(
             _configurations,
-            new SubjectRepository(_dbContext.AsFactory(), AccountLinkRoutes.Off),
+            new SubjectRepository(_dbContext.AsFactory(), AccountLinkRoutes.Off, time: TimeProvider.System),
             new OAuthGrantRepository(_dbContext.AsFactory()),
             encryption.Object,
             Mock.Of<ISignalRBroadcastService>(),
-            Mock.Of<IAuditContext>(),
+            new TestAuditActor(),
             new ConfigurationBuilder().Build(),
             Mock.Of<IHostEnvironment>(),
             [new RecordingInvalidator(_invalidated), nudge],
@@ -113,6 +114,48 @@ public class ConnectorConfigurationInvalidationTests : IDisposable
         _invalidated.Should().BeEmpty();
         _nudged.Should().BeEmpty();
     }
+
+    [Fact]
+    public async Task APersonsWrite_EndsTheSignInHold_AndKeepsTheOtherState()
+    {
+        Func<Task>[] writes =
+        [
+            () => _service.SaveConfigurationAsync(ConnectorName, JsonDocument.Parse("{\"enabled\":true}")),
+            () => _service.SaveSecretsAsync(ConnectorName, new Dictionary<string, string> { ["password"] = "x" }, modifiedBy: null, saver: null),
+            () => _service.SetActiveAsync(ConnectorName, isActive: true),
+        ];
+        await writes[0]();
+
+        foreach (var write in writes)
+        {
+            await HoldAsync();
+
+            await write();
+
+            (await HeldAsync()).Should().BeFalse();
+            (await _configurations.GetVendorStateAsync(CanonicalName, "cursor", default))!.GetValue<int>().Should().Be(7);
+        }
+    }
+
+    [Fact]
+    public async Task SaveRuntimeSecretsAsync_LeavesTheSignInHold()
+    {
+        await _service.SetActiveAsync(ConnectorName, isActive: true);
+        await HoldAsync();
+
+        await _service.SaveRuntimeSecretsAsync(ConnectorName, new Dictionary<string, string> { ["refresh_token"] = "rotated" });
+
+        (await HeldAsync()).Should().BeTrue();
+    }
+
+    private async Task HoldAsync()
+    {
+        await _configurations.SetVendorStateAsync(CanonicalName, "cursor", JsonValue.Create(7), default);
+        await _configurations.SetVendorStateAsync(CanonicalName, ConnectorVendorStateKeys.SignInHold, new JsonObject(), default);
+    }
+
+    private async Task<bool> HeldAsync() =>
+        await _configurations.GetVendorStateAsync(CanonicalName, ConnectorVendorStateKeys.SignInHold, default) is not null;
 
     [Fact]
     public async Task SetActiveAsync_InvalidatesForTheTenant()

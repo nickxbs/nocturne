@@ -1,6 +1,7 @@
 using Nocturne.API.Services.Auth;
 using Nocturne.Core.Contracts.Identity;
 using Nocturne.Core.Contracts.Multitenancy;
+using Nocturne.Core.Models;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.Identity;
 using Nocturne.Infrastructure.Data.Repositories;
@@ -14,7 +15,9 @@ namespace Nocturne.API.Services.Identity;
 /// than the roles they could grant, or than their own access. Also the other team writes that change
 /// the team reasons of its staff (<see cref="TeamReasonWrites"/>): a staff member joining, being edited,
 /// being removed or leaving, a site stopping the team's access, the team being deleted, and an owner of
-/// a site changing what the access gives or deciding which of the team's staff reach it. Each of those, once committed, files or takes back
+/// a site changing what the access gives, deciding which of the team's staff reach it, or stopping one person
+/// through every team, and a manager changing the team's groups or which people its staff reach. Each of
+/// those, once committed, files or takes back
 /// the notices the owners of the sites are owed (<see cref="TeamStaffAnnouncer"/>).
 /// </summary>
 /// <remarks>
@@ -65,7 +68,7 @@ public sealed class TeamAccessService(
                 offered,
                 offered.FirstOrDefault(r => r.Slug == link.Suggestion.RoleSlug)?.Id,
                 link.Suggestion.LimitTo24Hours || site.Limited,
-                Earliest(link.Suggestion.AccessEndsAt, site.Membership.AccessEndsAt)));
+                TimeBounds.Earlier(link.Suggestion.AccessEndsAt, site.Membership.AccessEndsAt)));
         }
 
         return (new TeamAccessLinkDetails(
@@ -99,7 +102,7 @@ public sealed class TeamAccessService(
 
         var validation = await roles.ValidateRoleGrantAsync(grant.TenantId, grant.RoleIds, site.Scopes, ct);
         if (!validation.Ok)
-            return new TeamAccessApproval(null, validation.ErrorCode == RoleGrantValidation.ForeignRole
+            return new TeamAccessApproval(null, validation.Refusal.Code == RoleGrantValidation.ForeignRole
                 ? TeamAccessRefusal.RoleNotInTenant
                 : TeamAccessRefusal.RoleWiderThanApprover);
 
@@ -115,8 +118,8 @@ public sealed class TeamAccessService(
         AnnouncedAsync(TeamReasonWrites.EditAccessAsync(contexts, grantRevocation, tenantId, teamId, editor, terms, Now, ct));
 
     /// <inheritdoc cref="TeamReasonWrites.StopAsync"/>
-    public Task<bool> StopAsync(Guid tenantId, Guid teamId, CancellationToken ct) =>
-        AnnouncedAsync(TeamReasonWrites.StopAsync(contexts, grantRevocation, tenantId, teamId, Now, ct));
+    public Task<OwnerDecision> StopAsync(Guid tenantId, Guid teamId, Guid? stoppedBy, CancellationToken ct) =>
+        AnnouncedAsync(TeamReasonWrites.StopAsync(contexts, grantRevocation, tenantId, teamId, stoppedBy, Now, ct));
 
     /// <inheritdoc cref="TeamReasonWrites.DeleteTeamAsync"/>
     public Task<TeamDeletion> DeleteTeamAsync(Guid teamId, Guid callerSubjectId, CancellationToken ct) =>
@@ -155,8 +158,44 @@ public sealed class TeamAccessService(
 
     /// <inheritdoc cref="TeamRepository.LockStaffRuleAsync"/>
     public Task<OwnerDecision> SetStaffRuleAsync(
-        Guid tenantId, Guid teamId, Guid callerSubjectId, bool teamManagesStaff, CancellationToken ct) =>
-        AnnouncedAsync(TeamReasonWrites.SetStaffRuleAsync(contexts, grantRevocation, tenantId, teamId, callerSubjectId, teamManagesStaff, Now, ct));
+        Guid tenantId, Guid teamId, Guid callerSubjectId, string staffRule, CancellationToken ct) =>
+        AnnouncedAsync(TeamReasonWrites.SetStaffRuleAsync(contexts, grantRevocation, tenantId, teamId, callerSubjectId, staffRule, Now, ct));
+
+    /// <summary>
+    /// An owner of <paramref name="tenantId"/> stops <paramref name="subjectId"/> reaching it through any team
+    /// (<see cref="TeamRepository.LockStaffBlockAsync"/>).
+    /// </summary>
+    public Task<OwnerDecision> BlockStaffAsync(Guid tenantId, Guid callerSubjectId, Guid subjectId, CancellationToken ct) =>
+        AnnouncedAsync(TeamReasonWrites.BlockStaffAsync(contexts, grantRevocation, tenantId, callerSubjectId, subjectId, true, Now, ct));
+
+    /// <summary>
+    /// An owner of <paramref name="tenantId"/> lets <paramref name="subjectId"/> reach it through teams again
+    /// (<see cref="TeamRepository.LockStaffBlockAsync"/>).
+    /// </summary>
+    public Task<OwnerDecision> UnblockStaffAsync(Guid tenantId, Guid callerSubjectId, Guid subjectId, CancellationToken ct) =>
+        AnnouncedAsync(TeamReasonWrites.BlockStaffAsync(contexts, grantRevocation, tenantId, callerSubjectId, subjectId, false, Now, ct));
+
+    /// <summary>A manager takes a site out of the team's group (<see cref="TeamRepository.LockGroupPersonRemovalAsync"/>).</summary>
+    public Task<TeamGroupChange> RemoveGroupPersonAsync(Guid teamId, Guid callerSubjectId, Guid groupId, Guid tenantId, CancellationToken ct) =>
+        AnnouncedAsync(TeamReasonWrites.RemoveGroupPersonAsync(contexts, grantRevocation, teamId, callerSubjectId, groupId, tenantId, Now, ct));
+
+    /// <summary>A manager takes a staff member out of the team's group (<see cref="TeamRepository.LockGroupStaffRemovalAsync"/>).</summary>
+    public Task<TeamGroupChange> RemoveGroupStaffAsync(Guid teamId, Guid callerSubjectId, Guid groupId, Guid staffSubjectId, CancellationToken ct) =>
+        AnnouncedAsync(TeamReasonWrites.RemoveGroupStaffAsync(contexts, grantRevocation, teamId, callerSubjectId, groupId, staffSubjectId, Now, ct));
+
+    /// <summary>A manager puts sites and staff members in the team's group (<see cref="TeamRepository.LockGroupAdditionsAsync"/>).</summary>
+    public Task<TeamGroupChange> AddToGroupAsync(
+        Guid teamId, Guid callerSubjectId, Guid groupId, IReadOnlyCollection<Guid> tenantIds,
+        IReadOnlyCollection<Guid> staffSubjectIds, CancellationToken ct) =>
+        AnnouncedAsync(TeamReasonWrites.AddToGroupAsync(contexts, grantRevocation, teamId, callerSubjectId, groupId, tenantIds, staffSubjectIds, Now, ct));
+
+    /// <inheritdoc cref="TeamRepository.LockGroupDeletionAsync"/>
+    public Task<TeamGroupChange> DeleteGroupAsync(Guid teamId, Guid callerSubjectId, Guid groupId, CancellationToken ct) =>
+        AnnouncedAsync(TeamReasonWrites.DeleteGroupAsync(contexts, grantRevocation, teamId, callerSubjectId, groupId, Now, ct));
+
+    /// <inheritdoc cref="TeamRepository.LockStaffReachAsync"/>
+    public Task<TeamGroupChange> SetStaffReachAsync(Guid teamId, Guid callerSubjectId, string staffReach, CancellationToken ct) =>
+        AnnouncedAsync(TeamReasonWrites.SetStaffReachAsync(contexts, grantRevocation, teamId, callerSubjectId, staffReach, Now, ct));
 
     private DateTime Now => time.GetUtcNow().UtcDateTime;
 
@@ -166,9 +205,6 @@ public sealed class TeamAccessService(
         await announcer.AnnounceAsync(written.Notices);
         return written.Outcome;
     }
-
-    private static DateTime? Earliest(DateTime? a, DateTime? b) =>
-        a is { } x && b is { } y ? (x < y ? x : y) : a ?? b;
 
     /// <summary>
     /// The active sites where the caller's membership is in force and holds the owner role, with the

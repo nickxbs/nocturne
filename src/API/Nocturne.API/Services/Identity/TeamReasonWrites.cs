@@ -1,4 +1,5 @@
 using Nocturne.API.Services.Auth;
+using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.Identity;
 using Nocturne.Infrastructure.Data;
@@ -14,8 +15,9 @@ namespace Nocturne.API.Services.Identity;
 /// team being deleted, and a staff member being removed or leaving remove the reasons that stand on what
 /// goes. A staff member joining or being edited, a site approving the team's access, and a role a team's
 /// access gives being edited, and an owner of a site changing what the team's access gives, approving or
-/// declining a staff member or turning "the team manages its own staff" on or off, bring the reasons of the
-/// staff they reach into line with the team's rows.
+/// declining a staff member, setting who decides about the team's staff, or stopping one person through
+/// every team or removing the stop, and a manager changing the team's groups or which people its staff reach,
+/// bring the reasons of the staff they reach into line with the team's rows.
 /// A member whose last reason goes loses the membership with what a direct removal takes
 /// (<see cref="MembershipRemoval.StageLossAsync"/>), what they made stopped at once; a member whose end
 /// moves earlier has what they made capped at it.
@@ -39,16 +41,14 @@ internal static class TeamReasonWrites
     /// <summary>How many times <see cref="RunAsync{T}"/> runs a write that wrote nothing before it gives up.</summary>
     internal const int Attempts = 5;
 
-    /// <summary>Stops the team's access to <paramref name="tenantId"/>. False when it has none.</summary>
-    public static async Task<Written<bool>> StopAsync(
-        INocturneDbContextFactory contexts, GrantRevocationService grantRevocation, Guid tenantId, Guid teamId, DateTime now,
-        CancellationToken ct) =>
-        await RunWithNoticesAsync<bool>(
+    /// <inheritdoc cref="TeamRepository.LockAccessStopAsync"/>
+    public static Task<Written<OwnerDecision>> StopAsync(
+        INocturneDbContextFactory contexts, GrantRevocationService grantRevocation, Guid tenantId, Guid teamId, Guid? stoppedBy,
+        DateTime now, CancellationToken ct) =>
+        RunWithNoticesAsync<OwnerDecision>(
             "stop",
             token => DbUnitOfWork.OpenForTenantAsync(contexts, tenantId, token),
-            async (unit, token) => await TeamRepository.LockAccessStopAsync(unit, tenantId, teamId, token) is { } changes
-                ? (true, changes)
-                : (false, null),
+            async (unit, token) => await TeamRepository.LockAccessStopAsync(unit, tenantId, teamId, stoppedBy, now, token),
             grantRevocation, now, ct);
 
     /// <summary>
@@ -136,21 +136,83 @@ internal static class TeamReasonWrites
     /// <inheritdoc cref="TeamRepository.LockStaffRuleAsync"/>
     public static Task<Written<OwnerDecision>> SetStaffRuleAsync(
         INocturneDbContextFactory contexts, GrantRevocationService grantRevocation, Guid tenantId, Guid teamId,
-        Guid callerSubjectId, bool teamManagesStaff, DateTime now, CancellationToken ct) =>
+        Guid callerSubjectId, string staffRule, DateTime now, CancellationToken ct) =>
         RunWithNoticesAsync(
             "staff rule change",
             token => DbUnitOfWork.OpenForTenantAsync(contexts, tenantId, token),
-            (unit, token) => TeamRepository.LockStaffRuleAsync(unit, tenantId, teamId, callerSubjectId, teamManagesStaff, now, token),
+            (unit, token) => TeamRepository.LockStaffRuleAsync(unit, tenantId, teamId, callerSubjectId, staffRule, now, token),
+            grantRevocation, now, ct);
+
+    /// <inheritdoc cref="TeamRepository.LockStaffBlockAsync"/>
+    public static Task<Written<OwnerDecision>> BlockStaffAsync(
+        INocturneDbContextFactory contexts, GrantRevocationService grantRevocation, Guid tenantId, Guid callerSubjectId,
+        Guid subjectId, bool blocked, DateTime now, CancellationToken ct) =>
+        RunWithNoticesAsync(
+            blocked ? "staff block" : "staff unblock",
+            token => DbUnitOfWork.OpenForTenantAsync(contexts, tenantId, token),
+            (unit, token) => TeamRepository.LockStaffBlockAsync(unit, tenantId, callerSubjectId, subjectId, blocked, now, token),
+            grantRevocation, now, ct);
+
+    /// <inheritdoc cref="TeamRepository.LockGroupPersonRemovalAsync"/>
+    public static Task<Written<TeamGroupChange>> RemoveGroupPersonAsync(
+        INocturneDbContextFactory contexts, GrantRevocationService grantRevocation, Guid teamId, Guid callerSubjectId,
+        Guid groupId, Guid tenantId, DateTime now, CancellationToken ct) =>
+        RunWithNoticesAsync(
+            "group person removed",
+            token => DbUnitOfWork.OpenPlatformAsync(contexts, token),
+            (unit, token) => TeamRepository.LockGroupPersonRemovalAsync(unit, teamId, callerSubjectId, groupId, tenantId, now, token),
+            grantRevocation, now, ct);
+
+    /// <inheritdoc cref="TeamRepository.LockGroupStaffRemovalAsync"/>
+    public static Task<Written<TeamGroupChange>> RemoveGroupStaffAsync(
+        INocturneDbContextFactory contexts, GrantRevocationService grantRevocation, Guid teamId, Guid callerSubjectId,
+        Guid groupId, Guid staffSubjectId, DateTime now, CancellationToken ct) =>
+        RunWithNoticesAsync(
+            "group staff removed",
+            token => DbUnitOfWork.OpenPlatformAsync(contexts, token),
+            (unit, token) => TeamRepository.LockGroupStaffRemovalAsync(unit, teamId, callerSubjectId, groupId, staffSubjectId, now, token),
+            grantRevocation, now, ct);
+
+    /// <inheritdoc cref="TeamRepository.LockGroupAdditionsAsync"/>
+    public static Task<Written<TeamGroupChange>> AddToGroupAsync(
+        INocturneDbContextFactory contexts, GrantRevocationService grantRevocation, Guid teamId, Guid callerSubjectId,
+        Guid groupId, IReadOnlyCollection<Guid> tenantIds, IReadOnlyCollection<Guid> staffSubjectIds, DateTime now,
+        CancellationToken ct) =>
+        RunWithNoticesAsync(
+            "group additions",
+            token => DbUnitOfWork.OpenPlatformAsync(contexts, token),
+            (unit, token) => TeamRepository.LockGroupAdditionsAsync(
+                unit, teamId, callerSubjectId, groupId, tenantIds, staffSubjectIds, now, token),
+            grantRevocation, now, ct);
+
+    /// <inheritdoc cref="TeamRepository.LockGroupDeletionAsync"/>
+    public static Task<Written<TeamGroupChange>> DeleteGroupAsync(
+        INocturneDbContextFactory contexts, GrantRevocationService grantRevocation, Guid teamId, Guid callerSubjectId,
+        Guid groupId, DateTime now, CancellationToken ct) =>
+        RunWithNoticesAsync(
+            "group deletion",
+            token => DbUnitOfWork.OpenPlatformAsync(contexts, token),
+            (unit, token) => TeamRepository.LockGroupDeletionAsync(unit, teamId, callerSubjectId, groupId, now, token),
+            grantRevocation, now, ct);
+
+    /// <inheritdoc cref="TeamRepository.LockStaffReachAsync"/>
+    public static Task<Written<TeamGroupChange>> SetStaffReachAsync(
+        INocturneDbContextFactory contexts, GrantRevocationService grantRevocation, Guid teamId, Guid callerSubjectId,
+        string staffReach, DateTime now, CancellationToken ct) =>
+        RunWithNoticesAsync(
+            "staff reach change",
+            token => DbUnitOfWork.OpenPlatformAsync(contexts, token),
+            (unit, token) => TeamRepository.LockStaffReachAsync(unit, teamId, callerSubjectId, staffReach, now, token),
             grantRevocation, now, ct);
 
     /// <inheritdoc cref="TenantMembershipRepository.LockRoleEditAsync"/>
     public static Task<TenantRoleUpdate> EditRoleAsync(
         INocturneDbContextFactory contexts, GrantRevocationService grantRevocation, Guid tenantId, Guid roleId,
-        TenantRoleEdit edit, Guid? editorSubjectId, DateTime now, CancellationToken ct) =>
+        TenantRoleEdit edit, CallerStanding? editor, DateTime now, CancellationToken ct) =>
         RunAsync(
             "role edit",
             token => DbUnitOfWork.OpenForTenantAsync(contexts, tenantId, token),
-            (unit, token) => TenantMembershipRepository.LockRoleEditAsync(unit, tenantId, roleId, edit, editorSubjectId, now, token),
+            (unit, token) => TenantMembershipRepository.LockRoleEditAsync(unit, tenantId, roleId, edit, editor, now, token),
             grantRevocation, now, ct);
 
     /// <summary>
@@ -185,7 +247,9 @@ internal static class TeamReasonWrites
                 foreach (var subjectId in changes.EndingAt(site))
                     stops.Add((subjectId, await MadeByStop.StageAsync(unit, site, subjectId, now, token)));
 
-                List<OAuthGrantRecord> lostHere = [.. await changes.StageReasonsAtAsync(site, now, token)];
+                var capped = await changes.StageReasonsAtAsync(site, now, token);
+                grantRevocation.StageRouteEviction(capped.RouteHashes);
+                List<OAuthGrantRecord> lostHere = [.. capped.Grants];
                 foreach (var (subjectId, made) in stops)
                     lostHere.AddRange(await MembershipRemoval.StageLossAsync(unit, made, grantRevocation, site, subjectId, capAt: now, token));
 
@@ -206,7 +270,7 @@ internal static class TeamReasonWrites
     /// <see cref="Attempts"/> times. Returns with the outcome the notices the committed write owes the owners
     /// of the sites (<see cref="TeamReasonChanges.WithStaffNotices"/>), which the caller files.
     /// </summary>
-    /// <exception cref="InvalidOperationException">
+    /// <exception cref="TeamWriteContendedException">
     /// <paramref name="write"/> wrote nothing on every attempt: a staff member joined between each read and
     /// its locks, which only a flood of joins sustains.
     /// </exception>
@@ -234,7 +298,7 @@ internal static class TeamReasonWrites
             }
         }
 
-        throw new InvalidOperationException($"The {name} found a new staff member under its locks on each of {Attempts} attempts.");
+        throw new TeamWriteContendedException(name, Attempts);
     }
 
     /// <summary><see cref="RunWithNoticesAsync{T}"/> for a write that owes no notice.</summary>

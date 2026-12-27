@@ -11,6 +11,7 @@ using Nocturne.API.Services;
 using Nocturne.API.Services.Health.GoogleHealth;
 using Nocturne.API.Services.Health.Oura;
 using Nocturne.API.Services.ProfileActivations;
+using Nocturne.API.Services.Profiles;
 using Nocturne.API.Services.V4;
 using Nocturne.API.Tests.Health.GoogleHealth;
 using Nocturne.API.Tests.Infrastructure;
@@ -24,12 +25,14 @@ using Nocturne.Connectors.Oura.Configurations;
 using Nocturne.Core.Contracts.Audit;
 using Nocturne.Core.Contracts.Connectors;
 using Nocturne.Core.Contracts.Devices;
+using Nocturne.Core.Contracts.Events;
 using Nocturne.Core.Contracts.Glucose;
-using Nocturne.Core.Contracts.Multitenancy;
+using Nocturne.Core.Contracts.Profiles;
 using Nocturne.Core.Contracts.Profiles.Resolvers;
 using Nocturne.Core.Contracts.Treatments;
 using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Contracts.V4.Repositories;
+using Nocturne.Core.Models;
 using Nocturne.Core.Models.Connectors;
 using Nocturne.Core.Models.Services;
 using Nocturne.Infrastructure.Data;
@@ -65,6 +68,8 @@ public class DataSourceServiceDeleteConnectorDataTests : IDisposable
     private readonly Mock<IMeterGlucoseRepository> _meterGlucose = new();
     private readonly Mock<ICalibrationRepository> _calibrations = new();
     private readonly Mock<IConnectorConfigurationService> _connectorConfig = new();
+    private readonly Mock<IRecordChangePublisher> _changes = new();
+    private readonly Mock<IProfileProjectionService> _profiles = new();
 
     private readonly AuditContext _auditContext = new()
     {
@@ -98,13 +103,14 @@ public class DataSourceServiceDeleteConnectorDataTests : IDisposable
         NocturneDbContext context,
         IEnumerable<IConnectorDataPurge> dataPurges,
         params IConnectorPurgeGuard[] purgeGuards) => new(
-        new SourceOwnedDataRepository(context.AsFactory(), _auditContext),
-        new SourceOwnedDataRepository(context.AsFactory(), _auditContext),
-        new DemoDataPurgeRepository(context.AsFactory(), TimeProvider.System, Mock.Of<IServiceScopeFactory>()),
-        new ConnectorConfigurationRepository(context.AsFactory()),
+        new SourceOwnedDataRepository(context.AsFactory(), _auditContext, Mock.Of<IStatusOverrideKeeper>()),
+        new SourceOwnedDataRepository(context.AsFactory(), _auditContext, Mock.Of<IStatusOverrideKeeper>()),
+        new DemoDataPurgeRepository(context.AsFactory(), TimeProvider.System, Mock.Of<IServiceScopeFactory>(), Mock.Of<IStatusOverrideKeeper>()),
+        new ConnectorConfigurationRepository(context.AsFactory(), time: TimeProvider.System),
         _sensorGlucose.Object,
         _meterGlucose.Object,
-        _calibrations.Object,
+        _calibrations.Object, Mock.Of<ITherapySettingsRepository>(),
+        RemoteControl(context),
         _auditContext,
         _connectorConfig.Object,
         Nocturne.API.Tests.Infrastructure.ProfileActivationTestDeps.Writer(context),
@@ -156,7 +162,7 @@ public class DataSourceServiceDeleteConnectorDataTests : IDisposable
     }
 
     private static GoogleHealthPurgeGuard GoogleHealthGuard(GoogleHealthCoordinator coordinator, TimeSpan? gateTimeout = null) =>
-        new(coordinator, Mock.Of<ITenantAccessor>(tenant => tenant.TenantId == TenantId), gateTimeout);
+        new(coordinator, SettableTenantAccessor.Resolved(TenantId), gateTimeout);
 
     private void SeedOneOfEachType()
     {
@@ -363,7 +369,7 @@ public class DataSourceServiceDeleteConnectorDataTests : IDisposable
         {
             var result = await CreateService(ctx).DeleteConnectorDataAsync(ConnectorId);
             result.Success.Should().BeTrue();
-            result.DeletedCounts["Profiles"].Should().Be(5);
+            result.DeletedCounts["Profiles"].Should().Be(1);
         }
 
         await using var db = NewContext();
@@ -373,7 +379,7 @@ public class DataSourceServiceDeleteConnectorDataTests : IDisposable
     }
 
     [Fact]
-    public async Task Summary_CountsTheSourcesTherapySettingsAndSchedulesUnderProfiles()
+    public async Task Summary_CountsEachOfTheSourcesProfileStoresOnceUnderProfiles()
     {
         SeedProfileRows(_deviceId, "Imported");
         SeedProfileRows("loop", "Loop");
@@ -381,7 +387,7 @@ public class DataSourceServiceDeleteConnectorDataTests : IDisposable
         await using var ctx = NewContext();
         var summary = await CreateService(ctx).GetConnectorDataSummaryAsync(ConnectorId);
 
-        summary.RecordCounts.Should().BeEquivalentTo(new Dictionary<string, long> { ["Profiles"] = 5 });
+        summary.RecordCounts.Should().BeEquivalentTo(new Dictionary<string, long> { ["Profiles"] = 1 });
     }
 
     [Fact]
@@ -413,10 +419,11 @@ public class DataSourceServiceDeleteConnectorDataTests : IDisposable
             var writer = new ProfileActivationWriter(
                 ProfileActivationTestDeps.Repository(ctx), reresolver.Object);
             var service = new DataSourceService(
-                new SourceOwnedDataRepository(ctx.AsFactory(), _auditContext),
-                new SourceOwnedDataRepository(ctx.AsFactory(), _auditContext),
-                new DemoDataPurgeRepository(ctx.AsFactory(), TimeProvider.System, Mock.Of<IServiceScopeFactory>()),
-                new ConnectorConfigurationRepository(ctx.AsFactory()), _sensorGlucose.Object, _meterGlucose.Object, _calibrations.Object, _auditContext,
+                new SourceOwnedDataRepository(ctx.AsFactory(), _auditContext, Mock.Of<IStatusOverrideKeeper>()),
+                new SourceOwnedDataRepository(ctx.AsFactory(), _auditContext, Mock.Of<IStatusOverrideKeeper>()),
+                new DemoDataPurgeRepository(ctx.AsFactory(), TimeProvider.System, Mock.Of<IServiceScopeFactory>(), Mock.Of<IStatusOverrideKeeper>()),
+                new ConnectorConfigurationRepository(ctx.AsFactory(), time: TimeProvider.System), _sensorGlucose.Object, _meterGlucose.Object, _calibrations.Object, Mock.Of<ITherapySettingsRepository>(),
+                RemoteControl(ctx), _auditContext,
                 _connectorConfig.Object, writer, [], [], TimeProvider.System, NullLogger<DataSourceService>.Instance);
             (await service.DeleteConnectorDataAsync(ConnectorId)).Success.Should().BeTrue();
         }
@@ -666,7 +673,7 @@ public class DataSourceServiceDeleteConnectorDataTests : IDisposable
     {
         await using var ctx = NewContext();
         var state = new ConnectorStateStore(
-            new ConnectorConfigurationRepository(ctx.AsFactory()), NullLogger<ConnectorStateStore>.Instance);
+            new ConnectorConfigurationRepository(ctx.AsFactory(), time: TimeProvider.System), NullLogger<ConnectorStateStore>.Instance);
         var publisher = new Mock<IConnectorPublisher>();
         publisher.Setup(p => p.IsAvailable).Returns(true);
         publisher.Setup(p => p.Glucose).Returns(Mock.Of<IGlucosePublisher>());
@@ -683,8 +690,9 @@ public class DataSourceServiceDeleteConnectorDataTests : IDisposable
             NullLogger<Nocturne.Connectors.Nightscout.Services.NightscoutConnectorService>.Instance,
             Mock.Of<IRetryDelayStrategy>(),
             new ConnectorRegistration<NightscoutConnectorConfiguration>(config, "Nightscout"),
-            new Nocturne.Connectors.Nightscout.Services.NightscoutLookups(),
-            Nocturne.Tests.Shared.Mocks.MockTenantAccessor.Create().Object,
+            new Nocturne.Connectors.Core.Services.RecordLookups(),
+            SettableTenantAccessor.Resolved(),
+            TimeProvider.System,
             publisher.Object);
 
         await service.SyncDataAsync(
@@ -935,7 +943,7 @@ public class DataSourceServiceDeleteConnectorDataTests : IDisposable
     }
 
     private OuraImportPurgeGuard OuraGuard(TenantRunGuard runGuard) =>
-        new(runGuard, Mock.Of<ITenantAccessor>(tenant => tenant.TenantId == TenantId));
+        new(runGuard, SettableTenantAccessor.Resolved(TenantId));
 
     private static string OuraDataSourceId
     {
@@ -1103,14 +1111,182 @@ public class DataSourceServiceDeleteConnectorDataTests : IDisposable
         {
             var writer = new ProfileActivationWriter(ProfileActivationTestDeps.Repository(ctx), reresolver.Object);
             var service = new DataSourceService(
-                new SourceOwnedDataRepository(ctx.AsFactory(), _auditContext),
-                new SourceOwnedDataRepository(ctx.AsFactory(), _auditContext),
-                new DemoDataPurgeRepository(ctx.AsFactory(), TimeProvider.System, Mock.Of<IServiceScopeFactory>()),
-                new ConnectorConfigurationRepository(ctx.AsFactory()), _sensorGlucose.Object, _meterGlucose.Object, _calibrations.Object, _auditContext,
+                new SourceOwnedDataRepository(ctx.AsFactory(), _auditContext, Mock.Of<IStatusOverrideKeeper>()),
+                new SourceOwnedDataRepository(ctx.AsFactory(), _auditContext, Mock.Of<IStatusOverrideKeeper>()),
+                new DemoDataPurgeRepository(ctx.AsFactory(), TimeProvider.System, Mock.Of<IServiceScopeFactory>(), Mock.Of<IStatusOverrideKeeper>()),
+                new ConnectorConfigurationRepository(ctx.AsFactory(), time: TimeProvider.System), _sensorGlucose.Object, _meterGlucose.Object, _calibrations.Object, Mock.Of<ITherapySettingsRepository>(),
+                RemoteControl(ctx), _auditContext,
                 _connectorConfig.Object, writer, [], [], TimeProvider.System, NullLogger<DataSourceService>.Instance);
             (await service.DeleteWrittenDataAsync([Writer])).Success.Should().BeTrue();
         }
 
         reresolver.Verify(r => r.AfterProfilesChangedAsync(It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    private RemoteControlRegistrations RemoteControl(NocturneDbContext context) => new(
+        new RemoteControlRegistrationRepository(context.AsFactory()), _profiles.Object, _changes.Object,
+        NullLogger<RemoteControlRegistrations>.Instance);
+
+    private void SeedRemoteControlRegistrations(params (string DataSource, Guid? Writer)[] registrations)
+    {
+        using var db = NewContext();
+        foreach (var (dataSource, writer) in registrations)
+        {
+            db.RemoteControlRegistrations.Add(new RemoteControlRegistrationEntity
+            {
+                Id = Guid.CreateVersion7(), TenantId = TenantId, DataSource = dataSource,
+                DeviceToken = "fake-token", BundleIdentifier = "org.example.Trio", WriterGrantId = writer,
+            });
+        }
+
+        db.SaveChanges();
+    }
+
+    [Fact]
+    public async Task DeleteConnectorData_RemovesTheSourcesRemoteControlRegistrationOnly()
+    {
+        SeedRemoteControlRegistrations((_deviceId, null), ("trio", null));
+
+        await using (var ctx = NewContext())
+            (await CreateService(ctx).DeleteConnectorDataAsync(ConnectorId)).Success.Should().BeTrue();
+
+        await using var db = NewContext();
+        (await db.RemoteControlRegistrations.Select(r => r.DataSource).ToListAsync()).Should().Equal("trio");
+    }
+
+    [Fact]
+    public async Task DeleteWrittenData_RemovesTheWritersRemoteControlRegistrationOnly()
+    {
+        SeedRemoteControlRegistrations(("trio", Writer), ("loop", Sharer));
+
+        await using (var ctx = NewContext())
+            (await CreateService(ctx).DeleteWrittenDataAsync([Writer])).Success.Should().BeTrue();
+
+        await using var db = NewContext();
+        (await db.RemoteControlRegistrations.Select(r => r.DataSource).ToListAsync()).Should().Equal("loop");
+    }
+
+    [Fact]
+    public async Task DeleteWrittenData_AnnouncesTheProfileItsRegistrationWasServedOn()
+    {
+        SeedRemoteControlRegistrations(("trio", Writer));
+        _profiles.Setup(p => p.GetCurrentProfileAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Profile { Id = "doc" });
+
+        await using (var ctx = NewContext())
+            (await CreateService(ctx).DeleteWrittenDataAsync([Writer])).Success.Should().BeTrue();
+
+        _changes.Verify(c => c.PublishAsync(
+            It.Is<RecordsChanged>(changed => changed.Changes.Single().Updated.OfType<Profile>().Single().Id == "doc"),
+            It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task DeleteWrittenData_ThatRemovedARegistration_SucceedsWhenItsAnnouncementFails()
+    {
+        SeedRemoteControlRegistrations(("trio", Writer));
+        _profiles.Setup(p => p.GetCurrentProfileAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Profile { Id = "doc" });
+        _changes.Setup(c => c.PublishAsync(It.IsAny<RecordsChanged>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InvalidOperationException("the broadcast is down"));
+
+        await using (var ctx = NewContext())
+            (await CreateService(ctx).DeleteWrittenDataAsync([Writer])).Success.Should().BeTrue(
+                "the registration is deleted whether or not followers could be told");
+
+        await using var db = NewContext();
+        (await db.RemoteControlRegistrations.AnyAsync()).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task DeleteWrittenData_WithNoRegistrationToRemove_AnnouncesNoProfile()
+    {
+        SeedRemoteControlRegistrations(("loop", Sharer));
+
+        await using (var ctx = NewContext())
+            (await CreateService(ctx).DeleteWrittenDataAsync([Writer])).Success.Should().BeTrue();
+
+        _changes.Verify(c => c.PublishAsync(It.IsAny<RecordsChanged>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task DeleteDataSourceData_FindsASourceWhoseOnlyDataIsItsRegistration()
+    {
+        SeedRemoteControlRegistrations(("trio", null));
+
+        await using (var ctx = NewContext())
+            (await CreateService(ctx).DeleteDataSourceDataAsync("trio")).Success.Should().BeTrue();
+
+        await using var db = NewContext();
+        (await db.RemoteControlRegistrations.AnyAsync()).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task DeleteDataSourceData_FindsASourceWhoseOnlyLiveRowsAreSchedulesItsSettingsRowLeftBehind()
+    {
+        SeedProfileRows("orphan-source", "Imported");
+        await using (var seed = NewContext())
+            await seed.TherapySettings.Where(e => e.DataSource == "orphan-source")
+                .ExecuteUpdateAsync(s => s.SetProperty(e => e.DeletedAt, DateTime.UtcNow));
+
+        await using (var ctx = NewContext())
+        {
+            var result = await CreateService(ctx).DeleteDataSourceDataAsync("orphan-source");
+
+            result.Success.Should().BeTrue();
+            result.DeletedCounts.Should().Equal(new Dictionary<string, long> { ["Profiles"] = 1 });
+        }
+
+        await using var db = NewContext();
+        (await LiveProfileRowsAsync(db, "orphan-source")).Should().Equal(0, 0, 0, 0, 0);
+    }
+
+    private static Nocturne.Core.Models.V4.RemoteControlRegistration Registered(string dataSource) => new()
+    {
+        DataSource = dataSource, DeviceToken = $"fake-token-{dataSource}", BundleIdentifier = "org.example.Trio",
+        IsAPNSProduction = false,
+    };
+
+    /// <summary>Registers <paramref name="dataSource"/> as the endpoint does, so what it serves is remembered.</summary>
+    private async Task RegisterAsync(string dataSource, Guid? writer)
+    {
+        await using (var ctx = NewContext())
+            await new RemoteControlRegistrationRepository(ctx.AsFactory()).PutAsync(Registered(dataSource));
+
+        await using var db = NewContext();
+        (await db.RemoteControlRegistrations.SingleAsync(r => r.DataSource == dataSource)).WriterGrantId = writer;
+        await db.SaveChangesAsync();
+    }
+
+    private async Task<IEnumerable<string>> ServedEchoesAsync()
+    {
+        await using var ctx = NewContext();
+        return (await new RemoteControlRegistrationRepository(ctx.AsFactory()).GetServedEchoesAsync()).Select(e => e.Fields);
+    }
+
+    [Fact]
+    public async Task DeleteDataSourceData_ForgetsWhatTheSourcesRegistrationServed()
+    {
+        await RegisterAsync("trio", null);
+        await RegisterAsync("loop", null);
+
+        await using (var ctx = NewContext())
+            (await CreateService(ctx).DeleteDataSourceDataAsync("trio")).Success.Should().BeTrue();
+
+        (await ServedEchoesAsync()).Should().Equal(
+            [ProfileUploaderFields.EchoOf(Registered("loop")).Fields], "nothing of a purged source is kept");
+    }
+
+    [Fact]
+    public async Task DeleteWrittenData_ForgetsWhatTheWritersRegistrationServed()
+    {
+        await RegisterAsync("trio", Writer);
+        await RegisterAsync("loop", Sharer);
+
+        await using (var ctx = NewContext())
+            (await CreateService(ctx).DeleteWrittenDataAsync([Writer])).Success.Should().BeTrue();
+
+        (await ServedEchoesAsync()).Should().Equal(
+            [ProfileUploaderFields.EchoOf(Registered("loop")).Fields], "nothing of a purged writer is kept");
     }
 }

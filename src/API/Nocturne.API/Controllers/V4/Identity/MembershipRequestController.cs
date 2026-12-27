@@ -2,6 +2,7 @@ using Nocturne.API.Authorization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Nocturne.API.Attributes;
+using Nocturne.API.Controllers.V4.Base;
 using OpenApi.Remote.Attributes;
 using Nocturne.API.Extensions;
 using Nocturne.Core.Contracts.Identity;
@@ -30,7 +31,8 @@ public class MembershipRequestController(
     [HttpPost]
     [Authorize]
     [DenyDemoSubject]
-    [RemoteCommand(Invalidates = ["GetMyRequest"])]
+    [DenyRemoteSession]
+    [RemoteCommand]
     [ProducesResponseType(typeof(CreateMembershipRequestResult), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status409Conflict)]
@@ -50,7 +52,7 @@ public class MembershipRequestController(
             return Problem(detail: result.Error, statusCode: StatusCodes.Status409Conflict, title: "Conflict");
 
         if (!result.Success)
-            return BadRequest(result);
+            return this.BadRequestProblem(result.Error!);
 
         return Ok(result);
     }
@@ -60,7 +62,6 @@ public class MembershipRequestController(
     /// </summary>
     [HttpGet("mine")]
     [Authorize]
-    [RemoteQuery]
     [ProducesResponseType(typeof(MembershipRequestDto), StatusCodes.Status200OK)]
     public async Task<IActionResult> GetMyRequest(CancellationToken ct)
     {
@@ -123,15 +124,23 @@ public class MembershipRequestController(
         if (AccessEndRequest.Refusal(HttpContext, accessEndsAt, time.GetUtcNow().UtcDateTime) is (var status, var detail))
             return Problem(detail: detail, statusCode: status);
 
-        var result = await membershipRequestService.ApproveRequestAsync(
-            id, tenantId, request.RoleIds, subjectId.Value, ceiling.Scopes,
-            accessEndsAt, ceiling.HistoryClamped, ct);
+        DecideMembershipRequestResult result;
+        try
+        {
+            result = await membershipRequestService.ApproveRequestAsync(
+                id, tenantId, request.RoleIds, subjectId.Value, ceiling.Scopes,
+                accessEndsAt, HttpContext.MemberCaller(), ceiling.HistoryClamped, ct);
+        }
+        catch (CallerAccessLoweredException lowered)
+        {
+            return await this.JudgeAgainAsync(lowered, Scope.MembersManage, () => ApproveRequest(id, request, time, ct));
+        }
 
         if (result.Code is { } code)
             return this.ProblemWithCode(code, result.Error, StatusCodes.Status403Forbidden);
 
         if (!result.Success)
-            return BadRequest(result);
+            return this.BadRequestProblem(result.Error!);
 
         return Ok(result);
     }
@@ -157,7 +166,7 @@ public class MembershipRequestController(
             id, tenantId, subjectId.Value, ct);
 
         if (!result.Success)
-            return BadRequest(result);
+            return this.BadRequestProblem(result.Error!);
 
         return Ok(result);
     }

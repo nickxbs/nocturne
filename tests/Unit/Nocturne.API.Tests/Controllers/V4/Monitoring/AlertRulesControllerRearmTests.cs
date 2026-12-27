@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging;
 using Moq;
 using Nocturne.API.Controllers.V4.Monitoring;
 using Nocturne.API.Services.Alerts;
+using Nocturne.API.Tests.Services.Relay;
 using Nocturne.API.Tests.TestDoubles;
 using Nocturne.Core.Contracts.Alerts;
 using Nocturne.Core.Models.Alerts;
@@ -13,7 +14,6 @@ using Nocturne.Infrastructure.Data.Repositories;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Infrastructure.Data.Services;
 using Nocturne.Tests.Shared.Infrastructure;
-using Nocturne.Tests.Shared.Mocks;
 using Xunit;
 
 namespace Nocturne.API.Tests.Controllers.V4.Monitoring;
@@ -28,13 +28,13 @@ public class AlertRulesControllerRearmTests
     private static readonly Guid Tenant = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
     private static readonly Guid RuleId = Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
 
-    private const string Body = """{"direction":"below","value":70}""";
-    private const string Resolve = """{"type":"threshold","threshold":{"direction":"above","value":80}}""";
+    private const string Body = """{"schema_version":2,"operator":"<","value":70}""";
+    private const string Resolve = """{"schema_version":2,"type":"threshold","threshold":{"operator":">","value":80}}""";
 
     private static readonly DateTime NextChange = new(2026, 1, 5, 12, 10, 0, DateTimeKind.Utc);
 
     private static async Task<(AlertRulesController Controller, NocturneDbContext Db)> CreateAsync(
-        AlertRuleEvaluationGate? gate = null, int? glucoseFreshnessMinutes = null)
+        AlertRuleEvaluationGate? gate = null, int? glucoseFreshnessMinutes = null, bool awaitingRearm = true)
     {
         var options = new DbContextOptionsBuilder<NocturneDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString())
@@ -57,7 +57,7 @@ public class AlertRulesControllerRearmTests
             AlertRuleId = RuleId,
             TenantId = Tenant,
             State = "idle",
-            AwaitingRearm = true,
+            AwaitingRearm = awaitingRearm,
             NextChangeAt = NextChange,
             NextChangeKnown = true,
         });
@@ -66,22 +66,24 @@ public class AlertRulesControllerRearmTests
         var validator = new Mock<IAlertRuleConditionValidator>();
         validator
             .Setup(v => v.Validate(
-                It.IsAny<AlertConditionType>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string?>(), It.IsAny<string?>()))
+                It.IsAny<AlertConditionType>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<AlertRenotify?>()))
             .Returns([]);
         var controller = new AlertRulesController(
+            TestRelayGate.Off,
             new TestNocturneDbContextFactory(db),
             new TenantMembershipRepository(new TestNocturneDbContextFactory(db), AccountLinkRoutes.Off),
-            new SubjectRepository(new TestNocturneDbContextFactory(db), AccountLinkRoutes.Off),
+            new SubjectRepository(new TestNocturneDbContextFactory(db), AccountLinkRoutes.Off, time: TimeProvider.System),
             new AlertRepository(new TestNocturneDbContextFactory(db)),
             new AlertRuleRepository(new TestNocturneDbContextFactory(db), TimeProvider.System),
-            MockTenantAccessor.Create(db.TenantId).Object,
+            new DndWindowRepository(new TestNocturneDbContextFactory(db), TimeProvider.System),
+            SettableTenantAccessor.Resolved(db.TenantId),
             Mock.Of<IAlertReferenceService>(),
             Mock.Of<IAlertDeliveryService>(),
             Mock.Of<IRuleScopeClassifier>(),
             validator.Object,
             Mock.Of<ISecretEncryptionService>(),
             Rearms.Unannounced(gate),
-            new AlertRuleRetirement(Mock.Of<IExcursionTracker>(), Mock.Of<IExcursionResolutionHandler>(), Mock.Of<IUnevaluableRuleNotice>()),
+            new AlertRuleRetirement(Mock.Of<IExcursionTracker>(), Mock.Of<IExcursionResolutionHandler>(), Mock.Of<IUnevaluableRuleNotice>(), Mock.Of<IAlertSupersessionCheck>()),
             Mock.Of<ILogger<AlertRulesController>>(), TimeProvider.System);
         return (controller, db);
     }
@@ -101,8 +103,8 @@ public class AlertRulesControllerRearmTests
 
     public static TheoryData<string, Func<UpdateAlertRuleRequest, UpdateAlertRuleRequest>> ConditionEdits => new()
     {
-        { "body", r => { r.ConditionParams = JsonSerializer.Deserialize<JsonElement>("""{"direction":"below","value":60}"""); return r; } },
-        { "auto-resolve tree", r => { r.AutoResolveParams = JsonSerializer.Deserialize<JsonElement>("""{"type":"threshold","threshold":{"direction":"above","value":90}}"""); return r; } },
+        { "body", r => { r.ConditionParams = JsonSerializer.Deserialize<JsonElement>("""{"schema_version":2,"operator":"<","value":60}"""); return r; } },
+        { "auto-resolve tree", r => { r.AutoResolveParams = JsonSerializer.Deserialize<JsonElement>("""{"schema_version":2,"type":"threshold","threshold":{"operator":">","value":90}}"""); return r; } },
         { "auto-resolve off", r => { r.AutoResolveEnabled = false; return r; } },
         { "disabled", r => { r.IsEnabled = false; return r; } },
         { "on_unknown", r => { r.OnUnknown = AlertRuleOnUnknown.Met; return r; } },
@@ -123,10 +125,10 @@ public class AlertRulesControllerRearmTests
 
     [Theory]
     [MemberData(nameof(ConditionEdits))]
-    public async Task An_edit_of_the_conditions_or_enablement_drops_the_next_change(
+    public async Task An_edit_of_the_conditions_or_enablement_drops_the_next_change_of_a_rule_that_awaits_no_rearm(
         string edit, Func<UpdateAlertRuleRequest, UpdateAlertRuleRequest> change)
     {
-        var (controller, db) = await CreateAsync();
+        var (controller, db) = await CreateAsync(awaitingRearm: false);
 
         await controller.UpdateRule(RuleId, change(Unchanged()), CancellationToken.None);
 
@@ -165,6 +167,17 @@ public class AlertRulesControllerRearmTests
     }
 
     [Fact]
+    public async Task A_save_leaves_the_rule_free_for_its_next_evaluation()
+    {
+        var gate = new AlertRuleEvaluationGate();
+        var (controller, _) = await CreateAsync(gate);
+
+        await controller.SetRuleEnabled(RuleId, new() { Enabled = false }, CancellationToken.None);
+
+        gate.StripeCount.Should().Be(0, "an evaluation waits for ever for a lease the save keeps");
+    }
+
+    [Fact]
     public async Task Another_edit_keeps_the_hold()
     {
         var (controller, db) = await CreateAsync();
@@ -181,9 +194,9 @@ public class AlertRulesControllerRearmTests
     {
         var (controller, db) = await CreateAsync();
         var request = Unchanged();
-        request.ConditionParams = JsonSerializer.Deserialize<JsonElement>("""{ "value": 70, "direction": "below" }""");
+        request.ConditionParams = JsonSerializer.Deserialize<JsonElement>("""{ "schema_version": 2, "value": 70, "operator": "<" }""");
         request.AutoResolveParams = JsonSerializer.Deserialize<JsonElement>(
-            """{ "threshold": { "value": 80, "direction": "above" }, "type": "threshold" }""");
+            """{ "schema_version": 2, "threshold": {"value": 80, "operator": ">"}, "type": "threshold" }""");
 
         await controller.UpdateRule(RuleId, request, CancellationToken.None);
 
@@ -199,16 +212,16 @@ public class AlertRulesControllerRearmTests
         var (controller, db) = await CreateAsync();
         var stored = await db.AlertRules.SingleAsync(r => r.Id == RuleId);
         stored.ConditionType = AlertConditionType.SignalLoss;
-        stored.ConditionParams = """{"timeout_minutes":15.0}""";
+        stored.ConditionParams = """{"schema_version":2,"timeout_minutes":15.0}""";
         await db.SaveChangesAsync();
         var request = Unchanged();
         request.ConditionType = AlertConditionType.SignalLoss;
-        request.ConditionParams = JsonSerializer.Deserialize<JsonElement>("""{"timeout_minutes":15}""");
+        request.ConditionParams = JsonSerializer.Deserialize<JsonElement>("""{"schema_version":2,"timeout_minutes":15}""");
 
         await controller.UpdateRule(RuleId, request, CancellationToken.None);
 
         (await db.AlertRules.AsNoTracking().SingleAsync(r => r.Id == RuleId)).ConditionParams
-            .Should().Be("""{"timeout_minutes":15}""");
+            .Should().Be("""{"schema_version":2,"timeout_minutes":15}""");
         (await AwaitingRearm(db)).Should().BeFalse();
     }
 
@@ -219,13 +232,13 @@ public class AlertRulesControllerRearmTests
         var (controller, db) = await CreateAsync(gate);
         var evaluation = await gate.AcquireAsync(RuleId, CancellationToken.None);
 
-        var toggle = controller.ToggleRule(RuleId, CancellationToken.None);
+        var save = controller.SetRuleEnabled(RuleId, new() { Enabled = false }, CancellationToken.None);
         await Task.Delay(100);
-        toggle.IsCompleted.Should().BeFalse();
+        save.IsCompleted.Should().BeFalse();
         (await AwaitingRearm(db)).Should().BeTrue();
 
         evaluation.Dispose();
-        await toggle.WaitAsync(Eventually.DefaultPatience);
+        await save.WaitAsync(Eventually.DefaultPatience);
         (await AwaitingRearm(db)).Should().BeFalse();
     }
 
@@ -237,11 +250,11 @@ public class AlertRulesControllerRearmTests
         await SetHold(db, false);
         var evaluation = await gate.AcquireAsync(RuleId, CancellationToken.None);
 
-        var toggle = controller.ToggleRule(RuleId, CancellationToken.None);
+        var save = controller.SetRuleEnabled(RuleId, new() { Enabled = false }, CancellationToken.None);
         await Task.Delay(100);
         await SetHold(db, true);
         evaluation.Dispose();
-        await toggle.WaitAsync(Eventually.DefaultPatience);
+        await save.WaitAsync(Eventually.DefaultPatience);
 
         (await AwaitingRearm(db)).Should().BeFalse();
     }
@@ -254,12 +267,12 @@ public class AlertRulesControllerRearmTests
         var evaluation = await gate.AcquireAsync(RuleId, CancellationToken.None);
         using var request = new CancellationTokenSource();
 
-        var toggle = controller.ToggleRule(RuleId, request.Token);
+        var save = controller.SetRuleEnabled(RuleId, new() { Enabled = false }, request.Token);
         await Task.Delay(100);
         await request.CancelAsync();
         evaluation.Dispose();
 
-        await toggle.Invoking(t => t.WaitAsync(Eventually.DefaultPatience))
+        await save.Invoking(t => t.WaitAsync(Eventually.DefaultPatience))
             .Should().ThrowAsync<OperationCanceledException>();
         (await db.AlertRules.AsNoTracking().SingleAsync(r => r.Id == RuleId)).IsEnabled.Should().BeTrue();
         (await AwaitingRearm(db)).Should().BeTrue();
@@ -273,12 +286,22 @@ public class AlertRulesControllerRearmTests
     }
 
     [Fact]
-    public async Task A_toggle_rearms_the_rule()
+    public async Task Turning_a_rule_off_rearms_it()
     {
         var (controller, db) = await CreateAsync();
 
-        await controller.ToggleRule(RuleId, CancellationToken.None);
+        await controller.SetRuleEnabled(RuleId, new() { Enabled = false }, CancellationToken.None);
 
         (await AwaitingRearm(db)).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Setting_a_rule_on_that_is_on_keeps_its_hold()
+    {
+        var (controller, db) = await CreateAsync();
+
+        await controller.SetRuleEnabled(RuleId, new() { Enabled = true }, CancellationToken.None);
+
+        (await AwaitingRearm(db)).Should().BeTrue();
     }
 }

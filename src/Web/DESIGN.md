@@ -159,6 +159,7 @@ Defined in `packages/ui/src/styles/nocturne-theme.css`. Each token family has ex
 - **Glucose range:** `--glucose-very-low`, `--glucose-low`, `--glucose-in-range`, `--glucose-tight-range`, `--glucose-high`, and `--glucose-very-high`. `--glucose-high` is violet, not orange, so low and high are never confused.
 - **Therapy:** `--insulin` (bolus and IOB), `--basal` (scheduled and temp basal are told apart by lightness, not hue), and `--carbs`.
 - **Record-kind text grade:** `--entry-bolus`, `--entry-basal`, `--entry-carbs`, `--entry-bg-check`, and `--entry-device-event` are the same hues as the chart tokens, held at 4.5:1 on the page and on their own 10–20% tints. Use them for text, icons, and chip labels. The chart tokens are for fills and strokes only.
+- **Glucose text grade:** `--glucose-very-low-text`, `--glucose-low-text`, `--glucose-in-range-text`, `--glucose-high-text`, and `--glucose-very-high-text` are the same hues as the range fills, held at 4.5:1 on the page, a card, and a popover in every theme. Use them for a reading, a range name, or an icon in a range's colour. Text on a range's fill takes `--glucose-*-foreground`.
 - **Severity:** `--severity-urgent`, `--severity-hazard`, `--severity-warn`, and `--severity-info` cover notification and tracker urgency, as text and tints. Each scheme sets its own lightness. `--severity-info` is blue, never green.
 - **System events and status:** `--system-event-*` and `--status-*` (critical, warning, normal, info).
 - **Pump modes, predictions, GRI zones, eHbA1c bands, heatmap, sleep lanes, weekdays:** each family is its own set: `--pump-mode-*`, `--pred-*`, `--gri-zone-*`, `--ehba1c-*`, `--glucose-heatmap-*`, `[data-lane]`, and `--weekday-*`. The weekday series is derived from Okabe-Ito so it stays distinguishable for colour-blind viewers.
@@ -289,7 +290,7 @@ Components come from shadcn-svelte, extended in `packages/ui` with Tailwind Vari
 - **Style:** a hairline `--input` stroke, 8px radius, 36px height, 12px padding, and `shadow-xs`. In dark mode the fill is a 30% input tint.
 - **Focus:** `--ring` border with a 3px ring at 50%, the same as buttons.
 - **Error / Valid / Disabled:** `aria-invalid` switches to a destructive border and ring. `data-valid` (a value the server accepted) shows a 60% success border. Disabled fields are at 50% opacity.
-- **Variants:** `code` (centred, uppercase, wide-tracked, for pairing codes) and `title` (borderless in-place rename that shows its border on focus). The `heading` size sets a `title` at 18px semibold, for a heading edited in place such as a custom report's title.
+- **Variants:** `code` (centred, uppercase, wide-tracked, for pairing codes) and `title` (borderless in-place rename that shows its border on focus). The `heading` size sets a `title` at 18px semibold, for a heading edited in place such as a custom report's title. The `page-title` size sets it at the page `h1`'s 24px bold, for a page whose name its owner renames in place, such as a team.
 
 ### Navigation
 The sidebar navigation is a list of rows, each a 16px Lucide icon with 14px text, 8px padding, and 8px rounding. The hovered or active row takes a `--sidebar-accent` fill, and the active row is set in medium weight. Groups expand with a chevron. The sidebar collapses to icons, and the current-reading tile collapses with it (`xs` size). On mobile the sidebar becomes a sheet behind a trigger.
@@ -309,6 +310,9 @@ The dashboard header leads with the current reading, followed by one wrapping li
 ### Lists of links
 Indexes of destinations, such as the reports hub, the settings hub and the portal's docs and install pages, are ruled lists: a row per link with title, description and a trailing chevron, and a hover fill of `--accent` at 50%. They are not grids of cards with icon tiles.
 
+### Detail page
+A page about one thing with several parts, such as a team, is one header and then sections, not a stack of cards. The header is the page header with the thing's facts on one muted line under the `h1` (counts joined by middots), the one primary action at the top right, and the rare or destructive actions (leave, delete) in a ghost `Ellipsis` menu beside it. When the parts outgrow one page they split into link tabs: each tab is its own address with a count beside its label, and the current one takes a `--muted` fill and `aria-current="page"`. Each section is an 18px semibold `h2` outside any card, an optional muted line under it, and its rows in one `Card size="flush"` divided by rules, at 16px × 12px padding that widens to 24px at the `md` container width. A clickable row is `Item variant="row" size="flush"`, so it lines up with the static rows. A row edits in place, with no tile around the form. Creating a link or an invite is one dialog with a kind step, opened from the header, not a form card for each kind.
+
 ### Glucose Value Indicator (signature)
 The current reading is a solid tile filled with the range colour, holding the value in heavy numerals, with a trend arrow, the delta, and the age of the reading beside it. It comes in `lg` (dashboard and top bar), `sm` (sidebar), and `xs` (collapsed sidebar). It pulses once when the value changes. When the reading is stale, the fill drops to `--muted`. When the connection is lost, the border turns dashed, and stale plus disconnected flashes the border. The value is never shown without its age.
 
@@ -320,7 +324,7 @@ Charts are drawn with layerchart. The main glucose chart stacks lanes over a sha
 ### Do:
 - **Do** reference every colour through its token (`bg-glucose-low`, `text-entry-carbs`, `var(--insulin)`) so the Trio, AAPS, and Classic packs and print overrides apply.
 - **Do** pair every clinical colour with a second channel (value, label, icon, position, dash, or texture), per the Colour-Plus-One Rule.
-- **Do** use the `entry-*` text grades for any text or icon in a record kind's colour, and the chart tokens only for fills and strokes.
+- **Do** use the `entry-*` text grades for any text or icon in a record kind's colour, the `glucose-*-text` grades for one in a glucose range's colour, and the chart tokens only for fills and strokes.
 - **Do** show every glucose value with its unit and age, and drop a stale reading to the muted treatment rather than leaving it in its range colour.
 - **Do** add a named `tv()` variant with a one-line use-case comment when a component needs a new look, instead of overriding classes at the call site.
 - **Do** keep printed reports faithful: clinical colours at `print-color-adjust: exact`, no shadows, cards unbroken across pages.

@@ -3,13 +3,14 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Nocturne.API.Services.DeviceStatuses;
 using Nocturne.Core.Constants;
-using Nocturne.Core.Contracts.Effects;
 using Nocturne.Core.Contracts.Events;
+using Nocturne.Core.Contracts.Legacy;
 using Nocturne.Core.Contracts.Repositories;
 using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Contracts.V4.Repositories;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.V4;
+using Nocturne.Tests.Shared.Mocks;
 using Xunit;
 
 namespace Nocturne.API.Tests.Services.DeviceStatuses;
@@ -27,7 +28,7 @@ public class DeviceStatusServiceCreateTests
 
     private readonly Mock<IDeviceStatusDecomposer> _decomposer = new();
     private readonly Mock<IUploaderSnapshotRepository> _uploaders = new();
-    private readonly Mock<IWriteSideEffects> _sideEffects = new();
+    private readonly RecordingDocumentChanges<DeviceStatus> _changes = new();
     private readonly Mock<IDataEventSink<DeviceStatus>> _events = new();
     private readonly DeviceStatusService _service;
 
@@ -52,8 +53,9 @@ public class DeviceStatusServiceCreateTests
                 TimeProvider.System,
                 NullLogger<DeviceStatusProjectionService>.Instance),
             _decomposer.Object,
-            _sideEffects.Object,
+            _changes,
             _events.Object,
+            Mock.Of<IDocumentProcessingService>(),
             NullLogger<DeviceStatusService>.Instance);
     }
 
@@ -64,10 +66,41 @@ public class DeviceStatusServiceCreateTests
 
         var served = created.Should().ContainSingle().Subject;
         served.Uploader!.Battery.Should().Be(64);
-        served.DataSource.Should().BeNull();
         VerifyAnnounced(served);
         _decomposer.Verify(d => d.DecomposeBatchAsync(
             It.Is<IReadOnlyList<DeviceStatus>>(l => l.Count == 1), null, WriteOrigin.Live, It.IsAny<CancellationToken>(), It.IsAny<DeviceStatusDecomposition?>()), Times.Once);
+    }
+
+    /// <summary>
+    /// Nightscout refuses a second create under an id it holds, so a changed re-send of a stored status is a
+    /// change to the sinks. To a client it is the create it posted.
+    /// </summary>
+    [Fact]
+    public async Task AChangedResendOfAStoredStatusIsAnUpdateToTheSinks()
+    {
+        SetupDecomposed(stored: OtherId);
+        _uploaders
+            .Setup(r => r.GetByLegacyIdAsync(OtherId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new UploaderSnapshot { Id = Guid.CreateVersion7(), LegacyId = OtherId, Timestamp = At, Battery = 30 });
+
+        var served = await _service.CreateDeviceStatusesAsync([Posted(OtherId), Posted(Id)]);
+
+        _changes.Created.Should().Equal(served);
+        _events.Verify(e => e.OnCreatedAsync(
+            It.Is<IReadOnlyList<DeviceStatus>>(l => l.Single() == served[1]), It.IsAny<CancellationToken>()), Times.Once);
+        _events.Verify(e => e.OnUpdatedAsync(served[0], It.Is<CancellationToken>(t => !t.CanBeCanceled)), Times.Once);
+        _events.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task ABatchOfStoredStatusesAloneAnnouncesNoCreateToTheSinks()
+    {
+        SetupDecomposed(stored: Id);
+
+        await _service.CreateDeviceStatusesAsync([Posted(Id)]);
+
+        _events.Verify(e => e.OnUpdatedAsync(It.IsAny<DeviceStatus>(), It.IsAny<CancellationToken>()), Times.Once);
+        _events.VerifyNoOtherCalls();
     }
 
     /// <summary>A status the user deleted writes nothing, so nothing is announced for it.</summary>
@@ -92,7 +125,7 @@ public class DeviceStatusServiceCreateTests
         var created = await _service.CreateDeviceStatusesAsync([Posted(Id)]);
 
         created.Should().ContainSingle().Which.Uploader!.Battery.Should().Be(64);
-        _sideEffects.VerifyNoOtherCalls();
+        _changes.Batches.Should().BeEmpty();
         _events.VerifyNoOtherCalls();
     }
 
@@ -113,11 +146,7 @@ public class DeviceStatusServiceCreateTests
         var create = () => _service.CreateDeviceStatusesAsync([Posted(Id), Posted(OtherId)], cancellationToken: request.Token);
 
         await create.Should().ThrowAsync<OperationCanceledException>();
-        _sideEffects.Verify(s => s.OnCreatedAsync(
-            "devicestatus",
-            It.Is<IReadOnlyList<DeviceStatus>>(l => l.Single().Id == Id && l.Single().Uploader!.Battery == 64),
-            It.IsAny<WriteEffectOptions>(),
-            It.Is<CancellationToken>(t => !t.IsCancellationRequested)), Times.Once);
+        _changes.Created.Should().ContainSingle().Which.Should().Match<DeviceStatus>(s => s.Id == Id && s.Uploader!.Battery == 64);
         _events.Verify(e => e.OnCreatedAsync(
             It.Is<IReadOnlyList<DeviceStatus>>(l => l.Single().Id == Id),
             It.Is<CancellationToken>(t => !t.IsCancellationRequested)), Times.Once);
@@ -134,7 +163,7 @@ public class DeviceStatusServiceCreateTests
         var create = () => _service.CreateDeviceStatusesAsync([Posted(Id)]);
 
         await create.Should().ThrowAsync<TimeoutException>();
-        _sideEffects.VerifyNoOtherCalls();
+        _changes.Batches.Should().BeEmpty();
         _events.VerifyNoOtherCalls();
     }
 
@@ -149,12 +178,11 @@ public class DeviceStatusServiceCreateTests
     }
 
     [Fact]
-    public async Task AConnectorsLiveStatusesAreAnnouncedWithTheirSource()
+    public async Task AConnectorsLiveStatusesAreStoredUnderItsSourceAndAnnounced()
     {
         var created = await _service.CreateDeviceStatusesAsync([Posted(Id)], DataSources.NightscoutConnector);
 
         var served = created.Should().ContainSingle().Subject;
-        served.DataSource.Should().Be(DataSources.NightscoutConnector);
         VerifyAnnounced(served);
         _decomposer.Verify(d => d.DecomposeBatchAsync(
             It.IsAny<IReadOnlyList<DeviceStatus>>(), DataSources.NightscoutConnector, WriteOrigin.Live, It.IsAny<CancellationToken>(), It.IsAny<DeviceStatusDecomposition?>()));
@@ -168,7 +196,7 @@ public class DeviceStatusServiceCreateTests
         var created = await _service.CreateDeviceStatusesAsync([Posted(Id), Posted(OtherId)], DataSources.NightscoutConnector);
 
         created.SkippedDeleted.Should().Be(2);
-        _sideEffects.VerifyNoOtherCalls();
+        _changes.Batches.Should().BeEmpty();
         _events.VerifyNoOtherCalls();
     }
 
@@ -182,18 +210,14 @@ public class DeviceStatusServiceCreateTests
 
     private void VerifyAnnounced(DeviceStatus served)
     {
-        _sideEffects.Verify(s => s.OnCreatedAsync(
-            "devicestatus",
-            It.Is<IReadOnlyList<DeviceStatus>>(l => l.Single() == served),
-            It.IsAny<WriteEffectOptions?>(),
-            It.IsAny<CancellationToken>()), Times.Once);
+        _changes.Created.Should().ContainSingle().Which.Should().BeSameAs(served);
         _events.Verify(e => e.OnCreatedAsync(
             It.Is<IReadOnlyList<DeviceStatus>>(l => l.Single() == served), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     private void VerifyNothingAnnounced()
     {
-        _sideEffects.VerifyNoOtherCalls();
+        _changes.Batches.Should().BeEmpty();
         _events.VerifyNoOtherCalls();
         _uploaders.Verify(r => r.GetByLegacyIdAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
@@ -202,8 +226,10 @@ public class DeviceStatusServiceCreateTests
     /// Has the decomposer fill the service's decomposition: each status a group of its own, with an
     /// uploader snapshot created where <paramref name="wrote"/> says so and found unchanged where not,
     /// every status writing when it is null. A <paramref name="thenThrow"/> is thrown once filled.
+    /// <paramref name="stored"/> is the id of a status held before the batch.
     /// </summary>
-    private void SetupDecomposed(IReadOnlyList<bool>? wrote = null, int skippedDeleted = 0, Exception? thenThrow = null) =>
+    private void SetupDecomposed(
+        IReadOnlyList<bool>? wrote = null, int skippedDeleted = 0, Exception? thenThrow = null, string? stored = null) =>
         _decomposer
             .Setup(d => d.DecomposeBatchAsync(It.IsAny<IReadOnlyList<DeviceStatus>>(), It.IsAny<string?>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>(), It.IsAny<DeviceStatusDecomposition?>()))
             .Returns((IReadOnlyList<DeviceStatus> statuses, string? _, WriteOrigin _, CancellationToken _, DeviceStatusDecomposition? into) =>
@@ -211,6 +237,7 @@ public class DeviceStatusServiceCreateTests
                 var result = into ?? new DeviceStatusDecomposition();
                 var groups = statuses.Select(_ => Guid.CreateVersion7()).ToList();
                 result.Begin(groups);
+                result.Stored = statuses.Where(s => s.Id == stored).ToHashSet();
                 for (var i = 0; i < groups.Count; i++)
                 {
                     var snapshot = new UploaderSnapshot { CorrelationId = groups[i] };

@@ -24,29 +24,20 @@ public static class AlertRuleMapper
         r.ManagedBy,
         r.ReviewReason,
         r.Channels.OrderBy(c => c.SortOrder).Select(ToSnapshot).ToList(),
-        UnreadableValuesOf(r));
+        UnreadableValuesOf(r),
+        r.StarterKind);
 
     /// <summary>The rule as evaluated, with the <see cref="Readable(AlertRuleSeverity)"/> stand-ins.</summary>
     public static AlertRuleSnapshot ToSnapshot(AlertRuleEntity r) => new(
         r.Id, r.TenantId, r.Name, Readable(r.ConditionType),
         r.ConditionParams, Readable(r.Severity), r.ClientConfiguration, r.SortOrder,
         r.AutoResolveEnabled, r.AutoResolveParams, r.AllowThroughDnd, Readable(r.ScopeClass), r.OnUnknown,
-        r.GlucoseFreshnessMinutes, r.EnabledAt);
+        r.GlucoseFreshnessMinutes, r.EnabledAt, r.Supersedes, AlertRenotify.FromStored(r.Renotify));
 
     public static AlertRuleChannelSnapshot ToSnapshot(AlertRuleChannelEntity c) => new(
         c.Id, c.AlertRuleId, c.ChannelType,
         c.Destination, c.DestinationLabel, c.SortOrder, c.Metadata, c.Secret,
-        c.AddedBySubjectId, c.StopsAt, c.RecipientSubjectId);
-
-    /// <summary>
-    /// The review reason the rule's owner is shown: the condition type, or else the severity, that
-    /// the rule shows a stand-in for, else the stored reason. Never stored, so a writer that keeps
-    /// <see cref="AlertRuleRecord.ReviewReason"/> keeps only what a data repair wrote.
-    /// </summary>
-    public static string? ShownReviewReason(AlertRuleRecord record) =>
-        record.Unreadable.HasFlag(AlertRuleUnreadableValues.ConditionType) ? AlertRuleReviewReasons.ConditionTypeUnrecognized
-        : record.Unreadable.HasFlag(AlertRuleUnreadableValues.Severity) ? AlertRuleReviewReasons.SeverityUnrecognized
-        : record.ReviewReason;
+        c.AddedBySubjectId, c.StopsAt, c.RecipientSubjectId, c.FromLevel, c.SendsFollowUps);
 
     /// <summary>
     /// False when the rule holds a condition type, severity or scope class no member has. Such a

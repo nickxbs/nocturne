@@ -7,6 +7,8 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 using Moq;
+using Nocturne.API.Tests.Services.Relay;
+using Nocturne.API.Tests.Services.SetupHub;
 using Nocturne.Alerts.Corpus;
 using Nocturne.API.Controllers.V4.Monitoring;
 using Nocturne.API.Models.Requests.V4;
@@ -34,7 +36,6 @@ using Nocturne.Infrastructure.Data.Interceptors;
 using Nocturne.Infrastructure.Data.Repositories;
 using Nocturne.Infrastructure.Data.Services;
 using Nocturne.Tests.Shared.Infrastructure;
-using Nocturne.Tests.Shared.Mocks;
 using Npgsql;
 using Xunit;
 
@@ -52,35 +53,22 @@ public class RuleSaveEvaluationPostgresTests(RuleSaveEvaluationPostgresTests.Dat
     : IClassFixture<RuleSaveEvaluationPostgresTests.Database>
 {
     private static readonly DateTime Stored = new(2026, 11, 24, 3, 0, 0, DateTimeKind.Utc);
-    private const string Below70 = """{"direction":"below","value":70}""";
-    private const string Below50 = """{"direction":"below","value":50}""";
+    private const string Below70 = """{"schema_version":2,"operator":"<","value":70}""";
+    private const string Below50 = """{"schema_version":2,"operator":"<","value":50}""";
     private const string TelegramUserId = "864203571";
 
-    public sealed class Database : IAsyncLifetime
-    {
-        public string AppConnectionString { get; private set; } = string.Empty;
-        public string MigratorConnectionString { get; private set; } = string.Empty;
-
-        public async Task InitializeAsync()
-        {
-            var database = await SharedPostgres.CreateMigratedDatabaseAsync("rule_save_evaluation");
-            AppConnectionString = database.AppConnectionString;
-            MigratorConnectionString = database.MigratorConnectionString;
-        }
-
-        public Task DisposeAsync() => Task.CompletedTask;
-    }
+    public sealed class Database() : MigratedDatabase("rule_save_evaluation");
 
     /// <summary>Records the rules each pass evaluated, then decides them.</summary>
     private sealed class RecordingOrchestrator(AlertOrchestrator inner, List<IReadOnlyList<Guid>> passes) : IAlertOrchestrator
     {
         public Task<AlertPassOutcome> EvaluateRulesAsync(
             IReadOnlyList<AlertRuleSnapshot> rules, IReadOnlySet<Guid> enabledRuleIds, SensorContext context,
-            long? readAt, CancellationToken ct)
+            long readAt, bool runsAgain, CancellationToken ct)
         {
             lock (passes)
                 passes.Add(rules.Select(r => r.Id).ToList());
-            return inner.EvaluateRulesAsync(rules, enabledRuleIds, context, readAt, ct);
+            return inner.EvaluateRulesAsync(rules, enabledRuleIds, context, readAt, runsAgain, ct);
         }
     }
 
@@ -132,10 +120,7 @@ public class RuleSaveEvaluationPostgresTests(RuleSaveEvaluationPostgresTests.Dat
             services.AddSingleton(enricher.Object);
             services.AddSingleton(Mock.Of<IExcursionOpenedHandler>());
             services.AddSingleton(Mock.Of<IExcursionResolutionHandler>());
-            services.AddSingleton(Mock.Of<IUnevaluableRuleNotice>());
-            services.AddSingleton(Mock.Of<IClockAnomalyNotice>());
-            services.AddSingleton(Mock.Of<IAlertChannelNotice>());
-            services.AddSingleton(NoHeldRules.Notice());
+            services.AddSweepServices();
             services.AddSingleton<AlertEngineErrors>();
             services.AddSingleton<ConditionVersionLog>();
             services.AddSingleton<NotTrueRecordingFloor>();
@@ -176,7 +161,7 @@ public class RuleSaveEvaluationPostgresTests(RuleSaveEvaluationPostgresTests.Dat
         }
 
         public static AlertRuleRetirement Retirement() =>
-            new(Mock.Of<IExcursionTracker>(), Mock.Of<IExcursionResolutionHandler>(), Mock.Of<IUnevaluableRuleNotice>());
+            new(Mock.Of<IExcursionTracker>(), Mock.Of<IExcursionResolutionHandler>(), Mock.Of<IUnevaluableRuleNotice>(), Mock.Of<IAlertSupersessionCheck>());
 
         public static IRuleScopeClassifier Classifier()
         {
@@ -205,15 +190,17 @@ public class RuleSaveEvaluationPostgresTests(RuleSaveEvaluationPostgresTests.Dat
             var validator = new Mock<IAlertRuleConditionValidator>();
             validator
                 .Setup(v => v.Validate(
-                    It.IsAny<AlertConditionType>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string?>(), It.IsAny<string?>()))
+                    It.IsAny<AlertConditionType>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<AlertRenotify?>()))
                 .Returns([]);
             return new AlertRulesController(
+                TestRelayGate.Off,
                 Contexts,
                 new TenantMembershipRepository(Contexts, AccountLinkRoutes.Off),
-                new SubjectRepository(Contexts, AccountLinkRoutes.Off),
+                new SubjectRepository(Contexts, AccountLinkRoutes.Off, time: TimeProvider.System),
                 new AlertRepository(Contexts),
                 new AlertRuleRepository(Contexts, TimeProvider.System),
-                MockTenantAccessor.Create(Id).Object,
+                new DndWindowRepository(Contexts, TimeProvider.System),
+                SettableTenantAccessor.Resolved(Id),
                 Mock.Of<IAlertReferenceService>(),
                 Mock.Of<IAlertDeliveryService>(),
                 Classifier(),
@@ -240,14 +227,16 @@ public class RuleSaveEvaluationPostgresTests(RuleSaveEvaluationPostgresTests.Dat
             new TenantRepository(Contexts),
             Mock.Of<ITenantGlucoseUnits>(u => u.ResolveAsync(It.IsAny<CancellationToken>()) == Task.FromResult("mg/dl")),
             new TenantMembershipRepository(Contexts, AccountLinkRoutes.Off),
-            new SubjectRepository(Contexts, AccountLinkRoutes.Off),
+            new SubjectRepository(Contexts, AccountLinkRoutes.Off, time: TimeProvider.System),
             new AlertRuleRepository(Contexts, TimeProvider.System),
             Classifier(),
             Mock.Of<ISecretEncryptionService>(),
             Mock.Of<IAlertDeliveryService>(),
             Rearm,
             Retirement(),
-            Time);
+            Time,
+            TestRelayGate.Off,
+            AlertDeliveryChecks.Over(Contexts));
 
         public void Dispose() => _services.Dispose();
     }
@@ -261,14 +250,7 @@ public class RuleSaveEvaluationPostgresTests(RuleSaveEvaluationPostgresTests.Dat
         await using (var conn = new NpgsqlConnection(database.MigratorConnectionString))
         {
             await conn.OpenAsync();
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-                VALUES (@id, @slug, 'rule-save', true, now(), now())
-                """;
-            cmd.Parameters.Add(new NpgsqlParameter("@id", tenant));
-            cmd.Parameters.Add(new NpgsqlParameter("@slug", $"save-{tenant:N}"));
-            await cmd.ExecuteNonQueryAsync();
+            await conn.SeedTenantAsync(tenant, $"save-{tenant:N}", "rule-save");
         }
 
         return new Tenant(tenant, () => Context(tenant));
@@ -391,7 +373,7 @@ public class RuleSaveEvaluationPostgresTests(RuleSaveEvaluationPostgresTests.Dat
         using var tenant = await SeedAsync();
         var rule = await SeedRuleAsync(tenant, Below70, enabled: false);
 
-        await tenant.Controller().ToggleRule(rule, CancellationToken.None);
+        await tenant.Controller().SetRuleEnabled(rule, new() { Enabled = true }, CancellationToken.None);
         await tenant.SettledAsync();
 
         tenant.Passes.Should().ContainSingle().Which.Should().Equal(rule);
@@ -412,7 +394,7 @@ public class RuleSaveEvaluationPostgresTests(RuleSaveEvaluationPostgresTests.Dat
     }
 
     [NativeFact]
-    public async Task An_edit_of_only_the_name_and_channels_evaluates_nothing()
+    public async Task An_edit_of_only_the_name_the_channels_and_the_smart_snooze_evaluates_nothing()
     {
         using var tenant = await SeedAsync();
         var rule = await SeedRuleAsync(tenant, Below70, enabled: true);
@@ -420,14 +402,35 @@ public class RuleSaveEvaluationPostgresTests(RuleSaveEvaluationPostgresTests.Dat
             [new() { ChannelType = ChannelType.TelegramDm, Destination = TelegramUserId }];
 
         var saved = await tenant.Controller().UpdateRule(rule, Update(Below70, name: "Renamed", channels: telegram), CancellationToken.None);
+        var snooze = Update(Below70, name: "Renamed");
+        snooze.ClientConfiguration = JsonSerializer.Deserialize<JsonElement>(
+            """{"snooze":{"smartSnooze":true,"conditions":[{"schema_version":2,"type":"trend","trend":{"bucket":"rising"}}]}}""");
+        var snoozed = await tenant.Controller().UpdateRule(rule, snooze, CancellationToken.None);
         await tenant.SettledAsync();
 
         var response = (AlertRuleResponse)((OkObjectResult)saved.Result!).Value!;
         response.Name.Should().Be("Renamed");
         response.Channels.Should().ContainSingle(c => c.ChannelType == ChannelType.TelegramDm);
+        snoozed.Result.Should().BeOfType<OkObjectResult>();
 
         tenant.Evaluations.Should().Be(0, "what the evaluation reads did not change");
         (await tenant.ExcursionsAsync(rule)).Should().Be(0);
+    }
+
+    [NativeFact]
+    public async Task A_save_with_no_transaction_around_it_is_evaluated_without_being_told_of_its_commit()
+    {
+        using var tenant = await SeedAsync();
+        var rule = await SeedRuleAsync(tenant, Below50, enabled: true);
+
+        await using (var unit = await DbUnitOfWork.OpenAsync(tenant.Contexts))
+        {
+            (await unit.Context.AlertRules.SingleAsync(r => r.Id == rule)).ConditionParams = Below70;
+            await tenant.Rearm.SaveAndClearAsync(unit, rule, CancellationToken.None);
+        }
+        await tenant.SettledAsync();
+
+        tenant.Passes.Should().ContainSingle().Which.Should().Equal(rule);
     }
 
     [NativeFact]
@@ -462,7 +465,7 @@ public class RuleSaveEvaluationPostgresTests(RuleSaveEvaluationPostgresTests.Dat
         await writer.PublishAsync(
             Mock.Of<ITrackerRepository>(),
             new CreatedConsumableTracker(
-                (await new TrackerRepository(tenant.Contexts).GetDefinitionByIdAsync(definition))!,
+                (await new TrackerRepository(tenant.Contexts, timeProvider: TimeProvider.System).GetDefinitionByIdAsync(definition))!,
                 new ConsumableTrackerSpec("Sensor", TrackerCategory.Consumable, "sensor", 240, []),
                 Run: null,
                 StartEvent: null),

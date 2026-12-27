@@ -32,11 +32,11 @@ public class MemberScopeResolverTests
     // ---- the discriminator ----
 
     [Fact]
-    public void UnscopedCredentialTypes_IsExactlyTheCredentialsThatCarryNoGrant()
+    public void SignIn_IsExactlyTheCredentialsThatCarryNoGrant()
     {
         // A mutation here is the whole security boundary: adding a delegated type erases consent,
         // removing an unscoped type resolves that credential to nothing.
-        MemberScopeResolver.UnscopedCredentialTypes.Should().BeEquivalentTo(ExpectedUnscopedTypes);
+        SessionCredentials.SignIn.Should().BeEquivalentTo(ExpectedUnscopedTypes);
     }
 
     [Fact]
@@ -47,7 +47,7 @@ public class MemberScopeResolverTests
         var scoped = Enum.GetValues<AuthType>().Except(ExpectedUnscopedTypes);
 
         scoped.Should().OnlyContain(
-            authType => !MemberScopeResolver.UnscopedCredentialTypes.Contains(authType));
+            authType => !SessionCredentials.SignIn.Contains(authType));
     }
 
     [Theory]
@@ -444,6 +444,27 @@ public class MemberScopeResolverTests
             .Should().BeEmpty();
     }
 
+    [Fact]
+    public void AViewersAppGrant_ResolvesNotificationsSend()
+    {
+        // A role row never names notifications.send: any member may let an app notify them.
+        Resolve(RoleSeeds.Permissions[RoleSeeds.Viewer], AuthType.OAuthAccessToken, Scope.NotificationsSend)
+            .Should().BeEquivalentTo([Scope.NotificationsSend]);
+    }
+
+    [Fact]
+    public void ZeroPermissionMember_GetsNoNotificationsSend_FromAScopedCredential()
+    {
+        Resolve([], AuthType.OAuthAccessToken, Scope.NotificationsSend).Should().BeEmpty();
+    }
+
+    [Fact]
+    public void AnAppGrantWithoutNotificationsSend_DoesNotResolveIt()
+    {
+        Resolve([Scope.FullAccess], AuthType.OAuthAccessToken, Scope.GlucoseRead)
+            .Should().NotContain(Scope.NotificationsSend);
+    }
+
     // ---- connector management ----
 
     [Theory]
@@ -528,5 +549,20 @@ public class MemberScopeResolverTests
         MemberScopeResolver.Resolve(permissions, AuthType.SessionCookie, NoScopes);
 
         permissions.Should().BeEquivalentTo([Scope.GlucoseRead]);
+    }
+
+    /// <summary>
+    /// An imported Nightscout token belongs to the tenant's device subject, whose membership is full
+    /// access, so it keeps <see cref="Scope.SettingsAdmin"/> although no team may hold it.
+    /// </summary>
+    [Theory]
+    [InlineData(AuthType.DirectGrant)]
+    [InlineData(AuthType.ApiKey)]
+    public void An_imported_Nightscout_token_keeps_settings_admin(AuthType authType)
+    {
+        var imported = Scope.Normalize(ScopeTranslator.FromPermissions(["api:settings:admin", "api:treatments:create"]));
+
+        Resolve([Scope.FullAccess], authType, [.. imported])
+            .Should().Contain(Scope.SettingsAdmin).And.NotContain(Scope.FullAccess);
     }
 }

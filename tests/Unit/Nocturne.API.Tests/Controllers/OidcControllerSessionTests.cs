@@ -151,7 +151,7 @@ public class OidcControllerSessionTests
     {
         var subjects = new Mock<ISubjectRepository>();
         subjects.Setup(s => s.GetSignInStateAsync(SubjectId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new SubjectSignInState(IsActive: active, IsPlatformAdmin: false));
+            .ReturnsAsync(new SubjectSignInState(IsActive: active, IsPlatformAdmin: false, Nocturne.Core.Models.Authorization.SubjectKind.Local));
         return subjects.Object;
     }
 
@@ -176,7 +176,7 @@ public class OidcControllerSessionTests
             new Mock<ISubjectService>().Object,
             new Mock<IAuthAuditService>().Object,
             _tenantMemberService.Object,
-            new RecoverySession(new Mock<INocturneDbContextFactory>().Object, new Mock<ILoginCodeService>().Object, new Mock<ITenantMemberService>().Object, Options.Create(new OidcOptions()), NullLogger<RecoverySession>.Instance),
+            new RecoverySession(new Mock<INocturneDbContextFactory>().Object, new Mock<ILoginCodeService>().Object, new Mock<ITenantMemberService>().Object, Options.Create(new OidcOptions()), Mock.Of<IPendingIdentityLinkRepository>(), NullLogger<RecoverySession>.Instance),
             Options.Create(new OidcOptions()),
             Options.Create(new BaseDomainOptions { BaseDomain = "nocturne.example.com" }),
             NullLogger<OidcController>.Instance)

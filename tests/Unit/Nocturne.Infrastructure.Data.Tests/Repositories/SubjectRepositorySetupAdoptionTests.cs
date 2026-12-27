@@ -60,7 +60,8 @@ public class SubjectRepositorySetupAdoptionTests : IDisposable
     public static TheoryData<string> TenantRowsNamingASubject() => new(
         "login code", "member invite it created", "grant it holds", "grant it created", "authorization code",
         "excursion mute", "membership request", "membership request it decided", "client device", "device code",
-        "alert invite it created", "alert invite it used", "excursion receipt", "team access it approved");
+        "alert invite it created", "alert invite it used", "excursion receipt", "excursion event it did", "team access it approved",
+        "public link it made", "public link it deleted");
 
     public static TheoryData<string> AdoptedSubjectClauses() => new(
         "inactive", "system", "demo", "platform admin", "member of the setup tenant", "member of another tenant",
@@ -76,7 +77,7 @@ public class SubjectRepositorySetupAdoptionTests : IDisposable
         "member of a tenant", "passkey", "authenticator");
 
     private SubjectRepository Subjects() =>
-        new(new TestNocturneDbContextFactory(_db.CreateContext()), AccountLinkRoutes.Off);
+        new(new TestNocturneDbContextFactory(_db.CreateContext()), AccountLinkRoutes.Off, time: TimeProvider.System);
 
     private Guid NewSubject(string name, Action<SubjectEntity>? edit = null)
     {
@@ -229,7 +230,7 @@ public class SubjectRepositorySetupAdoptionTests : IDisposable
         switch (row)
         {
             case "login code":
-                db.LoginCodes.Add(new LoginCodeEntity { Id = Guid.CreateVersion7(), TenantId = tenant, SubjectId = subject, CodeHash = "h", ExpiresAt = expires });
+                db.LoginCodes.Add(new LoginCodeEntity { Id = Guid.CreateVersion7(), TenantId = tenant, SubjectId = subject, CodeHash = "h", Purpose = LoginCodePurpose.Login, ExpiresAt = expires });
                 break;
             case "member invite it created":
                 db.MemberInvites.Add(new MemberInviteEntity { Id = Guid.CreateVersion7(), TenantId = tenant, CreatedBySubjectId = subject, TokenHash = "h", ExpiresAt = expires });
@@ -276,7 +277,15 @@ public class SubjectRepositorySetupAdoptionTests : IDisposable
                 db.AlertExcursionReceipts.Add(new AlertExcursionReceiptEntity
                 {
                     Id = Guid.CreateVersion7(), TenantId = tenant, AlertExcursionId = other,
-                    ActorKind = AlertReceiptActorKind.Member, ActorId = subject, SeenAt = DateTime.UtcNow,
+                    ActorKind = AlertActorKind.Member, ActorId = subject, SeenAt = DateTime.UtcNow,
+                });
+                break;
+            case "excursion event it did":
+                db.AlertExcursionEvents.Add(new AlertExcursionEventEntity
+                {
+                    Id = Guid.CreateVersion7(), TenantId = tenant, AlertExcursionId = other,
+                    Kind = AlertExcursionEventKind.Snoozed, OccurredAt = DateTime.UtcNow,
+                    ActorKind = AlertActorKind.Member, ActorId = subject,
                 });
                 break;
             case "team access it approved":
@@ -284,6 +293,12 @@ public class SubjectRepositorySetupAdoptionTests : IDisposable
                 {
                     Id = Guid.CreateVersion7(), TeamId = other, TenantId = tenant, ApprovedBySubjectId = subject,
                 });
+                break;
+            case "public link it made":
+                db.WrappedLinks.Add(new WrappedLinkEntity { Id = Guid.CreateVersion7(), TenantId = tenant, CreatedBySubjectId = subject, Year = 2026, Payload = "{}", ExpiresAt = expires });
+                break;
+            case "public link it deleted":
+                db.WrappedLinks.Add(new WrappedLinkEntity { Id = Guid.CreateVersion7(), TenantId = tenant, CreatedBySubjectId = other, Year = 2026, ExpiresAt = expires, RevokedAt = DateTime.UtcNow, RevokedBySubjectId = subject });
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(row), row, null);
@@ -349,6 +364,20 @@ public class SubjectRepositorySetupAdoptionTests : IDisposable
         db.SaveChanges();
     }
 
+    private async Task ShouldRecordTheDeletionAsync(Guid deleted, Guid actor)
+    {
+        await using var db = _db.CreateContext();
+        (await db.AuthAuditLog.AsNoTracking().SingleAsync(a => a.EventType == AuthAuditEventType.SubjectDeleted))
+            .Should().BeEquivalentTo(new
+            {
+                TargetSubjectId = (Guid?)deleted,
+                ActorSubjectId = (Guid?)actor,
+                ActorCredential = (string?)null,
+                Success = true,
+                DetailsJson = (string?)null,
+            });
+    }
+
     private async Task AssertAdoptionRefusedAsync(Guid created, Guid holder, Guid identity, string slug = Slug)
     {
         var before = await SnapshotAsync();
@@ -381,6 +410,7 @@ public class SubjectRepositorySetupAdoptionTests : IDisposable
             .Should().ContainSingle().Which.Should().BeEquivalentTo(new { RevokedReason = "Adopted as the setup owner" })
             .And.Subject.As<RefreshTokenEntity>().RevokedAt.Should().NotBeNull();
         (await SubjectExistsAsync(created)).Should().BeFalse("the owner-step subject is removed");
+        await ShouldRecordTheDeletionAsync(created, actor: holder);
     }
 
     [Fact]
@@ -526,6 +556,9 @@ public class SubjectRepositorySetupAdoptionTests : IDisposable
             .Should().BeNull();
 
         (await SnapshotAsync()).Should().Be(before, "a refused take changes nothing");
+        await using var db = _db.CreateContext();
+        (await db.AuthAuditLog.AsNoTracking().AnyAsync(
+            a => a.EventType == AuthAuditEventType.OidcIdentityLinked || a.EventType == AuthAuditEventType.SubjectDeleted)).Should().BeFalse();
     }
 
     [Fact]
@@ -533,16 +566,37 @@ public class SubjectRepositorySetupAdoptionTests : IDisposable
     {
         var (holder, taker, identity) = TakeScene(h => GlobalRole(h, _publicRole));
 
-        var taken = await Subjects().TakeUnclaimedOidcIdentityAsync(identity, taker, "t@x.example", CancellationToken.None);
+        var taken = await Subjects().TakeUnclaimedOidcIdentityAsync(
+            identity, taker, "t@x.example", CancellationToken.None, new OidcLinkAudit(Method: OidcIdentityAuditMethod.Recovery));
 
         taken.Should().NotBeNull();
         (await SubjectExistsAsync(holder)).Should().BeFalse("nothing but its own roles named the holder");
+        await ShouldRecordTheDeletionAsync(holder, actor: taker);
         await using var db = _db.CreateContext();
         var identities = await db.SubjectOidcIdentities.AsNoTracking().ToListAsync();
         identities.Should().ContainSingle().Which.Should().BeEquivalentTo(new
         {
             Id = taken, SubjectId = taker, OidcSubjectId = "ext-holder", Email = "t@x.example", ProviderId = _provider,
         });
+        var row = await db.AuthAuditLog.AsNoTracking().SingleAsync(a => a.EventType == AuthAuditEventType.OidcIdentityLinked);
+        row.TargetSubjectId.Should().Be(taker);
+        row.DetailsJson.Should().Be($$"""{"identityId":"{{taken}}","providerId":"{{_provider}}","method":"recovery"}""");
+    }
+
+    [Fact]
+    public async Task ATakeWhoseAuditRowIsRefused_LeavesTheHolderAndItsIdentity()
+    {
+        var (_, taker, identity) = TakeScene();
+        var before = await SnapshotAsync();
+        var refusing = TestDbContextFactory.ForOptions(
+            new DbContextOptionsBuilder<NocturneDbContext>(_db.Options).AddInterceptors(new AuditRowRejector()).Options,
+            _tenant);
+
+        var take = () => new SubjectRepository(refusing, AccountLinkRoutes.Off, time: TimeProvider.System)
+            .TakeUnclaimedOidcIdentityAsync(identity, taker, "t@x.example", CancellationToken.None);
+
+        await take.Should().ThrowAsync<DbUpdateException>();
+        (await SnapshotAsync()).Should().Be(before, "the holder's deletion and the link are one transaction");
     }
 
     [Theory]

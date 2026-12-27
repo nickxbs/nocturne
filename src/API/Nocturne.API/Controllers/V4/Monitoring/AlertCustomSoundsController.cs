@@ -1,8 +1,8 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-using OpenApi.Remote.Attributes;
 using Nocturne.API.Attributes;
+using Nocturne.API.Controllers.V4.Base;
 using Nocturne.API.Helpers;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Infrastructure.Data;
@@ -32,18 +32,19 @@ public class AlertCustomSoundsController : ControllerBase
 {
     private readonly INocturneDbContextFactory _contextFactory;
     private readonly ILogger<AlertCustomSoundsController> _logger;
+    private readonly TimeProvider _time;
 
     /// <summary>
     /// Initializes a new instance of <see cref="AlertCustomSoundsController"/>.
     /// </summary>
-    /// <param name="contextFactory">Tenant-scoped factory for creating <see cref="NocturneDbContext"/> instances.</param>
-    /// <param name="logger">Logger instance.</param>
     public AlertCustomSoundsController(
         INocturneDbContextFactory contextFactory,
-        ILogger<AlertCustomSoundsController> logger)
+        ILogger<AlertCustomSoundsController> logger,
+        TimeProvider time)
     {
         _contextFactory = contextFactory;
         _logger = logger;
+        _time = time;
     }
 
     /// <summary>
@@ -51,7 +52,6 @@ public class AlertCustomSoundsController : ControllerBase
     /// </summary>
     [HttpPost]
     [RequireScope(Scope.AlertsReadWrite)]
-    [RemoteCommand(Invalidates = ["GetSounds"])]
     [RequestSizeLimit(512_000)]
     [ProducesResponseType(typeof(AlertCustomSoundResponse), StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -59,14 +59,14 @@ public class AlertCustomSoundsController : ControllerBase
         [FromForm] IFormFile file, CancellationToken ct)
     {
         if (file.Length > 512_000)
-            return Problem(detail: "File exceeds 500KB limit", statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem("File exceeds 500KB limit");
 
         using var ms = new MemoryStream();
         await file.CopyToAsync(ms, ct);
         var data = ms.ToArray();
 
         if (AudioFormat.Detect(data) is not { } mimeType)
-            return Problem(detail: "File must be MP3, WAV, Ogg, FLAC, WebM, M4A or AAC audio", statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem("File must be MP3, WAV, Ogg, FLAC, WebM, M4A or AAC audio");
 
         await using var db = await _contextFactory.CreateAsync(ct);
 
@@ -78,7 +78,7 @@ public class AlertCustomSoundsController : ControllerBase
             MimeType = mimeType,
             Data = data,
             FileSize = data.Length,
-            CreatedAt = DateTime.UtcNow,
+            CreatedAt = _time.GetUtcNow().UtcDateTime,
         };
 
         db.AlertCustomSounds.Add(entity);
@@ -101,7 +101,6 @@ public class AlertCustomSoundsController : ControllerBase
     /// </summary>
     [HttpGet]
     [RequireScope(Scope.AlertsRead)]
-    [RemoteQuery]
     [ProducesResponseType(typeof(List<AlertCustomSoundResponse>), StatusCodes.Status200OK)]
     public async Task<ActionResult<List<AlertCustomSoundResponse>>> GetSounds(CancellationToken ct)
     {
@@ -150,7 +149,6 @@ public class AlertCustomSoundsController : ControllerBase
     /// </summary>
     [HttpDelete("{id:guid}")]
     [RequireScope(Scope.AlertsReadWrite)]
-    [RemoteCommand(Invalidates = ["GetSounds"])]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<ActionResult> DeleteSound(Guid id, CancellationToken ct)

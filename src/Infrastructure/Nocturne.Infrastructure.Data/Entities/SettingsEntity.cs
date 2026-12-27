@@ -1,3 +1,4 @@
+using Nocturne.Core.Constants;
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 
@@ -8,7 +9,7 @@ namespace Nocturne.Infrastructure.Data.Entities;
 /// Maps to Nocturne.Core.Models.Settings
 /// </summary>
 [Table("settings")]
-public class SettingsEntity : ITenantScoped, IAuditable, ISystemTimestamped, IOriginalIdentified
+public class SettingsEntity : ITenantScoped, IAuditable, ISystemTimestamped, ISoftDeletable, IOriginalIdentified
 {
     /// <summary>
     /// Identifier of the tenant this setting belongs to
@@ -31,7 +32,7 @@ public class SettingsEntity : ITenantScoped, IAuditable, ISystemTimestamped, IOr
     /// </summary>
     [Column("key")]
     [Required]
-    [MaxLength(500)]
+    [MaxLength(ColumnLengths.Settings.Key)]
     public string Key { get; set; } = string.Empty;
 
     /// <summary>
@@ -45,7 +46,7 @@ public class SettingsEntity : ITenantScoped, IAuditable, ISystemTimestamped, IOr
     /// ISO 8601 formatted creation timestamp
     /// </summary>
     [Column("created_at")]
-    [MaxLength(50)]
+    [MaxLength(ColumnLengths.Settings.CreatedAt)]
     public string? CreatedAt { get; set; }
 
     /// <summary>
@@ -67,30 +68,27 @@ public class SettingsEntity : ITenantScoped, IAuditable, ISystemTimestamped, IOr
     public DateTimeOffset? SrvCreated { get; set; }
 
     /// <summary>
-    /// Server timestamp when the setting was last modified (Unix timestamp in milliseconds)
-    /// </summary>
-    [Column("srv_modified")]
-    public DateTimeOffset? SrvModified { get; set; }
-
-    /// <summary>
     /// Optional app field indicating which application created/modified this setting
     /// </summary>
     [Column("app")]
-    [MaxLength(200)]
+    [MaxLength(ColumnLengths.Settings.Provenance)]
+    [FitToColumn]
     public string? App { get; set; }
 
     /// <summary>
     /// Optional device field indicating which device created/modified this setting
     /// </summary>
     [Column("device")]
-    [MaxLength(200)]
+    [MaxLength(ColumnLengths.Settings.Provenance)]
+    [FitToColumn]
     public string? Device { get; set; }
 
     /// <summary>
     /// User that created or last modified this setting
     /// </summary>
     [Column("entered_by")]
-    [MaxLength(200)]
+    [MaxLength(ColumnLengths.Settings.Provenance)]
+    [FitToColumn]
     public string? EnteredBy { get; set; }
 
     /// <summary>
@@ -110,6 +108,7 @@ public class SettingsEntity : ITenantScoped, IAuditable, ISystemTimestamped, IOr
     /// </summary>
     [Column("notes")]
     [MaxLength(1000)]
+    [FitToColumn]
     public string? Notes { get; set; }
 
     /// <summary>
@@ -125,6 +124,14 @@ public class SettingsEntity : ITenantScoped, IAuditable, ISystemTimestamped, IOr
     [AuditIgnored]
     [Column("sys_updated_at")]
     public DateTime SysUpdatedAt { get; set; }
+
+    /// <summary>
+    /// When the setting was deleted. The row is kept, as Nightscout keeps a deleted v3 document, so the
+    /// v3 settings history can tell a syncing client of the delete.
+    /// </summary>
+    [AuditIgnored]
+    [Column("deleted_at")]
+    public DateTime? DeletedAt { get; set; }
 
     /// <summary>
     /// Additional properties from import (stored as JSON)

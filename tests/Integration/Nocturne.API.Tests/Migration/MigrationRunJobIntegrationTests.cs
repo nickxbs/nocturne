@@ -16,7 +16,7 @@ namespace Nocturne.API.Tests.Integration.Migration;
 /// A started migration is a run record and a request in the job ledger, written together, and the
 /// scheduler's claim of that request is what runs it.
 /// </summary>
-[Collection(ApiIntegrationShards.Two)]
+[Collection(ApiIntegrationShards.Five)]
 [Trait("Category", "Integration")]
 public class MigrationRunJobIntegrationTests : ApiIntegrationTestBase
 {
@@ -81,8 +81,8 @@ public class MigrationRunJobIntegrationTests : ApiIntegrationTestBase
 
         var status = await Migrations.GetStatusAsync(Fixture.TenantId, job.Id);
         status.State.Should().Be(MigrationJobState.Failed, "the source cannot be reached");
-        status.ErrorMessage.Should().NotBeNullOrEmpty();
         var run = await RunRecordAsync(job.Id);
+        run.ErrorMessage.Should().NotBeNullOrEmpty();
         run.RequestEncrypted.Should().BeNull("the source's credentials are held only while the run is live");
         run.Checkpoint.Should().BeNull();
         var row = await LedgerRowAsync();

@@ -8,6 +8,7 @@ using Nocturne.Core.Contracts.Repositories;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.LoopAnalysis;
+using Nocturne.Core.Models.V4;
 using static Nocturne.API.Reports.Datasets.LoopAnalysisDatasetRun;
 
 namespace Nocturne.API.Reports.Datasets;
@@ -18,7 +19,7 @@ namespace Nocturne.API.Reports.Datasets;
 /// for the caller and the calculation are the endpoint's own. Drawn as <c>range_bands</c> its rows
 /// are each cohort's five-minute slots from the event; drawn as <c>table</c>, each event.
 /// </summary>
-internal sealed class EventResponseDataset : IReportDataset
+internal sealed class EventResponseDataset : ReportDataset<EventResponseParameters>
 {
     /// <summary>The most events a table carries; the summary counts every one.</summary>
     public const int MaxEvents = 2000;
@@ -33,15 +34,11 @@ internal sealed class EventResponseDataset : IReportDataset
 
     internal static ChartColor GroupHue(int group) => GroupHues[(group - 1) % GroupHues.Count];
 
-    public string Name => EventResponseParameters.Name;
+    public override string Label => "Meals and events";
 
-    public string Label => "Meals and events";
+    public override string Description => "Glucose after meals and other events, in up to six groups that you filter.";
 
-    public string Description => "Glucose after meals and other events, in up to six groups that you filter.";
-
-    public Type ParametersType => typeof(EventResponseParameters);
-
-    public string RequiredScope => Scope.GlucoseRead;
+    public override string RequiredScope => Scope.GlucoseRead;
 
     private static readonly IReadOnlyList<ReportField> SlotFields =
     [
@@ -49,12 +46,12 @@ internal sealed class EventResponseDataset : IReportDataset
         new("cohort", "Cohort", ReportFieldKind.Number, null, "The cohort's number, 1 to 6, in the order the cohorts were sent.", Companion: true),
         new("range", "Range", ReportFieldKind.Category, null, "primary, or comparison for the comparison range.", Companion: true),
         new("minute", "Minutes from event", ReportFieldKind.Offset, "min", "Start of the five-minute slot, minutes from the event; negative before it."),
-        new("glucoseP10", "Glucose P10", ReportFieldKind.Number, ReportField.GlucoseUnit, "10th percentile of glucose across the cohort's events in the slot.", Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
-        new("glucoseP25", "Glucose P25", ReportFieldKind.Number, ReportField.GlucoseUnit, "25th percentile of glucose.", Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
-        new("glucoseP50", "Glucose median", ReportFieldKind.Number, ReportField.GlucoseUnit, "Median glucose.", Color: ChartColor.GlucoseInRange, GlucoseScale: true, Aggregate: ReportAggregate.Mean),
-        new("glucoseP75", "Glucose P75", ReportFieldKind.Number, ReportField.GlucoseUnit, "75th percentile of glucose.", Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
-        new("glucoseP90", "Glucose P90", ReportFieldKind.Number, ReportField.GlucoseUnit, "90th percentile of glucose.", Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
-        new("deltaP10", "Change P10", ReportFieldKind.Number, ReportField.GlucoseUnit, "10th percentile of glucose minus the glucose at the event.", Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
+        new("glucoseP10", "Glucose P10", ReportFieldKind.Number, ReportField.GlucoseUnit, "10th percentile of glucose across the cohort's events in the slot.", WordField: ReportField.SensorRangeWordOf("glucoseP10"), Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
+        new("glucoseP25", "Glucose P25", ReportFieldKind.Number, ReportField.GlucoseUnit, "25th percentile of glucose.", WordField: ReportField.SensorRangeWordOf("glucoseP25"), Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
+        new("glucoseP50", "Glucose median", ReportFieldKind.Number, ReportField.GlucoseUnit, "Median glucose.", WordField: ReportField.SensorRangeWordOf("glucoseP50"), Color: ChartColor.GlucoseInRange, GlucoseScale: true, Aggregate: ReportAggregate.Mean),
+        new("glucoseP75", "Glucose P75", ReportFieldKind.Number, ReportField.GlucoseUnit, "75th percentile of glucose.", WordField: ReportField.SensorRangeWordOf("glucoseP75"), Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
+        new("glucoseP90", "Glucose P90", ReportFieldKind.Number, ReportField.GlucoseUnit, "90th percentile of glucose.", WordField: ReportField.SensorRangeWordOf("glucoseP90"), Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
+        new("deltaP10", "Change P10", ReportFieldKind.Number, ReportField.GlucoseUnit, "10th percentile of glucose minus the glucose at the event. The changes are estimates in events in which the sensor showed LOW or HIGH.", Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
         new("deltaP25", "Change P25", ReportFieldKind.Number, ReportField.GlucoseUnit, "25th percentile of the change from the event.", Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
         new("deltaP50", "Change median", ReportFieldKind.Number, ReportField.GlucoseUnit, "Median change from the event.", Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
         new("deltaP75", "Change P75", ReportFieldKind.Number, ReportField.GlucoseUnit, "75th percentile of the change from the event.", Color: ChartColor.GlucoseInRange, Aggregate: ReportAggregate.Mean),
@@ -75,13 +72,13 @@ internal sealed class EventResponseDataset : IReportDataset
         new("anchor", "Event", ReportFieldKind.Category, null, "The event kind: Meal, CorrectionBolus, SensorStart, and so on."),
         new("grams", "Carbs", ReportFieldKind.Number, "g", "A meal's carbs."),
         new("cohorts", "Cohorts", ReportFieldKind.Category, null, "The cohorts that counted the event, by number."),
-        new("startGlucose", "Start glucose", ReportFieldKind.Number, ReportField.GlucoseUnit, "The reading nearest the event, within 5 minutes."),
-        new("peakRise", "Peak rise", ReportFieldKind.Number, ReportField.GlucoseUnit, "Rise events: the highest reading after the event minus the start."),
+        new("startGlucose", "Start glucose", ReportFieldKind.Number, ReportField.GlucoseUnit, "The reading nearest the event, within 5 minutes.", WordField: ReportField.SensorRangeWordOf("startGlucose")),
+        new("peakRise", "Peak rise", ReportFieldKind.Number, ReportField.GlucoseUnit, "Rise events: the highest reading after the event minus the start. An estimate when the sensor showed LOW or HIGH at either; the summary then says about."),
         new("minutesToPeak", "Time to peak", ReportFieldKind.Number, "min", "Rise events: minutes from the event to the peak."),
         new("minutesBackToStart", "Back to start", ReportFieldKind.Number, "min",
             "Rise events: minutes until glucose came back near the start; empty when it had not by the window's end."),
-        new("drop", "Drop", ReportFieldKind.Number, ReportField.GlucoseUnit, "Fall events: the start minus the reading at the window's end."),
-        new("nadir", "Lowest", ReportFieldKind.Number, ReportField.GlucoseUnit, "Fall events: the lowest reading after the event."),
+        new("drop", "Drop", ReportFieldKind.Number, ReportField.GlucoseUnit, "Fall events: the start minus the reading at the window's end. An estimate when the sensor showed LOW or HIGH at either; the summary then says about."),
+        new("nadir", "Lowest", ReportFieldKind.Number, ReportField.GlucoseUnit, "Fall events: the lowest reading after the event.", WordField: ReportField.SensorRangeWordOf("nadir")),
         new("minutesToNadir", "Time to lowest", ReportFieldKind.Number, "min", "Fall events: minutes from the event to the lowest reading."),
         new("netInsulin", "Net insulin", ReportFieldKind.Number, "U", "Insulin above the basal schedule over the window.", Scope.TreatmentsRead,
             Setting: ReportSetting.ProfileRelative),
@@ -90,12 +87,12 @@ internal sealed class EventResponseDataset : IReportDataset
         new("summary", "Summary", ReportFieldKind.Category, null, "One sentence that states what the event's figures show."),
     ];
 
-    public IReadOnlyList<ReportField> Fields { get; } = [.. SlotFields, .. EventFields];
+    public override IReadOnlyList<ReportField> Fields { get; } = [.. SlotFields, .. EventFields];
 
-    public IReadOnlyList<ReportField> FieldsFor(ReportPanelKind kind) =>
+    public override IReadOnlyList<ReportField> FieldsFor(ReportPanelKind kind) =>
         kind == ReportPanelKind.Table ? EventFields : SlotFields;
 
-    public ReportLayerBindings? DefaultBindings(ReportMark mark) => mark switch
+    public override ReportLayerBindings? DefaultBindings(ReportMark mark) => mark switch
     {
         ReportMark.Band => new ReportLayerBindings
         {
@@ -108,28 +105,27 @@ internal sealed class EventResponseDataset : IReportDataset
         _ => null,
     };
 
-    public IReadOnlyList<ReportPanelKind> PanelKinds { get; } = [ReportPanelKind.Table];
+    public override IReadOnlyList<ReportPanelKind> PanelKinds { get; } = [ReportPanelKind.Table];
 
-    public int SeriesCount(ReportDatasetParameters parameters) => ((EventResponseParameters)parameters).AppliedCohorts.Count;
+    public override int SeriesCount(EventResponseParameters parameters) => parameters.AppliedCohorts.Count;
 
-    public string? SeriesField => "cohort";
+    public override string? SeriesField => "cohort";
 
-    public string? SeriesParameter => "cohorts";
+    public override string? SeriesParameter => "cohorts";
 
-    public IEnumerable<IReadOnlyDictionary<string, object?>> SeriesRows(IReadOnlyList<IReadOnlyDictionary<string, object?>> rows, int series) =>
+    public override IEnumerable<IReadOnlyDictionary<string, object?>> SeriesRows(IReadOnlyList<IReadOnlyDictionary<string, object?>> rows, int series) =>
         rows.Where(r => Equals(r.GetValueOrDefault("cohort"), series) && Equals(r.GetValueOrDefault("range"), "primary"));
 
-    public IReadOnlyList<ReportMark> Marks { get; } = [ReportMark.Band, ReportMark.Line];
+    public override IReadOnlyList<ReportMark> Marks { get; } = [ReportMark.Band, ReportMark.Line];
 
-    public TimeSpan DefaultRange => TimeSpan.FromDays(30);
+    public override TimeSpan DefaultRange => TimeSpan.FromDays(30);
 
-    public TimeSpan MaxRange => LoopAnalysisDatasetRun.MaxRange;
+    public override TimeSpan MaxRange => LoopAnalysisDatasetRun.MaxRange;
 
-    public int PointBudget => MaxEvents;
+    public override int PointBudget => MaxEvents;
 
-    public IEnumerable<(string Field, string Message)> Validate(ReportDatasetParameters parameters)
+    public override IEnumerable<(string Field, string Message)> Validate(EventResponseParameters p)
     {
-        var p = (EventResponseParameters)parameters;
         if (p.Cohorts is { Count: 0 or > EventResponseParameters.MaxGroups })
             yield return ("cohorts", $"Use 1 to {EventResponseParameters.MaxGroups} groups, or none for every meal.");
         if (!EventResponseDefinition.MinutesBeforeChoices.Contains(p.MinutesBefore))
@@ -217,9 +213,9 @@ internal sealed class EventResponseDataset : IReportDataset
 
     /// <summary>
     /// The event groups as computed for a request: the report narrowed for the caller, each shown
-    /// group's label and its number as asked, and the notes on the groups left out.
+    /// group's label and its number as asked, and the notes on the groups left out. <paramref name="Cohorts"/> holds every
+    /// asked group with its label, and why it is not shown where it is not.
     /// </summary>
-    /// <param name="Cohorts">Every asked group with its label, and why it is not shown where it is not.</param>
     internal sealed record EventRun(
         EventResponseReport Report,
         IReadOnlyDictionary<int, string> Labels,
@@ -262,7 +258,7 @@ internal sealed class EventResponseDataset : IReportDataset
     internal static string SharedReadKey(EventResponseParameters parameters) =>
         "events|" + System.Text.Json.JsonSerializer.Serialize(parameters, typeof(EventResponseParameters), SharedKeyOptions);
 
-    public string? SharedRead(ReportDatasetParameters parameters) => SharedReadKey((EventResponseParameters)parameters);
+    public override string? SharedRead(EventResponseParameters parameters) => SharedReadKey(parameters);
 
     /// <summary>
     /// Every event-group dataset's read: the groups the caller may see, as the endpoint computes them,
@@ -331,9 +327,12 @@ internal sealed class EventResponseDataset : IReportDataset
             .ToList();
 
         var resolved = await ResolveAsync(request, parameters, parameters.ComparisonRange, cancellationToken);
-        var report = resolved.Filter is { } filter && resolved.Zone is { } zone && definition.Cohorts.Count > 0
-            ? await services.GetRequiredService<ILoopAnalysisService>().GetEventResponseAsync(filter, definition, zone, cancellationToken)
-            : new EventResponseReport();
+        var report = await CallServiceAsync(
+            request,
+            resolved,
+            (filter, zone) => services.GetRequiredService<ILoopAnalysisService>().GetEventResponseAsync(filter, definition, zone, cancellationToken),
+            () => new EventResponseReport(),
+            when: definition.Cohorts.Count > 0);
         report.Definition = definition;
         report = Serve(resolved, report, request);
         report.IgnoredFilters.AddRange(ignored);
@@ -342,7 +341,7 @@ internal sealed class EventResponseDataset : IReportDataset
         var foodNames = await FoodNamesAsync(services, askedDefinition, foodRead, cancellationToken);
         var askedLabels = askedDefinition.Cohorts.Select(c => CohortLabel(c, foodNames, foodRead, useMmol)).ToList();
         var labels = definition.Cohorts.ToDictionary(c => c.Cohort, c => askedLabels[number[c.Cohort] - 1]);
-        RecordReads(request.ReadLog, report, ran: definition.Cohorts.Count > 0 && resolved.Filter is not null && resolved.Zone is not null,
+        RecordReads(request.ReadLog, report, ran: definition.Cohorts.Count > 0 && resolved.Filter is not null,
             readFoodNames: foodNames.Count > 0);
         var anchorScopes = LoopAnalysisReadScopeGuard.UnavailableAnchors(request.GrantedScopes).ToDictionary(a => a.Anchor, a => a.RequiredScope);
         var shown = definition.Cohorts.Select(c => number[c.Cohort]).ToHashSet();
@@ -355,10 +354,10 @@ internal sealed class EventResponseDataset : IReportDataset
         return new EventRun(report, labels, number, notes, askedLabels, cohorts, askedWords) { Clock = request.Clock };
     }
 
-    public async Task<ReportDatasetOutput> RunAsync(ReportDatasetRequest request, CancellationToken cancellationToken)
+    public override async Task<ReportDatasetOutput> RunAsync(EventResponseParameters parameters, ReportDatasetRequest request, CancellationToken cancellationToken)
     {
         var useMmol = request.UseMmol;
-        var run = await ComputeAsync(request, (EventResponseParameters)request.Parameters, cancellationToken);
+        var run = await ComputeAsync(request, parameters, cancellationToken);
         var (report, labels, number, shared, _, _, _) = run;
         var notes = new List<string>(shared);
         var slotMinutes = EventResponseCalculator.SlotMinutes(report.Definition);
@@ -391,7 +390,7 @@ internal sealed class EventResponseDataset : IReportDataset
                 ? run.Cohorts!.Any(c => c.Omitted is not null)
                     ? LeftOutSentence(run.Cohorts!, RangeWords(request))
                     : NoneSentence(run.WordsOf(null), RangeWords(request))
-                : WindowSentence(report.Definition));
+                : WindowSentence(report.Definition) + (EstimateNote(report) is { } note ? " " + note : ""));
         var anchors = report.Definition.Cohorts.Select(c => c.Anchor).Distinct().ToList();
 
         return new ReportDatasetOutput
@@ -527,10 +526,10 @@ internal sealed class EventResponseDataset : IReportDataset
     /// <summary>The category each anchor's events are records of, as the read audit names it.</summary>
     internal static string AnchorCategory(EventAnchorKind anchor) => anchor switch
     {
-        EventAnchorKind.SensorStart or EventAnchorKind.SiteChange => "device_events",
-        EventAnchorKind.SleepStart or EventAnchorKind.Wake => "sleep_sessions",
-        EventAnchorKind.LowStart or EventAnchorKind.HighStart => "glucose",
-        _ => "treatments",
+        EventAnchorKind.SensorStart or EventAnchorKind.SiteChange => ReportReadCategory.DeviceEvents,
+        EventAnchorKind.SleepStart or EventAnchorKind.Wake => ReportReadCategory.SleepSession,
+        EventAnchorKind.LowStart or EventAnchorKind.HighStart => ReportReadCategory.Glucose,
+        _ => ReportReadCategory.Treatments,
     };
 
     /// <summary>
@@ -542,22 +541,22 @@ internal sealed class EventResponseDataset : IReportDataset
     internal static void RecordReads(ReportReadLog log, EventResponseReport report, bool ran, bool readFoodNames)
     {
         if (readFoodNames)
-            log.Record("foods", 0);
+            log.Record(ReportReadCategory.Foods, 0);
         if (!ran)
             return;
-        log.Record("glucose", 0);
+        log.Record(ReportReadCategory.Glucose, 0);
         var events = report.Primary.Events.Concat(report.Comparison?.Events ?? []).ToList();
         foreach (var anchor in report.Definition.Cohorts.Select(c => c.Anchor).Distinct())
         {
             var category = AnchorCategory(anchor);
-            log.Record(category, category == "glucose" ? 0 : events.Count(e => e.Anchor == anchor));
+            log.Record(category, category == ReportReadCategory.Glucose ? 0 : events.Count(e => e.Anchor == anchor));
         }
         if (events.Count > 0 && new[] { LoopAnalysisSeries.EventIob, LoopAnalysisSeries.EventCob, LoopAnalysisSeries.EventNetInsulin }
                 .Any(s => !report.WithheldSeries.Contains(s))
             || report.Definition.Cohorts.Any(c => c.HasMinutesSinceMeal || c.HasIob))
-            log.Record("treatments", 0);
+            log.Record(ReportReadCategory.Treatments, 0);
         if (report.Definition.Cohorts.Any(c => c.HasFoodFilter))
-            log.Record("foods", 0);
+            log.Record(ReportReadCategory.Foods, 0);
     }
 
     /// <summary>The names of the foods the cohorts filter on, by id, in one read, where the token reads foods.</summary>
@@ -574,9 +573,9 @@ internal sealed class EventResponseDataset : IReportDataset
     /// <summary>
     /// A cohort's kind and the filter that sets it apart: "Meal: Penne or Rice, 06:00-10:00, Mon Tue",
     /// "Exercise start: no carbs in the 4 hours before", "Meal: all others", or "Meal: all" with no
-    /// filter, so two cohorts of one kind never read the same.
+    /// filter, so two cohorts of one kind never read the same. Without <paramref name="foodRead"/>, the token's
+    /// right to read foods, a food filter is named, not its foods.
     /// </summary>
-    /// <param name="foodRead">The token reads foods; without it a food filter is named, not its foods.</param>
     internal static string CohortLabel(
         EventCohortDefinition cohort, IReadOnlyDictionary<Guid, string> foodNames, bool foodRead = true, bool useMmol = false)
     {
@@ -692,9 +691,11 @@ internal sealed class EventResponseDataset : IReportDataset
     {
         if (glucose is null || n == 0)
             return "no readings.";
-        var unit = useMmol ? "mmol/L" : "mg/dL";
-        string G(double mgdl) => Number(Glucose(mgdl, useMmol)!.Value, useMmol ? "0.0" : "0");
-        return $"median {G(glucose.P50)} {unit}, middle half {G(glucose.P25)} to {G(glucose.P75)} {unit}, {n} {(n == 1 ? noun : noun + "s")}.";
+        var sides = glucose.OutsideSensorRange;
+        var middle = About(glucose.PercentilesAreEstimates && sides?.P50 is null);
+        var half = About(glucose.PercentilesAreEstimates && (sides?.P25 is null || sides?.P75 is null));
+        return $"median {middle}{GlucoseSummary.WithUnit(glucose.P50, sides?.P50, useMmol)}, "
+            + $"middle half {half}{GlucoseSummary.Between(glucose.P25, sides?.P25, glucose.P75, sides?.P75, useMmol)}, {n} {(n == 1 ? noun : noun + "s")}.";
     }
 
     private static List<IReadOnlyDictionary<string, object?>> SlotRows(
@@ -718,7 +719,7 @@ internal sealed class EventResponseDataset : IReportDataset
                 for (var k = 0; k < cohort.Slots.Count && k < slotMinutes.Count; k++)
                 {
                     var slot = cohort.Slots[k];
-                    rows.Add(new Dictionary<string, object?>
+                    var row = new Dictionary<string, object?>
                     {
                         ["series"] = series,
                         ["cohort"] = number[cohort.Cohort],
@@ -739,7 +740,9 @@ internal sealed class EventResponseDataset : IReportDataset
                         ["netLoopCorrectionP50"] = Round(slot.NetLoopCorrection?.P50, 3),
                         ["events"] = slot.Glucose?.N ?? 0,
                         [ReportField.SentenceField] = SlotSentence(label, anchor, slotMinutes[k], name == "comparison", slot.Glucose, useMmol),
-                    });
+                    };
+                    GlucoseSummary.PutPercentileWords(row, slot.Glucose?.OutsideSensorRange);
+                    rows.Add(row);
                 }
             }
         }
@@ -756,16 +759,18 @@ internal sealed class EventResponseDataset : IReportDataset
     [
         .. events.Select(e => (IReadOnlyDictionary<string, object?>)new Dictionary<string, object?>
         {
-            ["at"] = new DateTimeOffset(DateTime.SpecifyKind(e.At, DateTimeKind.Utc)).ToUnixTimeMilliseconds(),
+            ["at"] = ReportTime.Mills(e.At),
             ["anchor"] = e.Anchor.ToString(),
             ["grams"] = e.Grams,
             ["cohorts"] = string.Join(", ", e.Cohorts.Select(c => number.GetValueOrDefault(c, c))),
             ["startGlucose"] = Glucose(e.Metrics.StartGlucose, useMmol),
+            [ReportField.SensorRangeWordOf("startGlucose")] = e.Metrics.StartOutsideSensorRange?.ToShownText(),
             ["peakRise"] = Glucose(e.Metrics.PeakRise, useMmol),
             ["minutesToPeak"] = e.Metrics.MinutesToPeak,
             ["minutesBackToStart"] = e.Metrics.MinutesBackToStart,
             ["drop"] = Glucose(e.Metrics.Drop, useMmol),
             ["nadir"] = Glucose(e.Metrics.Nadir, useMmol),
+            [ReportField.SensorRangeWordOf("nadir")] = e.Metrics.NadirOutsideSensorRange?.ToShownText(),
             ["minutesToNadir"] = e.Metrics.MinutesToNadir,
             ["netInsulin"] = Round(e.Metrics.NetInsulin),
             ["gramsPerUnit"] = Round(e.Metrics.GramsPerUnit, 1),
@@ -790,13 +795,14 @@ internal sealed class EventResponseDataset : IReportDataset
 
         var clauses = new List<string>();
         if (m.StartGlucose is { } start)
-            clauses.Add($"started at {G(start)} {unit}");
+            clauses.Add($"started at {GlucoseSummary.WithUnit(start, m.StartOutsideSensorRange, useMmol)}");
+        var (aboutRise, aboutDrop) = (About(m.PeakRiseIsEstimate), About(m.DropIsEstimate));
         if (e.Response == EventResponseKind.Rise)
         {
             if (m.PeakRise is { } rise && m.MinutesToPeak is { } toPeak)
                 clauses.Add(rise >= 0
-                    ? $"rose {G(rise)} {unit} to its peak {M(toPeak)} minutes later"
-                    : $"did not rise above the start (highest {G(-rise)} {unit} under it)");
+                    ? $"rose {aboutRise}{G(rise)} {unit} to its peak {M(toPeak)} minutes later"
+                    : $"did not rise above the start (highest {aboutRise}{G(-rise)} {unit} under it)");
             clauses.Add(m.MinutesBackToStart is { } back
                 ? back == 0 ? "stayed near the start" : $"was back near the start after {M(back)} minutes"
                 : "was not back near the start by the end of the window");
@@ -804,9 +810,9 @@ internal sealed class EventResponseDataset : IReportDataset
         else
         {
             if (m.Drop is { } drop)
-                clauses.Add(drop >= 0 ? $"fell {G(drop)} {unit} by the end of the window" : $"was {G(-drop)} {unit} higher at the end of the window");
+                clauses.Add(drop >= 0 ? $"fell {aboutDrop}{G(drop)} {unit} by the end of the window" : $"was {aboutDrop}{G(-drop)} {unit} higher at the end of the window");
             if (m.Nadir is { } nadir && m.MinutesToNadir is { } toNadir)
-                clauses.Add($"was lowest at {G(nadir)} {unit} after {M(toNadir)} minutes");
+                clauses.Add($"was lowest at {GlucoseSummary.WithUnit(nadir, m.NadirOutsideSensorRange, useMmol)} after {M(toNadir)} minutes");
             if (m.WentBelowRange == true)
                 clauses.Add("went below range");
         }
@@ -838,6 +844,8 @@ internal sealed class EventResponseDataset : IReportDataset
                 + (report.Definition.IsolatedOnly ? " Isolated events only." : ""),
         };
         lines.AddRange(notes);
+        if (EstimateNote(report) is { } estimates)
+            lines.Add(estimates);
         if (report.Definition.Cohorts.Count == 0)
         {
             lines.Add("This token's scopes show no cohort.");
@@ -881,7 +889,7 @@ internal sealed class EventResponseDataset : IReportDataset
             if (result.Response == EventResponseKind.Rise)
             {
                 if (metrics.PeakRise is { } rise && metrics.MinutesToPeak is { } toPeak)
-                    lines.Add($"  Median peak rise {Signed(rise.P50)} {unit}, {Number(toPeak.P50, "0")} minutes after the event "
+                    lines.Add($"  Median peak rise {About(rise.PercentilesAreEstimates)}{Signed(rise.P50)} {unit}, {Number(toPeak.P50, "0")} minutes after the event "
                         + $"(middle half {Signed(rise.P25)} to {Signed(rise.P75)} {unit}).");
                 var back = metrics.MinutesBackToStart?.N ?? 0;
                 lines.Add($"  Back near the start within the window: {back} of {result.Events}"
@@ -890,9 +898,9 @@ internal sealed class EventResponseDataset : IReportDataset
             else
             {
                 if (metrics.Drop is { } drop)
-                    lines.Add($"  Median drop {G(drop.P50)} {unit} by the end of the window (middle half {G(drop.P25)} to {G(drop.P75)} {unit}).");
+                    lines.Add($"  Median drop {About(drop.PercentilesAreEstimates)}{G(drop.P50)} {unit} by the end of the window (middle half {G(drop.P25)} to {G(drop.P75)} {unit}).");
                 if (metrics.Nadir is { } nadir && metrics.MinutesToNadir is { } toNadir)
-                    lines.Add($"  Median lowest reading {G(nadir.P50)} {unit}, {Number(toNadir.P50, "0")} minutes after the event.");
+                    lines.Add($"  Median lowest reading {GlucoseSummary.WithUnit(nadir.P50, nadir.OutsideSensorRange?.P50, useMmol)}, {Number(toNadir.P50, "0")} minutes after the event.");
                 if (result.WentBelowRangeObserved > 0)
                     lines.Add($"  Went below range: {result.WentBelowRange} of {result.WentBelowRangeObserved} with readings after the event.");
             }
@@ -900,8 +908,8 @@ internal sealed class EventResponseDataset : IReportDataset
             if (report.Comparison?.Cohorts.FirstOrDefault(c => c.Cohort == cohort.Cohort) is { } compared)
             {
                 var peak = compared.Metrics.PeakRise is { } r && compared.Response == EventResponseKind.Rise
-                    ? $", median peak rise {Signed(r.P50)} {unit}"
-                    : compared.Metrics.Drop is { } d ? $", median drop {G(d.P50)} {unit}" : "";
+                    ? $", median peak rise {About(r.PercentilesAreEstimates)}{Signed(r.P50)} {unit}"
+                    : compared.Metrics.Drop is { } d ? $", median drop {About(d.PercentilesAreEstimates)}{G(d.P50)} {unit}" : "";
                 lines.Add($"  Comparison range: {Plural(compared.Events, "event")}{peak}.");
             }
         }
@@ -929,20 +937,19 @@ internal sealed class EventResponseDataset : IReportDataset
         if (report.TimeZoneUnavailableReason is not null)
             return [];
         var unit = ReportFacts.GlucoseUnit(useMmol);
-        string G(double mgdl) => GlucoseSummary.Format(Math.Abs(mgdl), useMmol);
         return
         [
             .. report.Definition.Cohorts.Select(cohort =>
             {
                 var result = report.Primary.Cohorts.FirstOrDefault(c => c.Cohort == cohort.Cohort);
                 var events = result?.Events ?? 0;
-                string? note = null;
+                ReportText? note = null;
                 if (result is { Events: > 0 } && result.Response == EventResponseKind.Rise && result.Metrics.PeakRise is { } rise
                     && result.Metrics.MinutesToPeak is { } toPeak)
-                    note = $"median rise {(rise.P50 >= 0 ? "+" : "-")}{G(rise.P50)} {unit} at {Number(toPeak.P50, "0")} min";
+                    note = $"median rise {About(rise.PercentilesAreEstimates)}{ReportFacts.GlucoseNumber(rise.P50, useMmol, signed: true)} {unit} at {new ReportNumber(toPeak.P50, "0")} min";
                 else if (result is { Events: > 0 } && result.Metrics.Drop is { } drop)
-                    note = $"median drop {(drop.P50 < 0 ? "-" : "")}{G(drop.P50)} {unit}";
-                return new ReportFact(labels[cohort.Cohort], events.ToString(CultureInfo.InvariantCulture), events == 1 ? "event" : "events", note, [GlucoseFields]);
+                    note = $"median drop {About(drop.PercentilesAreEstimates)}{ReportFacts.GlucoseNumber(drop.P50, useMmol)} {unit}";
+                return ReportFacts.Count(labels[cohort.Cohort], events, events == 1 ? "event" : "events", note).Of(GlucoseFields);
             }),
         ];
     }
@@ -951,7 +958,18 @@ internal sealed class EventResponseDataset : IReportDataset
     private const string GlucoseFields =
         "glucoseP10|glucoseP25|glucoseP50|glucoseP75|glucoseP90|deltaP10|deltaP25|deltaP50|deltaP75|deltaP90";
 
-    public IReadOnlyList<string>? RowSentenceAbout => [GlucoseFields];
+    public override IReadOnlyList<string>? RowSentenceAbout => [GlucoseFields];
+
+    /// <summary>That changes in glucose are estimates, when one of them starts or ends at a reading past the sensor's range; else null.</summary>
+    internal static string? EstimateNote(EventResponseReport report) =>
+        report.Primary.Cohorts.Concat(report.Comparison?.Cohorts ?? []).Any(c =>
+            c.Slots.Exists(s => s.GlucoseChange is { PercentilesAreEstimates: true })
+            || c.Metrics.PeakRise is { PercentilesAreEstimates: true } || c.Metrics.Drop is { PercentilesAreEstimates: true })
+            ? "The sensor showed LOW or HIGH in some events, so changes in glucose from them are estimates."
+            : null;
+
+    /// <summary>The word before a figure that is an estimate.</summary>
+    internal static string About(bool isEstimate) => isEstimate ? "about " : "";
 
     internal static string WindowSentence(EventResponseDefinition definition) =>
         $"Each event from {definition.MinutesBefore} minutes before to {definition.MinutesAfter} minutes after it"

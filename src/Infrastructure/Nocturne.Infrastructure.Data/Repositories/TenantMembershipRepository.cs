@@ -78,12 +78,12 @@ public class TenantMembershipRepository : ITenantMembershipRepository
     private Task SaveAsync(NocturneDbContext db, CancellationToken ct) =>
         _unit is null ? db.SaveChangesAsync(ct) : Task.CompletedTask;
 
-    private IQueryable<TenantMemberEntity> Members(NocturneDbContext db) =>
+    private static IQueryable<TenantMemberEntity> Members(NocturneDbContext db) =>
         db.TenantMembers.AsNoTracking();
 
-    private IQueryable<TenantMemberEntity> MembersWithDetails(NocturneDbContext db) =>
+    private static IQueryable<TenantMemberEntity> MembersWithDetails(NocturneDbContext db) =>
         WithReasons(Members(db)
-            .Include(m => m.Subject)
+            .Include(m => m.Subject).ThenInclude(s => s!.RemoteAccount).ThenInclude(a => a!.Peer)
             .Include(m => m.MemberRoles).ThenInclude(mr => mr.TenantRole));
 
     private static IQueryable<TenantMemberEntity> WithReasons(IQueryable<TenantMemberEntity> members) =>
@@ -222,11 +222,11 @@ public class TenantMembershipRepository : ITenantMembershipRepository
     /// member has access through the team again. A membership it leaves with an earlier end has what the
     /// subject made capped at that end (<see cref="MemberCreations.CapAsync"/>) on the same unit.
     /// </summary>
-    /// <returns>The grants the cap lowered, for the caller to evict their sessions once the unit commits.</returns>
+    /// <returns>What the cap lowered, for the caller to evict once the unit commits.</returns>
     /// <exception cref="InvalidOperationException">
     /// The subject holds no reason from the access, or <paramref name="grant"/> gives the owner role.
     /// </exception>
-    internal static async Task<IReadOnlyList<OAuthGrantRecord>> StageSetTeamReasonAsync(
+    internal static async Task<MemberCreationsCap> StageSetTeamReasonAsync(
         DbUnitOfWork unit, Guid tenantId, Guid subjectId, Guid teamAccessId, MembershipGrant grant, MemberAccessSource source,
         DateTime now, CancellationToken ct)
     {
@@ -255,7 +255,7 @@ public class TenantMembershipRepository : ITenantMembershipRepository
         MemberAccessAudit.StageAccessEnd(db, tenantId, subjectId, before.AccessEndsAt, grant.AccessEndsAt, source);
         return await MembershipReasons.SetTeamReasonAsync(db, member, teamAccessId, grant, now, ct) is { } end
             ? await MemberCreations.CapAsync(unit, subjectId, end, now, ct)
-            : [];
+            : MemberCreationsCap.None;
     }
 
     /// <summary>
@@ -269,10 +269,9 @@ public class TenantMembershipRepository : ITenantMembershipRepository
     /// does for a direct removal.
     /// </summary>
     /// <returns>
-    /// The grants the cap lowered, for the caller to evict their sessions once the unit commits; null
-    /// when they hold no such reason.
+    /// What the cap lowered, for the caller to evict once the unit commits; null when they hold no such reason.
     /// </returns>
-    internal static async Task<IReadOnlyList<OAuthGrantRecord>?> StageRemoveTeamReasonAsync(
+    internal static async Task<MemberCreationsCap?> StageRemoveTeamReasonAsync(
         DbUnitOfWork unit, Guid tenantId, Guid subjectId, Guid teamAccessId, MemberAccessSource source, DateTime now,
         CancellationToken ct)
     {
@@ -285,7 +284,7 @@ public class TenantMembershipRepository : ITenantMembershipRepository
         await StageGrantRemovedRowsAsync(db, tenantId, subjectId, grant, source, ct);
         return await MembershipReasons.RemoveTeamReasonAsync(db, member, teamAccessId, source, now, ct) is { } end
             ? await MemberCreations.CapAsync(unit, subjectId, end, now, ct)
-            : [];
+            : MemberCreationsCap.None;
     }
 
     /// <summary>
@@ -305,7 +304,7 @@ public class TenantMembershipRepository : ITenantMembershipRepository
         };
         var grant = GrantOf(member);
         var source = SourceOf(member);
-        MembershipReasons.AddMember(db, entity, grant, member.CreatedFromInviteId, member.How, member.By, source);
+        await MembershipReasons.AddNewMemberAsync(db, entity, grant, member.CreatedFromInviteId, member.How, member.By, source, ct);
         await StageGrantRowsAsync(db, member.TenantId, member.SubjectId, grant, source, ct);
         return entity;
     }
@@ -343,6 +342,20 @@ public class TenantMembershipRepository : ITenantMembershipRepository
     }
 
     /// <inheritdoc/>
+    public virtual async Task<bool> MemberHoldsUsernameAsync(
+        Guid tenantId, string username, CancellationToken ct, Guid? exceptSubjectId = null)
+    {
+        await using var lease = await OpenForTenantAsync(tenantId, ct);
+        var db = lease.Context;
+        return await db.TenantMembers.AsNoTracking()
+            .Where(m => m.TenantId == tenantId && m.SubjectId != exceptSubjectId)
+            .AnyAsync(
+                m => m.Username == username
+                    || db.Subjects.Any(s => s.Id == m.SubjectId && s.Username == username),
+                ct);
+    }
+
+    /// <inheritdoc/>
     public virtual async Task<TenantMemberRecord?> FindPublicMemberAsync(Guid tenantId, CancellationToken ct)
     {
         await using var lease = await OpenForTenantAsync(tenantId, ct);
@@ -353,10 +366,21 @@ public class TenantMembershipRepository : ITenantMembershipRepository
     }
 
     /// <inheritdoc/>
+    public virtual async Task<bool> IsShareLinkOffAsync(TenantMemberRecord member, CancellationToken ct)
+    {
+        if (!member.IsPublicSubject())
+            return false;
+
+        await using var lease = await OpenForTenantAsync(member.TenantId, ct);
+        return !await lease.Context.Tenants.AnyAsync(t => t.Id == member.TenantId && t.ShareToken != null, ct);
+    }
+
+    /// <inheritdoc/>
     public virtual async Task<TenantMemberAccess?> GetMemberAccessAsync(Guid memberId, CancellationToken ct)
     {
         await using var lease = await OpenAsync(ct);
         var member = await Members(lease.Context)
+            .Include(m => m.Subject)
             .Include(m => m.MemberRoles).ThenInclude(mr => mr.TenantRole)
             .FirstOrDefaultAsync(m => m.Id == memberId, ct);
         return ToAccess(member);
@@ -369,20 +393,41 @@ public class TenantMembershipRepository : ITenantMembershipRepository
             await using var lease = await OpenForTenantAsync(tenantId, token);
             var member = await Members(lease.Context)
                 .Where(inForce)
+                .Include(m => m.Subject)
                 .Include(m => m.MemberRoles).ThenInclude(mr => mr.TenantRole)
                 .FirstOrDefaultAsync(m => m.TenantId == tenantId && m.SubjectId == subjectId, token);
             return (ToAccess(member), subjectId, member?.NextReasonLapseAt);
         }, ct);
 
+    /// <summary>The access <paramref name="member"/> gives; its subject is read with it, and one not found counts as another server's.</summary>
     private static TenantMemberAccess? ToAccess(TenantMemberEntity? member) =>
         member is null
             ? null
-            : new TenantMemberAccess(member.EffectivePermissions().ToHashSet(), member.LimitTo24Hours, member.AccessEndsAt);
+            : new TenantMemberAccess(
+                MemberPermissions.Effective(
+                    member.MemberRoles.Select(mr => mr.TenantRole.Permissions),
+                    member.DirectPermissions,
+                    member.Subject?.Kind ?? SubjectKind.Remote).ToHashSet(),
+                member.LimitTo24Hours,
+                member.AccessEndsAt);
 
     /// <inheritdoc/>
     public virtual async Task<bool> IsDirectMemberAsync(Guid tenantId, Guid subjectId, DateTime now, CancellationToken ct) =>
-        await FindMemberAsync(tenantId, subjectId, ct) is { DirectReason: { } direct }
-        && !MembershipLiveness.HasEnded(direct.AccessEndsAt, now);
+        await FindMemberAsync(tenantId, subjectId, ct) is { } member && DirectInForce(member, now) is not null;
+
+    /// <summary>
+    /// The direct reason <paramref name="subjectId"/> holds on <paramref name="tenantId"/>, read on
+    /// <paramref name="db"/>; null when they hold none or it has ended at <paramref name="now"/>.
+    /// </summary>
+    internal static async Task<TenantMemberReasonRecord?> DirectReasonInForceAsync(
+        NocturneDbContext db, Guid tenantId, Guid subjectId, DateTime now, CancellationToken ct) =>
+        ToMember(await MembersWithDetails(db)
+            .FirstOrDefaultAsync(m => m.TenantId == tenantId && m.SubjectId == subjectId, ct)) is { } member
+            ? DirectInForce(member, now)
+            : null;
+
+    private static TenantMemberReasonRecord? DirectInForce(TenantMemberRecord member, DateTime now) =>
+        member.DirectReason is { } direct && !MembershipLiveness.HasEnded(direct.AccessEndsAt, now) ? direct : null;
 
     /// <inheritdoc/>
     public virtual Task<bool> IsMemberAsync(Guid tenantId, Guid subjectId, DateTime now, CancellationToken ct) =>
@@ -405,16 +450,17 @@ public class TenantMembershipRepository : ITenantMembershipRepository
             var member = await lease.Context.TenantMembers.AsNoTracking()
                 .Where(inForce)
                 .Where(m => m.TenantId == tenantId && m.SubjectId == subjectId)
-                .Select(m => new { m.Id, m.NextReasonLapseAt })
+                .Select(m => new { m.Id, m.NextReasonLapseAt, Kind = (SubjectKind?)m.Subject!.Kind })
                 .FirstOrDefaultAsync(token);
             if (member is null)
                 return ((IReadOnlyList<string>)[], subjectId, null);
 
-            var names = await lease.Context.TenantMemberRoles.AsNoTracking()
+            var roles = await lease.Context.TenantMemberRoles.AsNoTracking()
                 .Where(mr => mr.TenantMemberId == member.Id)
-                .Select(mr => mr.TenantRole.Name)
-                .Distinct()
+                .Select(mr => new { mr.TenantRole.Name, mr.TenantRole.Slug, mr.TenantRole.Permissions })
                 .ToListAsync(token);
+            var kind = member.Kind ?? SubjectKind.Remote;
+            var names = roles.Where(r => MemberPermissions.CountsRole(kind, r.Slug, r.Permissions)).Select(r => r.Name).Distinct().ToList();
             return ((IReadOnlyList<string>)names, subjectId, member.NextReasonLapseAt);
         }, ct);
 
@@ -506,8 +552,7 @@ public class TenantMembershipRepository : ITenantMembershipRepository
     {
         var unit = _unit ?? throw new InvalidOperationException(
             "An owner-guarded change runs on a repository over a unit, whose owner syncs the member's team reasons in its commit.");
-        await unit.Context.LockTenantOwnersAsync(tenantId, ct);
-        await unit.Context.LockTeamAccessAsync(tenantId, ct);
+        await LockSiteAccessAsync(unit, tenantId, ct);
         return await change(unit.Context, ct);
     }
 
@@ -521,7 +566,18 @@ public class TenantMembershipRepository : ITenantMembershipRepository
     /// <exception cref="InvalidOperationException">No transaction is open on the unit.</exception>
     public static async Task LockOwnerChangeAsync(DbUnitOfWork unit, Guid tenantId, Guid subjectId, CancellationToken ct)
     {
-        await unit.LockSubjectRowSharedAsync(subjectId, ct);
+        await unit.Context.LockSubjectRowSharedAsync(subjectId, ct);
+        await LockSiteAccessAsync(unit, tenantId, ct);
+    }
+
+    /// <summary>
+    /// Takes, on <paramref name="unit"/>, the site's owners lock and its team access lock, in the order
+    /// <see cref="MembershipLock"/> states: what holds every member's access to the commit, for a write that
+    /// reads its caller again (<see cref="RequireCallerAsync"/>) and cannot change who owns the site.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">No transaction is open on the unit.</exception>
+    public static async Task LockSiteAccessAsync(DbUnitOfWork unit, Guid tenantId, CancellationToken ct)
+    {
         await unit.Context.LockTenantOwnersAsync(tenantId, ct);
         await unit.Context.LockTeamAccessAsync(tenantId, ct);
     }
@@ -531,13 +587,13 @@ public class TenantMembershipRepository : ITenantMembershipRepository
     /// <see cref="OwnerGuardedChange.LastOwner"/> when <see cref="TenantOwnerFilter.IsLastOwnerAsync"/>
     /// says it is the last owner, and with <see cref="OwnerGuardedChange.FromTeam"/> when it holds no
     /// direct reason. A membership whose only reason it is goes with it; one that also holds a team's
-    /// reason stays, projected at <paramref name="now"/> from what is left, and says the end it keeps.
+    /// reason stays, projected at <paramref name="now"/> from what is left, and says the end the removal lowered it to.
     /// Its removed row records <paramref name="how"/>.
     /// </summary>
     /// <remarks>
     /// Call it inside the unit's commit, which holds the locks <see cref="UnderOwnersLockAsync"/> takes
     /// until it commits. The caller saves, caps what the member made at
-    /// <see cref="DirectReasonRemoval.KeptAccessEndsAt"/> (<c>MemberCreations.CapAsync</c>) and syncs the
+    /// <see cref="DirectReasonRemoval.AccessEndLoweredTo"/> (<c>MemberCreations.CapAsync</c>) and syncs the
     /// subject's team reasons on the tenant, all in that commit.
     /// </remarks>
     /// <exception cref="InvalidOperationException">The repository is not over a unit.</exception>
@@ -545,10 +601,10 @@ public class TenantMembershipRepository : ITenantMembershipRepository
         Guid tenantId, Guid memberId, MembershipEndHow how, DateTime now, CancellationToken ct)
     {
         var kept = false;
-        DateTime? keptEnd = null;
+        DateTime? loweredTo = null;
         var outcome = await UnderOwnersLockAsync(tenantId, async (db, token) =>
         {
-            (kept, keptEnd) = (false, null);
+            (kept, loweredTo) = (false, null);
             if (await db.IsLastOwnerAsync(tenantId, memberId, _linkRoute, token))
                 return OwnerGuardedChange.LastOwner;
 
@@ -559,46 +615,10 @@ public class TenantMembershipRepository : ITenantMembershipRepository
                 return OwnerGuardedChange.FromTeam;
 
             await StageGrantRemovedRowsAsync(db, tenantId, member.SubjectId, direct, source: null, token);
-            kept = await MembershipReasons.RemoveDirectReasonAsync(db, member, how, now, token);
-            keptEnd = kept ? member.AccessEndsAt : null;
+            (kept, loweredTo) = await MembershipReasons.RemoveDirectReasonAsync(db, member, how, now, token);
             return OwnerGuardedChange.Changed;
         }, ct);
-        return new DirectReasonRemoval(outcome, kept, keptEnd);
-    }
-
-    /// <inheritdoc/>
-    public virtual async Task<SubjectMembershipsRemoval> RemoveMembershipsOfSubjectAsync(Guid subjectId, CancellationToken ct)
-    {
-        if (_unit is not null)
-            return await RemoveMembershipsUnderOwnerLocksAsync(_unit.Context, subjectId, _linkRoute, ct);
-
-        await using var unit = await DbUnitOfWork.OpenPlatformAsync(Pinnable, ct);
-        return await unit.CommitAsync(
-            async token =>
-            {
-                var removal = await RemoveMembershipsUnderOwnerLocksAsync(unit.Context, subjectId, _linkRoute, token);
-                await unit.Context.SaveChangesAsync(token);
-                return removal;
-            },
-            ct: ct);
-    }
-
-    private static async Task<SubjectMembershipsRemoval> RemoveMembershipsUnderOwnerLocksAsync(
-        NocturneDbContext db, Guid subjectId, IAccountLinkRoute linkRoute, CancellationToken ct)
-    {
-        var leftWithoutOwner = await db.LockTenantsOfSubjectAsync(subjectId, linkRoute, ct);
-        await db.LockTeamManagersOfSubjectAsync(subjectId, ct);
-        var memberships = await db.TenantMembers
-            .Include(m => m.MemberRoles)
-            .Where(m => m.SubjectId == subjectId)
-            .ToListAsync(ct);
-        await db.LockMembershipsAsync(memberships.Select(m => (m.TenantId, m.SubjectId)), ct);
-
-        foreach (var membership in memberships)
-            await StageRemovalAsync(db, membership, ct);
-        foreach (var membership in memberships)
-            await MembershipReasons.RemoveMemberAsync(db, membership, MembershipEndHow.System, ct);
-        return new SubjectMembershipsRemoval(memberships.Count, leftWithoutOwner);
+        return new DirectReasonRemoval(outcome, kept, loweredTo);
     }
 
     /// <summary>
@@ -625,23 +645,54 @@ public class TenantMembershipRepository : ITenantMembershipRepository
     }
 
     /// <inheritdoc/>
-    public virtual Task<bool> SetDirectPermissionsAsync(
+    public virtual async Task<bool> SetDirectPermissionsAsync(
         Guid tenantId, Guid memberId, IReadOnlyList<string>? permissions, DateTime now, CancellationToken ct) =>
+        await WriteDirectPermissionsAsync(
+            tenantId, memberId, _ => (DirectPermissionEditOutcome.Changed, permissions), now, ct) == DirectPermissionEditOutcome.Changed;
+
+    /// <inheritdoc/>
+    public virtual Task<DirectPermissionEditOutcome> EditDirectPermissionsAsync(
+        Guid tenantId, Guid memberId, IReadOnlyList<string>? read, IReadOnlyList<string>? wanted, DateTime now,
+        CancellationToken ct) =>
+        WriteDirectPermissionsAsync(
+            tenantId, memberId,
+            direct =>
+            {
+                var edited = PermissionEdit.Onto(direct.DirectPermissions ?? [], read ?? [], wanted ?? []);
+                if (edited.Count > 0)
+                    return (DirectPermissionEditOutcome.Changed, edited);
+                return direct.RoleIds.Count == 0
+                    ? (DirectPermissionEditOutcome.LeavesNoAccess, null)
+                    : (DirectPermissionEditOutcome.Changed, wanted is null ? null : edited);
+            },
+            now, ct);
+
+    private Task<DirectPermissionEditOutcome> WriteDirectPermissionsAsync(
+        Guid tenantId,
+        Guid memberId,
+        Func<MembershipGrant, (DirectPermissionEditOutcome Outcome, IReadOnlyList<string>? Permissions)> edit,
+        DateTime now,
+        CancellationToken ct) =>
         InTransactionAsync(tenantId, async (db, token) =>
         {
             var member = await db.TenantMembers.FirstOrDefaultAsync(m => m.TenantId == tenantId && m.Id == memberId, token);
             if (member is null || await MembershipReasons.DirectGrantAsync(db, member, now, token) is not { } direct)
-                return false;
+                return DirectPermissionEditOutcome.NotFound;
+
+            var (outcome, permissions) = edit(direct);
+            if (outcome != DirectPermissionEditOutcome.Changed)
+                return outcome;
 
             MemberAccessAudit.StagePermissions(db, tenantId, member.SubjectId, direct.DirectPermissions, permissions);
             await MembershipReasons.SetDirectPermissionsAsync(db, member, permissions, now, token);
             member.SysUpdatedAt = now;
             await SaveAsync(db, token);
-            return true;
+            return DirectPermissionEditOutcome.Changed;
         }, ct);
 
     /// <inheritdoc/>
-    public virtual Task<bool> SetLimitTo24HoursAsync(Guid tenantId, Guid memberId, bool limitTo24Hours, DateTime now, CancellationToken ct) =>
+    public virtual Task<bool> SetLimitTo24HoursAsync(
+        Guid tenantId, Guid memberId, bool limitTo24Hours, DateTime now, CancellationToken ct) =>
         InTransactionAsync(tenantId, async (db, token) =>
         {
             var member = await db.TenantMembers.FirstOrDefaultAsync(m => m.TenantId == tenantId && m.Id == memberId, token);
@@ -660,14 +711,18 @@ public class TenantMembershipRepository : ITenantMembershipRepository
     /// stamps it updated at <paramref name="now"/> when the date moved. Refused with
     /// <see cref="OwnerGuardedChange.OwnerAccessEnds"/> when it would give an owner an end date, and with
     /// <see cref="OwnerGuardedChange.FromTeam"/> when it holds no direct reason. The caller saves, caps
-    /// what the member made and syncs the member's team reasons in the unit's commit.
+    /// what the member made at <see cref="AccessEndChange.AccessEndLoweredTo"/> and syncs the member's team
+    /// reasons in the unit's commit.
     /// </summary>
     /// <remarks>Holds the locks <see cref="UnderOwnersLockAsync"/> takes, so it and a role change cannot race.</remarks>
     /// <exception cref="InvalidOperationException">The repository is not over a unit.</exception>
-    public Task<OwnerGuardedChange> SetAccessEndUnlessOwnerAsync(
-        Guid tenantId, Guid memberId, DateTime? accessEndsAt, DateTime now, CancellationToken ct) =>
-        UnderOwnersLockAsync(tenantId, async (db, token) =>
+    public async Task<AccessEndChange> SetAccessEndUnlessOwnerAsync(
+        Guid tenantId, Guid memberId, DateTime? accessEndsAt, DateTime now, CancellationToken ct)
+    {
+        DateTime? loweredTo = null;
+        var outcome = await UnderOwnersLockAsync(tenantId, async (db, token) =>
         {
+            loweredTo = null;
             var member = await db.TenantMembers.FirstOrDefaultAsync(m => m.TenantId == tenantId && m.Id == memberId, token);
             if (member is null)
                 return OwnerGuardedChange.NotFound;
@@ -680,12 +735,14 @@ public class TenantMembershipRepository : ITenantMembershipRepository
             MemberAccessAudit.StageAccessEnd(db, tenantId, member.SubjectId, direct.AccessEndsAt, accessEndsAt);
             if (direct.AccessEndsAt != accessEndsAt)
             {
-                await MembershipReasons.SetAccessEndAsync(db, member, accessEndsAt, now, token);
+                loweredTo = await MembershipReasons.SetAccessEndAsync(db, member, accessEndsAt, now, token);
                 member.SysUpdatedAt = now;
             }
 
             return OwnerGuardedChange.Changed;
         }, ct);
+        return new AccessEndChange(outcome, loweredTo);
+    }
 
     /// <inheritdoc/>
     public virtual async Task<bool> SetUsernameAsync(Guid tenantId, Guid memberId, string? username, CancellationToken ct)
@@ -747,7 +804,7 @@ public class TenantMembershipRepository : ITenantMembershipRepository
             return OwnerGuardedChange.Changed;
         }, ct);
 
-    private static Task<bool> GivesOwnerAsync(NocturneDbContext db, Guid tenantId, IReadOnlyCollection<Guid> roleIds, CancellationToken ct) =>
+    internal static Task<bool> GivesOwnerAsync(NocturneDbContext db, Guid tenantId, IReadOnlyCollection<Guid> roleIds, CancellationToken ct) =>
         db.TenantRoles.AsNoTracking().AnyAsync(r => r.TenantId == tenantId && r.Slug == RoleSeeds.Owner && roleIds.Contains(r.Id), ct);
 
     /// <summary>Stages the replacement of the roles <paramref name="direct"/>, the member's direct reason, gives.</summary>
@@ -792,16 +849,41 @@ public class TenantMembershipRepository : ITenantMembershipRepository
         Guid subjectId, Guid tenantId, DateTime now, CancellationToken ct) =>
         MembershipReasons.ReadInForceAsync(_contexts, tenantId, now, async (inForce, token) =>
         {
-            var row = await ReadSubjectMembershipRowAsync(subjectId, tenantId, now, inForce, token);
-            return (row is null ? null : new SubjectMembershipRead(row.IsPlatformAdmin, row.IsActive, row.Facts(now)), subjectId, row?.NextReasonLapseAt);
+            await using var lease = await OpenForTenantAsync(tenantId, token);
+            var row = await ReadSubjectMembershipRowAsync(lease.Context, subjectId, tenantId, now, inForce, dueReasons: false, token);
+            return (row is null ? null : new SubjectMembershipRead(row.Subject.IsActivePlatformAdmin, row.Subject.IsActive, row.Subject.Kind, row.Facts(now)), subjectId, row?.NextReasonLapseAt);
         }, ct);
 
-    private async Task<MembershipRow?> ReadSubjectMembershipRowAsync(
-        Guid subjectId, Guid tenantId, DateTime now, Expression<Func<TenantMemberEntity, bool>> inForce, CancellationToken ct)
+    /// <summary>
+    /// Stops the change <paramref name="unit"/> makes on <paramref name="tenantId"/> when <paramref name="caller"/> no
+    /// longer holds what it was judged on. Called inside the unit's commit, once it holds the site's owners lock and
+    /// team access lock or the caller's own membership lock, any of which keeps the caller's access as it is read to the
+    /// commit (<see cref="MembershipLock"/>). It takes no lock, and reads nothing for a null caller.
+    /// </summary>
+    /// <remarks>
+    /// A row whose reason lapsed while the change waited is read from its reasons in force
+    /// (<see cref="MembershipRow.FactsUnderLocks"/>) rather than recomputed, since the recompute takes the caller's
+    /// membership lock, which may come before one the change holds.
+    /// </remarks>
+    /// <exception cref="CallerAccessLoweredException">The caller holds less than the change was judged on.</exception>
+    public static async Task RequireCallerAsync(DbUnitOfWork unit, Guid tenantId, CallerStanding? caller, CancellationToken ct)
     {
-        await using var lease = await OpenForTenantAsync(tenantId, ct);
-        var db = lease.Context;
-        return await db.Subjects.AsNoTracking()
+        if (caller is null)
+            return;
+
+        var now = caller.Clock.GetUtcNow().UtcDateTime;
+        var row = await ReadSubjectMembershipRowAsync(
+            unit.Context, caller.SubjectId, tenantId, now, _ => true, dueReasons: true, ct);
+        if (row is not { Subject.IsActive: true } || row.FactsUnderLocks(now) is not { } held)
+            throw new CallerAccessLoweredException(stillMember: false);
+        if (!caller.Covers(held))
+            throw new CallerAccessLoweredException(stillMember: true);
+    }
+
+    private static async Task<MembershipRow?> ReadSubjectMembershipRowAsync(
+        NocturneDbContext db, Guid subjectId, Guid tenantId, DateTime now,
+        Expression<Func<TenantMemberEntity, bool>> inForce, bool dueReasons, CancellationToken ct) =>
+        await db.Subjects.AsNoTracking()
             .Where(s => s.Id == subjectId)
             .GroupJoin(
                 db.TenantMembers.AsNoTracking().Where(inForce).Where(m => m.TenantId == tenantId),
@@ -812,8 +894,7 @@ public class TenantMembershipRepository : ITenantMembershipRepository
                 joined => joined.members.DefaultIfEmpty(),
                 (joined, m) => new MembershipRow
                 {
-                    IsPlatformAdmin = joined.s.IsPlatformAdmin && joined.s.IsActive,
-                    IsActive = joined.s.IsActive,
+                    Subject = new SubjectSignInState(joined.s.IsActive, joined.s.IsPlatformAdmin, joined.s.Kind),
                     MemberId = (Guid?)m!.Id,
                     DirectPermissions = m.DirectPermissions,
                     RolePermissions = m.MemberRoles.Select(mr => mr.TenantRole.Permissions).ToList(),
@@ -822,18 +903,15 @@ public class TenantMembershipRepository : ITenantMembershipRepository
                     NextReasonLapseAt = m.NextReasonLapseAt,
                     LastUsedAt = m.LastUsedAt,
                     Reasons = m.Reasons.AsQueryable()
-                        .Where(r => r.TenantMember.NextReasonLapseAt == null || r.TenantMember.NextReasonLapseAt > now)
+                        .Where(r => dueReasons || r.TenantMember.NextReasonLapseAt == null || r.TenantMember.NextReasonLapseAt > now)
                         .Select(MembershipReasonColumns.Of).ToList(),
                 })
             .FirstOrDefaultAsync(ct);
-    }
 
-    /// <summary>The subject's flag with the membership columns of the left join; <see cref="MemberId"/> is null when there is none.</summary>
+    /// <summary>The subject's standing with the membership columns of the left join; <see cref="MemberId"/> is null when there is none.</summary>
     private sealed class MembershipRow
     {
-        public bool IsPlatformAdmin { get; init; }
-
-        public bool IsActive { get; init; }
+        public required SubjectSignInState Subject { get; init; }
 
         public Guid? MemberId { get; init; }
 
@@ -857,10 +935,32 @@ public class TenantMembershipRepository : ITenantMembershipRepository
                 return null;
 
             var access = new TenantMemberAccess(
-                MemberPermissions.Effective(RolePermissions, DirectPermissions).ToHashSet(),
+                MemberPermissions.Effective(RolePermissions, DirectPermissions, Subject.Kind).ToHashSet(),
                 LimitTo24Hours == true,
                 AccessEndsAt);
-            return new TenantMembershipFacts(id, access, MembershipReasonColumns.DirectAccess(Reasons, access, now), LastUsedAt);
+            return new TenantMembershipFacts(id, access, MembershipReasonColumns.DirectAccess(Reasons, access, Subject.Kind, now), LastUsedAt);
+        }
+
+        /// <summary>
+        /// <see cref="Facts"/> of a row that may have ended or be due, read with the reasons of a due one: null when
+        /// it has ended, and for a due row what recomputing it would give (<see cref="MembershipSum"/>).
+        /// </summary>
+        public TenantMembershipFacts? FactsUnderLocks(DateTime now)
+        {
+            if (MemberId is not { } id || MembershipLiveness.HasEnded(AccessEndsAt, now))
+                return null;
+            if (!MembershipLiveness.IsDue(NextReasonLapseAt, now))
+                return Facts(now);
+
+            var inForce = Reasons.Where(r => !MembershipLiveness.HasEnded(r.AccessEndsAt, now)).ToList();
+            if (inForce.Count == 0)
+                return null;
+
+            var access = new TenantMemberAccess(
+                inForce.SelectMany(r => MemberPermissions.Effective(r.RolePermissions, r.DirectPermissions, Subject.Kind)).ToHashSet(),
+                inForce.All(r => r.LimitTo24Hours),
+                AccessEndsAt);
+            return new TenantMembershipFacts(id, access, MembershipReasonColumns.DirectAccess(inForce, access, Subject.Kind, now), LastUsedAt);
         }
     }
 
@@ -879,9 +979,7 @@ public class TenantMembershipRepository : ITenantMembershipRepository
         var rows = await db.TenantMembers.AsNoTracking()
             .LiveAt(now)
             .Where(m => m.SubjectId == subjectId && (!activeOnly || m.Tenant!.IsActive))
-            .OrderByDescending(m => m.MemberRoles.Any(mr => mr.TenantRole!.Slug == RoleSeeds.Owner))
-            .ThenBy(m => m.SysCreatedAt)
-            .ThenBy(m => m.Tenant!.Slug)
+            .InSubjectListOrder()
             .Select(m => new { Tenant = m.Tenant!, m.Tenant!.DemoConfig })
             .ToListAsync(ct);
         return rows.Select(r =>
@@ -902,11 +1000,39 @@ public class TenantMembershipRepository : ITenantMembershipRepository
             .Include(m => m.Subject)
             .Include(m => m.MemberRoles).ThenInclude(mr => mr.TenantRole)
             .Where(m => m.SubjectId == subjectId)
+            .InSubjectListOrder()
             .ToListAsync(ct);
         return memberships
             .Where(m => m.Tenant is not null)
             .Select(m => new SubjectMembership(TenantRepository.ToRecord(m.Tenant)!, ToMember(m)!))
             .ToList();
+    }
+
+    /// <inheritdoc/>
+    public virtual async Task<IReadOnlyDictionary<Guid, MembershipSources>> ListSourcesOfSubjectAsync(
+        Guid subjectId, DateTime now, CancellationToken ct)
+    {
+        await using var db = await Pinnable.CreateForSubjectAsync(subjectId, ct);
+        var memberships = await db.TenantMembers.AsNoTracking()
+            .LiveAt(now)
+            .Where(m => m.SubjectId == subjectId)
+            .Select(m => new
+            {
+                m.TenantId,
+                Adopted = !m.Reasons.Any(),
+                Direct = m.Reasons.Any(r =>
+                    r.Kind == MembershipReasonKind.Direct && (r.AccessEndsAt == null || r.AccessEndsAt > now)),
+                Teams = m.Reasons
+                    .Where(r => r.Kind == MembershipReasonKind.Team
+                        && r.TeamAccess != null
+                        && (r.AccessEndsAt == null || r.AccessEndsAt > now))
+                    .Select(r => r.TeamAccess!.TeamId)
+                    .ToList(),
+            })
+            .ToListAsync(ct);
+        return memberships.ToDictionary(
+            m => m.TenantId,
+            m => new MembershipSources(m.Adopted || m.Direct, m.Teams.ToHashSet()));
     }
 
     /// <inheritdoc/>
@@ -916,14 +1042,13 @@ public class TenantMembershipRepository : ITenantMembershipRepository
         // One statement on every API request: no member row means no member can hold a credential.
         // Credentials and OIDC identities are subject-scoped, so both checks join through the members.
         var members = db.TenantMembers.Where(m => m.TenantId == tenantId);
+        var credentialed = members.WhoHoldSetupCredentials(db);
         var stuck = db.OrphanedSubjectsOf(tenantId, _linkRoute);
         var gate = await members
             .Take(1)
             .Select(_ => new
             {
-                HasCredentials = members.Any(m =>
-                    db.PasskeyCredentials.Any(c => c.SubjectId == m.SubjectId) ||
-                    db.WorkingOidcIdentities().Any(i => i.SubjectId == m.SubjectId)),
+                HasCredentials = credentialed.Any(),
                 HasStuckMember = stuck.Any(),
             })
             .FirstOrDefaultAsync(ct);
@@ -941,8 +1066,9 @@ public class TenantMembershipRepository : ITenantMembershipRepository
     /// a site with a stuck member.
     /// </summary>
     /// <remarks>
-    /// The permission evaluation stays in .NET (<see cref="TenantMemberEntity.Holds"/>), and is asked
-    /// of each role and of each set of direct permissions apart: normalising expands each atom on its
+    /// The permission evaluation stays in .NET (<see cref="TenantMemberEntity.Holds"/>), for the
+    /// accounts of this server that are all the reachable members hold, and is asked of each role and
+    /// of each set of direct permissions apart: normalising expands each atom on its
     /// own and a requirement is met by a single atom, so a membership holds a scope exactly when one
     /// of its roles or its direct permissions does. The roles are a few rows; the members are asked
     /// for only through those that hold it, and only those with direct permissions are loaded.
@@ -953,12 +1079,13 @@ public class TenantMembershipRepository : ITenantMembershipRepository
         var reachable = db.TenantMembers.AsNoTracking()
             .LiveAt(now)
             .PeopleOf(tenantId)
-            .Where(m => !m.Subject!.IsDemoSubject && !stuck.Any(s => s.Id == m.SubjectId));
+            .Where(m => !m.Subject!.IsDemoSubject && AccountOfThisServer.Is(m.Subject.Kind)
+                && !stuck.Any(s => s.Id == m.SubjectId));
 
         var roles = await db.TenantRoles.AsNoTracking().Where(r => r.TenantId == tenantId).ToListAsync(ct);
         var administratorRoles = roles
             .Where(role => new TenantMemberEntity { MemberRoles = [new TenantMemberRoleEntity { TenantRole = role }] }
-                .Holds(Scope.MembersManage))
+                .Holds(Scope.MembersManage, SubjectKind.Local))
             .Select(role => role.Id)
             .ToList();
         if (administratorRoles.Count > 0
@@ -969,25 +1096,14 @@ public class TenantMembershipRepository : ITenantMembershipRepository
             .Where(m => m.DirectPermissions != null)
             .Select(m => m.DirectPermissions)
             .ToListAsync(ct);
-        return directGrants.Any(direct => new TenantMemberEntity { DirectPermissions = direct }.Holds(Scope.MembersManage));
+        return directGrants.Any(direct => new TenantMemberEntity { DirectPermissions = direct }.Holds(Scope.MembersManage, SubjectKind.Local));
     }
 
     /// <inheritdoc/>
-    public virtual async Task<SetupCredentialCounts> CountSetupCredentialsAsync(Guid tenantId, CancellationToken ct)
+    public virtual async Task<int> CountMembersAsync(Guid tenantId, CancellationToken ct)
     {
         await using var db = await Pinnable.CreateSystemPinnedAsync(tenantId, ct);
-        var members = db.TenantMembers.Where(m => m.TenantId == tenantId);
-        var memberCount = await members.CountAsync(ct);
-        if (memberCount == 0)
-            return new SetupCredentialCounts(0, 0, 0);
-
-        var passkeys = await members
-            .SelectMany(m => db.PasskeyCredentials.Where(c => c.SubjectId == m.SubjectId))
-            .CountAsync(ct);
-        var identities = await members
-            .SelectMany(m => db.WorkingOidcIdentities().Where(i => i.SubjectId == m.SubjectId))
-            .CountAsync(ct);
-        return new SetupCredentialCounts(memberCount, passkeys, identities);
+        return await db.TenantMembers.CountAsync(m => m.TenantId == tenantId, ct);
     }
 
     /// <inheritdoc/>
@@ -1005,14 +1121,12 @@ public class TenantMembershipRepository : ITenantMembershipRepository
         await using var lease = await OpenPlatformAsync(ct);
         var db = lease.Context;
         var memberships = await db.TenantMembers.AsNoTracking()
-            .Where(m => m.Subject!.IsPlatformAdmin && m.Subject.IsActive && !m.Subject.IsSystemSubject
-                && m.Tenant!.IsActive)
+            .Where(m => db.Subjects.ActivePlatformAdmins().Any(s => s.Id == m.SubjectId) && m.Tenant!.IsActive)
             .OrderBy(m => m.SysCreatedAt).ThenBy(m => m.Id)
             .Select(m => new PlatformAdminMembership(m.SubjectId, m.TenantId, m.Tenant!.Slug, m.Tenant.DisplayName))
             .ToListAsync(ct);
         var admins = memberships.GroupBy(m => m.SubjectId).Select(g => g.First()).ToList();
-        var count = await db.Subjects.AsNoTracking()
-            .CountAsync(s => s.IsPlatformAdmin && s.IsActive && !s.IsSystemSubject, ct);
+        var count = await db.Subjects.AsNoTracking().ActivePlatformAdmins().CountAsync(ct);
         return new PlatformAdminDirectory(admins, count);
     }
 
@@ -1093,32 +1207,40 @@ public class TenantMembershipRepository : ITenantMembershipRepository
     /// <remarks>
     /// <para>
     /// While a team's access gives the role, an edit that is not data only (<see cref="Scope.IsDataOnly"/>)
-    /// is refused with <see cref="RoleChangeOutcome.HeldByTeam"/>, and one that adds a permission the role
-    /// does not hold is refused with <see cref="RoleChangeOutcome.HeldByTeamOwnerOnly"/> unless
-    /// <paramref name="editorSubjectId"/> is an owner of the site in force: only an owner may give a team
-    /// more. A null <paramref name="editorSubjectId"/> is the system, which is no owner.
+    /// is refused with <see cref="RoleChangeOutcome.HeldByTeam"/>. One that adds a permission the role does
+    /// not hold is refused with <see cref="RoleChangeOutcome.HeldByTeamOwnerOnly"/> unless
+    /// <paramref name="editor"/> is an owner of the site in force: only an owner may give a team
+    /// access. A member who is no owner may not remove one either, since they could not give it. A null
+    /// <paramref name="editor"/> is the platform or the system, which may remove but not add.
     /// </para>
     /// <para>
-    /// It locks the rows of the staff it may sync, then the site's owners lock and team access lock
-    /// (<see cref="MembershipLock"/>), so an approval, a join or an owner change racing it is either seen or
-    /// waits. Null, writing nothing, when a staff member joined between the two: the caller runs it again.
+    /// The permissions are judged and written as <see cref="TenantRoleEdit.ReadPermissions"/> says, from the
+    /// role read under the locks.
+    /// </para>
+    /// <para>
+    /// It locks the rows of the staff it may sync, then the site's owners lock and team access lock, then
+    /// those staff's membership locks (<see cref="MembershipLock"/>), and, for an edit that is not data only,
+    /// the role's row, in the order <see cref="MembershipReasons.RefuseRemoteHoldersAsync"/> states, so an
+    /// approval, a join, an owner change or a grant to a remote account racing it is either seen or waits.
+    /// Null, writing nothing, when a staff member joined between the two reads: the caller runs it again.
     /// </para>
     /// </remarks>
+    /// <exception cref="CallerAccessLoweredException"><paramref name="editor"/> holds less than the edit was judged on.</exception>
     public static async Task<(TenantRoleUpdate Update, TeamReasonChanges? Changes)?> LockRoleEditAsync(
-        DbUnitOfWork unit, Guid tenantId, Guid roleId, TenantRoleEdit edit, Guid? editorSubjectId, DateTime now,
+        DbUnitOfWork unit, Guid tenantId, Guid roleId, TenantRoleEdit edit, CallerStanding? editor, DateTime now,
         CancellationToken ct)
     {
         var db = unit.Context;
-        var locked = (await StaffOfRoleAsync(db, tenantId, roleId, ct)).ToHashSet();
-        await db.LockSubjectRowsSharedAsync(locked, ct);
+        var rows = await StaffRows.LockAsync(db, () => StaffOfRoleAsync(db, tenantId, roleId, ct), [], ct);
         await db.LockTenantOwnersAsync(tenantId, ct);
         await db.LockTeamAccessAsync(tenantId, ct);
 
-        var staff = await StaffOfRoleAsync(db, tenantId, roleId, ct);
-        if (!locked.IsSupersetOf(staff))
+        if (await rows.ReadAgainAsync() is not { } staff)
             return null;
+        await db.LockMembershipsAsync(staff.Select(subjectId => (tenantId, subjectId)), ct);
+        await RequireCallerAsync(unit, tenantId, editor, ct);
 
-        var (outcome, updated) = await StageRoleEditAsync(db, tenantId, roleId, edit, editorSubjectId, now, ct);
+        var (outcome, updated) = await StageRoleEditAsync(db, tenantId, roleId, edit, editor?.SubjectId, now, ct);
         if (outcome != RoleChangeOutcome.Changed)
             return (new TenantRoleUpdate(outcome, null), null);
 
@@ -1147,8 +1269,10 @@ public class TenantMembershipRepository : ITenantMembershipRepository
 
     /// <summary>
     /// Stages <paramref name="edit"/> on the role, refused as <see cref="LockRoleEditAsync"/> says while a
-    /// team's access gives it. The caller holds the site's owners lock and team access lock.
+    /// team's access gives it, and by <see cref="MembershipReasons.RefuseRemoteHoldersAsync"/> while a
+    /// remote account holds it. The caller holds the site's owners lock and team access lock.
     /// </summary>
+    /// <exception cref="RemoteAccountAccessException">A remote account holds the role and the edit is not data only.</exception>
     private static async Task<(RoleChangeOutcome Outcome, TenantRoleRecord? Role)> StageRoleEditAsync(
         NocturneDbContext db, Guid tenantId, Guid roleId, TenantRoleEdit edit, Guid? editorSubjectId, DateTime now,
         CancellationToken ct)
@@ -1158,27 +1282,34 @@ public class TenantMembershipRepository : ITenantMembershipRepository
             .FirstOrDefaultAsync(r => r.Id == roleId && r.TenantId == tenantId, ct);
         if (entity is null)
             return (RoleChangeOutcome.NotFound, null);
+
+        var permissions = PermissionEdit.Onto(entity.Permissions, edit.ReadPermissions ?? entity.Permissions, edit.Permissions);
         if (await HeldByTeamAsync(db, tenantId, roleId, ct))
         {
-            if (!Scope.IsDataOnly(edit.Permissions))
+            if (!Scope.IsDataOnly(permissions))
                 return (RoleChangeOutcome.HeldByTeam, null);
-            if (Scope.ValidateGrant(edit.Permissions, entity.Permissions) is not null
-                && !(editorSubjectId is { } editor && await IsOwnerInForceAsync(db, tenantId, editor, now, ct)))
+            var ownerOnly = editorSubjectId is null
+                ? Scope.ValidateGrant(permissions.Except(entity.Permissions), entity.Permissions) is not null
+                : !permissions.ToHashSet().SetEquals(entity.Permissions);
+            if (ownerOnly && !(editorSubjectId is { } editor && await IsOwnerInForceAsync(db, tenantId, editor, now, ct)))
                 return (RoleChangeOutcome.HeldByTeamOwnerOnly, null);
         }
 
-        MemberAccessAudit.StageRolePermissions(db, tenantId, roleId, edit.Slug, entity.Permissions, edit.Permissions);
+        await MembershipReasons.RefuseRemoteHoldersAsync(db, roleId, edit.Slug, permissions, ct);
+
+        MemberAccessAudit.StageRolePermissions(db, tenantId, roleId, edit.Slug, entity.Permissions, permissions);
         entity.Name = edit.Name;
         entity.Slug = edit.Slug;
         entity.Description = edit.Description;
-        entity.Permissions = [.. edit.Permissions];
+        entity.Permissions = [.. permissions];
         entity.SysUpdatedAt = now;
         return (RoleChangeOutcome.Changed, ToRole(entity, entity.MemberRoles.Count));
     }
 
     /// <inheritdoc/>
-    public virtual Task<RoleChangeOutcome> DeleteRoleAsync(Guid tenantId, Guid roleId, DateTime now, CancellationToken ct) =>
-        UnderTeamAccessLockAsync(tenantId, async (db, token) =>
+    public virtual Task<RoleChangeOutcome> DeleteRoleAsync(
+        Guid tenantId, Guid roleId, CallerStanding? caller, DateTime now, CancellationToken ct) =>
+        UnderTeamAccessLockAsync(tenantId, caller, async (db, token) =>
         {
             var role = await db.TenantRoles
                 .Include(r => r.MemberRoles).ThenInclude(mr => mr.TenantMember)
@@ -1202,25 +1333,26 @@ public class TenantMembershipRepository : ITenantMembershipRepository
         NocturneDbContext db, Guid tenantId, Guid subjectId, DateTime now, CancellationToken ct) =>
         db.TenantMembers.AsNoTracking()
             .LiveAt(now)
-            .AnyAsync(m => m.TenantId == tenantId
-                && m.SubjectId == subjectId
-                && m.MemberRoles.Any(r => r.TenantRole!.Slug == RoleSeeds.Owner), ct);
+            .Owning()
+            .AnyAsync(m => m.TenantId == tenantId && m.SubjectId == subjectId, ct);
 
     /// <summary>
     /// Runs <paramref name="change"/> under the tenant's owners lock and team access lock, in the order
-    /// <see cref="MembershipLock"/> states, and saves it when it reports
+    /// <see cref="MembershipLock"/> states, once <paramref name="caller"/> still holds what it was judged on
+    /// (<see cref="RequireCallerAsync"/>), and saves it when it reports
     /// <see cref="RoleChangeOutcome.Changed"/>: on this repository's unit, whose owner commits it, else
     /// on a new unit pinned to <paramref name="tenantId"/>.
     /// </summary>
     private async Task<RoleChangeOutcome> UnderTeamAccessLockAsync(
         Guid tenantId,
+        CallerStanding? caller,
         Func<NocturneDbContext, CancellationToken, Task<RoleChangeOutcome>> change,
         CancellationToken ct)
     {
         if (_unit is not null)
         {
-            await _unit.Context.LockTenantOwnersAsync(tenantId, ct);
-            await _unit.Context.LockTeamAccessAsync(tenantId, ct);
+            await LockSiteAccessAsync(_unit, tenantId, ct);
+            await RequireCallerAsync(_unit, tenantId, caller, ct);
             return await change(_unit.Context, ct);
         }
 
@@ -1228,8 +1360,8 @@ public class TenantMembershipRepository : ITenantMembershipRepository
         return await unit.CommitAsync(
             async token =>
             {
-                await unit.Context.LockTenantOwnersAsync(tenantId, token);
-                await unit.Context.LockTeamAccessAsync(tenantId, token);
+                await LockSiteAccessAsync(unit, tenantId, token);
+                await RequireCallerAsync(unit, tenantId, caller, token);
                 var outcome = await change(unit.Context, token);
                 if (outcome == RoleChangeOutcome.Changed)
                     await unit.Context.SaveChangesAsync(token);
@@ -1351,7 +1483,9 @@ public class TenantMembershipRepository : ITenantMembershipRepository
             m.Subject?.IsActive ?? false,
             m.Subject?.IsSystemSubject ?? false,
             m.Subject?.IsDemoSubject ?? false,
-            m.Subject?.IsPlatformAdmin ?? false,
+            m.Subject?.Kind ?? SubjectKind.Remote,
+            m.Subject?.RemoteAccount?.Peer?.Address,
+            m.Subject is { } subject && subject.IsPlatformAdmin && AccountOfThisServer.Is(subject.Kind),
             m.Subject?.EmailConfirmedAt is not null,
             m.MemberRoles
                 .Where(mr => mr.TenantRole is not null)

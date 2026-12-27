@@ -14,12 +14,11 @@ namespace Nocturne.API.Services.ChartData;
 /// TempBasal records are the v4 source of truth for pump-confirmed basal delivery.
 /// Gaps in TempBasal coverage are filled from <see cref="ScheduledBasal"/>, stepping
 /// at its exact boundaries; when no TempBasal records exist the entire series is
-/// inferred from it. With no therapy settings at all there is no schedule to
-/// infer from, so the series is left empty rather than invented: a fabricated
-/// flat rate renders as real delivery on the chart.
+/// inferred from it. The series is a step series, so a point holds until the next one: time that
+/// neither covers starts with a point of no rate (<see cref="BasalDeliveryOrigin.Unknown"/>). Where a hidden temp basal
+/// may have run (<see cref="VisibleHistory.BasalReadableFrom"/>), the points have that origin and the scheduled rate only.
 /// </summary>
 internal sealed class BasalSeriesBuilder(
-    ITherapySettingsResolver therapySettingsResolver,
     IBasalSegmentService basalSegmentService,
     ILogger<BasalSeriesBuilder> logger
 ) : IBasalSeriesBuilder
@@ -28,26 +27,28 @@ internal sealed class BasalSeriesBuilder(
         List<TempBasal> tempBasals,
         long startTime,
         long endTime,
-        double defaultBasalRate,
         IReadOnlyList<ScaleFactorInterval> overrides,
+        long? visibleFrom,
         CancellationToken ct = default
     )
     {
-        var hasData = await therapySettingsResolver.HasDataAsync(ct);
-
         var series = new List<BasalPoint>();
         var sorted = tempBasals.OrderBy(tb => tb.StartMills).ToList();
 
         logger.LogDebug("Building basal series from {Count} TempBasal records", sorted.Count);
 
         var scheduled = new ScheduledBasal(
-            hasData ? await basalSegmentService.GetSegmentsAsync(startTime, endTime, ct).ToListAsync(ct) : [],
+            await basalSegmentService.GetSegmentsAsync(ScheduledBasal.ReadStart(sorted, startTime), endTime, ct).ToListAsync(ct),
             overrides);
         var segments = scheduled.Segments([]);
+        var readableFrom = VisibleHistory.BasalReadableFrom(visibleFrom);
         var cursor = 0;
 
         if (sorted.Count == 0)
-            return FillFromSchedule(segments, ref cursor, startTime, endTime, defaultBasalRate, hasData);
+        {
+            FillFromSchedule(series, segments, ref cursor, readableFrom, startTime, endTime);
+            return series;
+        }
 
         long currentTime = startTime;
 
@@ -63,120 +64,130 @@ internal sealed class BasalSeriesBuilder(
             tbEnd = Math.Min(tbEnd, endTime);
 
             if (tbStart > currentTime)
-                series.AddRange(FillFromSchedule(segments, ref cursor, currentTime, tbStart, defaultBasalRate, hasData));
+                FillFromSchedule(series, segments, ref cursor, readableFrom, currentTime, tbStart);
 
-            // A relative temp of unknown rate still cancels the temp before it; the schedule shows
-            if (tb.Origin != TempBasalOrigin.Suspended && tb.Rate is null)
+            // A relative temp of unknown rate still cancels the temp before it: the schedule shows, or
+            // no rate where there is none
+            if (tb.DeliveredRate() is not { } delivered)
             {
-                series.AddRange(FillFromSchedule(segments, ref cursor, tbStart, tbEnd, defaultBasalRate, hasData));
+                FillFromSchedule(series, segments, ref cursor, readableFrom, tbStart, tbEnd);
                 currentTime = tbEnd;
                 continue;
             }
 
-            var origin = MapTempBasalOrigin(tb.Origin);
-
-            double? scheduledRate = hasData && segments.Count > 0 ? scheduled.Under(tb, tbStart) : tb.ScheduledRate;
-
-            series.Add(
-                new BasalPoint
-                {
-                    Timestamp = tbStart,
-                    Rate = origin == BasalDeliveryOrigin.Suspended ? 0 : tb.Rate!.Value,
-                    ScheduledRate = scheduledRate,
-                    Origin = origin,
-                    FillColor = ChartColorMapper.FillFromBasalOrigin(origin),
-                    StrokeColor = ChartColorMapper.StrokeFromBasalOrigin(origin),
-                }
-            );
+            var point = PointOf(tbStart, delivered, scheduled.Under(tb, tbStart), tb.Origin.ToDeliveryOrigin());
+            point.IsMomentary = tb.IsMomentary;
+            point.Drawn = DrawnOf(tb);
+            series.Add(point);
 
             currentTime = tbEnd;
         }
 
         if (currentTime < endTime)
-            series.AddRange(FillFromSchedule(segments, ref cursor, currentTime, endTime, defaultBasalRate, hasData));
-
-        if (series.Count == 0 && hasData)
-        {
-            series.Add(
-                new BasalPoint
-                {
-                    Timestamp = startTime,
-                    Rate = defaultBasalRate,
-                    ScheduledRate = defaultBasalRate,
-                    Origin = BasalDeliveryOrigin.Scheduled,
-                    FillColor = ChartColorMapper.FillFromBasalOrigin(BasalDeliveryOrigin.Scheduled),
-                    StrokeColor = ChartColorMapper.StrokeFromBasalOrigin(BasalDeliveryOrigin.Scheduled),
-                }
-            );
-        }
+            FillFromSchedule(series, segments, ref cursor, readableFrom, currentTime, endTime);
 
         return series;
     }
 
-    private static List<BasalPoint> FillFromSchedule(
+    /// <summary>
+    /// The schedule's steps over <c>[startTime, endTime)</c>, with a gap point where no segment covers it. Before
+    /// <paramref name="readableFrom"/> they say what was scheduled, not what was delivered.
+    /// </summary>
+    private static void FillFromSchedule(
+        List<BasalPoint> series,
         IReadOnlyList<RateSegment> segments,
         ref int cursor,
+        long readableFrom,
         long startTime,
-        long endTime,
-        double defaultBasalRate,
-        bool hasData
+        long endTime
     )
     {
-        var series = new List<BasalPoint>();
+        if (startTime >= endTime)
+            return;
 
-        // No therapy settings means no basal schedule. Emitting defaultBasalRate
-        // here would draw a flat band the wearer never received.
-        if (!hasData || startTime >= endTime)
-            return series;
+        if (startTime < readableFrom && readableFrom < endTime)
+        {
+            FillFromSchedule(series, segments, ref cursor, readableFrom, startTime, readableFrom);
+            startTime = readableFrom;
+        }
+
+        var delivered = startTime >= readableFrom;
 
         double? prevRate = null;
+        var coveredTo = startTime;
 
-        if (segments.Count > 0)
+        for (
+            var i = SegmentIndexAt(segments, ref cursor, startTime);
+            i < segments.Count && segments[i].Start < endTime;
+            i++
+        )
         {
-            for (
-                var i = SegmentIndexAt(segments, ref cursor, startTime);
-                i < segments.Count && segments[i].Start < endTime;
-                i++
-            )
+            var segment = segments[i];
+            if (segment.End <= startTime)
+                continue;
+
+            if (segment.Start > coveredTo)
             {
-                var segment = segments[i];
-                var rate = segment.Rate;
-
-                if (prevRate == null || Math.Abs(rate - prevRate.Value) > 0.001)
-                {
-                    series.Add(
-                        new BasalPoint
-                        {
-                            Timestamp = Math.Max(startTime, segment.Start),
-                            Rate = rate,
-                            ScheduledRate = rate,
-                            Origin = BasalDeliveryOrigin.Inferred,
-                            FillColor = ChartColorMapper.FillFromBasalOrigin(BasalDeliveryOrigin.Inferred),
-                            StrokeColor = ChartColorMapper.StrokeFromBasalOrigin(BasalDeliveryOrigin.Inferred),
-                        }
-                    );
-                    prevRate = rate;
-                }
+                AddGap(series, coveredTo);
+                prevRate = null;
             }
+
+            var rate = segment.Rate;
+            if (prevRate == null || Math.Abs(rate - prevRate.Value) > 0.001)
+            {
+                series.Add(PointOf(Math.Max(startTime, segment.Start), delivered ? rate : null, rate,
+                    delivered ? BasalDeliveryOrigin.Inferred : BasalDeliveryOrigin.Unknown));
+                prevRate = rate;
+            }
+            coveredTo = segment.End;
         }
 
-        if (series.Count == 0)
-        {
-            series.Add(
-                new BasalPoint
-                {
-                    Timestamp = startTime,
-                    Rate = defaultBasalRate,
-                    ScheduledRate = defaultBasalRate,
-                    Origin = BasalDeliveryOrigin.Inferred,
-                    FillColor = ChartColorMapper.FillFromBasalOrigin(BasalDeliveryOrigin.Inferred),
-                    StrokeColor = ChartColorMapper.StrokeFromBasalOrigin(BasalDeliveryOrigin.Inferred),
-                }
-            );
-        }
-
-        return series;
+        if (coveredTo < endTime)
+            AddGap(series, coveredTo);
     }
+
+    private static void AddGap(List<BasalPoint> series, long start)
+    {
+        if (series is [.., { Origin: BasalDeliveryOrigin.Unknown, ScheduledRate: null } last] && last.Timestamp <= start)
+            return;
+        series.Add(PointOf(start, rate: null, scheduledRate: null, BasalDeliveryOrigin.Unknown));
+    }
+
+    private static BasalPoint PointOf(long timestamp, double? rate, double? scheduledRate, BasalDeliveryOrigin origin)
+    {
+        var bolus = new BasalPiece(timestamp, timestamp, rate, scheduledRate, NetInsulinAboveSchedule.OriginOf(origin)).Bolus;
+        // An extended bolus with nothing above a known schedule counts as basal, so it is drawn as a temp basal
+        var drawnAs = origin == BasalDeliveryOrigin.ExtendedBolus && bolus == 0 ? BasalDeliveryOrigin.Manual : origin;
+        return new()
+        {
+            Timestamp = timestamp,
+            Rate = rate,
+            ScheduledRate = scheduledRate,
+            ExtendedBolusRate = bolus > 0 ? bolus : null,
+            Origin = origin,
+            FillColor = ChartColorMapper.FillFromBasalOrigin(drawnAs),
+            StrokeColor = ChartColorMapper.StrokeFromBasalOrigin(drawnAs),
+        };
+    }
+
+    /// <summary>How <paramref name="tb"/> is drawn where a bolus counts a part of it, else <c>null</c>.</summary>
+    internal static CountedBolusDrawingDto? DrawnOf(TempBasal tb) =>
+        tb is not { CountedByBolus: var (bolus, extended), Rate: { } scheduled }
+            ? null
+            : new()
+            {
+                Rate = scheduled + extended,
+                ExtendedBolusRate = extended,
+                Origin = BasalDeliveryOrigin.ExtendedBolus,
+                FillColor = ChartColorMapper.FillFromBasalOrigin(BasalDeliveryOrigin.ExtendedBolus),
+                StrokeColor = ChartColorMapper.StrokeFromBasalOrigin(BasalDeliveryOrigin.ExtendedBolus),
+                CountedByBolus = new()
+                {
+                    TreatmentId = Analytics.ChartDataService.BolusMarkerId(bolus),
+                    Time = bolus.Mills,
+                    Insulin = bolus.Insulin,
+                },
+            };
 
     /// <summary>
     /// Index of the segment covering <paramref name="mills"/>, or the nearest one when none does.
@@ -190,19 +201,4 @@ internal sealed class BasalSeriesBuilder(
             cursor++;
         return cursor;
     }
-
-    /// <summary>
-    /// Maps a TempBasalOrigin enum value to the corresponding BasalDeliveryOrigin enum value.
-    /// Both enums have identical members (Algorithm, Scheduled, Manual, Suspended, Inferred).
-    /// </summary>
-    internal static BasalDeliveryOrigin MapTempBasalOrigin(TempBasalOrigin origin) =>
-        origin switch
-        {
-            TempBasalOrigin.Algorithm => BasalDeliveryOrigin.Algorithm,
-            TempBasalOrigin.Scheduled => BasalDeliveryOrigin.Scheduled,
-            TempBasalOrigin.Manual => BasalDeliveryOrigin.Manual,
-            TempBasalOrigin.Suspended => BasalDeliveryOrigin.Suspended,
-            TempBasalOrigin.Inferred => BasalDeliveryOrigin.Inferred,
-            _ => BasalDeliveryOrigin.Scheduled,
-        };
 }

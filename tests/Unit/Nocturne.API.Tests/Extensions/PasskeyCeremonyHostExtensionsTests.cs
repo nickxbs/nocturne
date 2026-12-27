@@ -39,7 +39,7 @@ public class PasskeyCeremonyHostExtensionsTests
     {
         var contexts = TestDbContextFactory.CreateInMemoryContext().AsFactory();
         return new PasskeyService(
-            new PasskeyCredentialRepository(contexts), new SpentPasskeyChallenges(), new SubjectRepository(contexts, AccountLinkRoutes.Off), new TenantMemberService(new TenantMembershipRepository(contexts, AccountLinkRoutes.Off), TimeProvider.System),
+            new PasskeyCredentialRepository(contexts), new SpentPasskeyChallenges(), new SubjectRepository(contexts, AccountLinkRoutes.Off, time: TimeProvider.System), new TenantMemberService(new TenantMembershipRepository(contexts, AccountLinkRoutes.Off), TimeProvider.System),
             new EphemeralDataProtectionProvider(),
             PasskeyServiceTests.RelyingParty(rpId),
             NullLogger<PasskeyService>.Instance,
@@ -63,6 +63,14 @@ public class PasskeyCeremonyHostExtensionsTests
     {
         var controller = ControllerOn(new HostString("cgm.example.com", 8443));
 
-        controller.PasskeyHostRefusal(ServiceFor("other.example.com")).Should().NotBeNull();
+        var service = ServiceFor("other.example.com");
+
+        controller.PasskeyHostRefusal(service).ShouldWriteBody($$"""
+            {
+              "title": "Bad Request",
+              "status": 400,
+              "detail": {{System.Text.Json.JsonSerializer.Serialize(service.DescribeRpIdMismatch("cgm.example.com"))}}
+            }
+            """);
     }
 }

@@ -3,7 +3,6 @@ using System.IO;
 using System.Linq;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
-using Nocturne.Infrastructure.Data.Extensions;
 using Nocturne.API.Authorization;
 using Nocturne.API.Extensions;
 using Nocturne.API.Services.Caching;
@@ -65,9 +64,9 @@ public class StatusService : IStatusService
     public static string SystemStatusCacheKey(string tenantId) => $"status:system:{tenantId}";
 
     /// <summary>
-    /// Whether the caller may see thresholds derived from the tenant's alert rules. A share cannot
-    /// read <c>alert_rules</c> and an anonymous caller is held to the same view, so both resolve
-    /// the configured defaults. Also the cache's one caller-dependent dimension.
+    /// Whether the caller may see thresholds derived from the tenant's alert rules. A share,
+    /// whatever its scopes, and an anonymous caller resolve the configured defaults. Also the
+    /// cache's one caller-dependent dimension.
     /// </summary>
     private bool ReadsAlertRules =>
         !_categoryReadContext.IsShare && _httpContextAccessor.HttpContext?.IsAuthenticated() == true;
@@ -136,7 +135,7 @@ public class StatusService : IStatusService
             };
         }
 
-        // Not an ITenantCache key: the response varies by authentication, not by readable rows (CLAUDE.md, PHI cache invariant).
+        // Not an ITenantCache key, for the reason its remarks give.
         var demoSuffix = _demoModeService.IsEnabled ? ":demo" : "";
         var rulesSuffix = ReadsAlertRules ? "" : ":defaults";
         var cacheKey = SystemStatusCacheKey(TenantCacheId) + demoSuffix + rulesSuffix;
@@ -179,18 +178,23 @@ public class StatusService : IStatusService
         // reset-time lookup; every other tenant answers from the context alone.
         bool? isDemo = null;
         DateTime? nextResetAt = null;
+        DateTime? nextVisitorResetAt = null;
+        string? demoKind = null;
 
         var tenantContext = _tenantAccessor.Context;
         if (tenantContext is { IsDemo: true })
         {
             isDemo = true;
 
-            nextResetAt = (await _tenantRepository.GetAsync(tenantContext.TenantId, CancellationToken.None))?.DemoConfig?.NextResetAt;
+            var demoConfig = (await _tenantRepository.GetAsync(tenantContext.TenantId, CancellationToken.None))?.DemoConfig;
+            nextResetAt = demoConfig?.NextResetAt;
+            demoKind = demoConfig?.Kind;
+            // Nothing clears the recorded time when visitor resets stop, so a past one would be a countdown to nothing.
+            nextVisitorResetAt = demoConfig?.NextVisitorResetAt is { } visitorReset && visitorReset > serverTime ? visitorReset : null;
         }
 
-        // Resolve whether this tenant grants anonymous read access (its public subject carries a
-        // read permission). Tenant-level and caller-independent, so safe to include in the cached
-        // per-tenant response; the web app uses it to gate anonymous dashboard access.
+        // Tenant-level and caller-independent, so safe to include in the cached per-tenant response;
+        // the web app uses it to gate anonymous dashboard access.
         var anonymousReadAccess = false;
         var publicTenantId = _tenantAccessor.Context?.TenantId;
         if (publicTenantId.HasValue)
@@ -198,9 +202,9 @@ public class StatusService : IStatusService
             try
             {
                 var publicAccess = await _publicAccessCacheService.GetPublicAccessAsync(publicTenantId.Value);
-                anonymousReadAccess = publicAccess is not null && GrantsReadAccess(publicAccess.EffectivePermissions);
+                anonymousReadAccess = publicAccess is { SharedCategories.Count: > 0 };
             }
-            catch (Exception ex)
+            catch (Exception ex) when (StoreFailure.Is(ex))
             {
                 // Resolving public access must not break the status endpoint. Fail safe: report no
                 // anonymous access so the web app requires sign-in rather than over-exposing.
@@ -225,6 +229,8 @@ public class StatusService : IStatusService
             RuntimeState = _demoModeService.IsEnabled ? "demo" : "loaded",
             IsDemo = isDemo,
             NextResetAt = nextResetAt,
+            NextVisitorResetAt = nextVisitorResetAt,
+            DemoKind = demoKind,
             AnonymousReadAccess = anonymousReadAccess,
         };
 
@@ -237,19 +243,6 @@ public class StatusService : IStatusService
 
         return new CacheResult<StatusResponse>(response, thresholdsDegraded ? null : ttl);
     }
-
-    // Permissions that grant read access to dashboard data. Mirrors the web app's
-    // GLUCOSE_READ_PERMISSIONS so the per-tenant anonymousReadAccess flag matches the client's
-    // view of whether an anonymous visitor can see the dashboard (public tenants grant the Public
-    // subject granular scopes such as glucose.readwrite, not just the coarse readable/api:*:read).
-    private static readonly string[] ReadPermissions =
-        ["*", "api:*", "api:*:read", "readable", "glucose.read", "glucose.readwrite", "health.read", "health.readwrite"];
-
-    /// <summary>
-    /// Returns whether a permission set grants read access to dashboard data.
-    /// </summary>
-    private static bool GrantsReadAccess(IEnumerable<string> permissions)
-        => permissions.Any(p => ReadPermissions.Contains(p));
 
     /// <summary>
     /// Get the build timestamp stamped into the image at build time, or null if unstamped
@@ -283,7 +276,7 @@ public class StatusService : IStatusService
             var commitHash = ReadCommitFromGitDirectory(gitDirectory);
             return string.IsNullOrWhiteSpace(commitHash) ? "nocturne-dev" : commitHash;
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             return "nocturne-dev";
         }
@@ -506,7 +499,9 @@ public class StatusService : IStatusService
         try
         {
             var rules = await _alertRepository.GetEnabledRulesAsync(ct);
-            return (_thresholdClassifier.ResolveThresholds(rules), false);
+            // A Nightscout client keeps these settings after it reads them, and the target in effect changes with the hour.
+            return (await _thresholdClassifier.ResolveThresholdsAsync(
+                rules, targets: null, _time.GetUtcNow().UtcDateTime, ct), false);
         }
         catch (Exception ex) when (StoreFailure.Is(ex))
         {
@@ -579,7 +574,7 @@ public class StatusService : IStatusService
                 Authorization = GetAuthorizationInfo(),
                 Permissions = GetApiPermissions(),
                 UptimeMs = (long)(_time.GetUtcNow().UtcDateTime - ProcessStartUtc).TotalMilliseconds,
-                Collections = GetAvailableCollections(),
+                Collections = [.. LegacyStorageReadScopes.Collections],
                 ApiVersions = GetSupportedApiVersions(),
             },
         };
@@ -623,6 +618,8 @@ public class StatusService : IStatusService
         // Each read opens its own context, so they run concurrently.
         var entriesTask = ReadableRecordsLastModifiedAsync("entries");
         var treatmentsTask = ReadableRecordsLastModifiedAsync("treatments");
+        // Moved by a remote-control registration's write or delete too, which the newest profile document serves;
+        // a client reading v3 refetches by search, as history does not carry it.
         var profileTask = ReadableRecordsLastModifiedAsync("profile");
         var deviceStatusTask = ReadableRecordsLastModifiedAsync("devicestatus");
 
@@ -631,10 +628,9 @@ public class StatusService : IStatusService
             .Select(f => (DateTime?)f.SysUpdatedAt)
             .FirstOrDefaultAsync());
 
-        var settingsTask = ReadableLastModifiedAsync("settings", ctx => ctx.Settings.V3Documents().AsNoTracking()
-            .OrderByDescending(s => s.SrvModified ?? s.SysUpdatedAt)
-            .Select(s =>
-                (DateTime?)(s.SrvModified.HasValue ? s.SrvModified.Value.UtcDateTime : s.SysUpdatedAt))
+        var settingsTask = ReadableLastModifiedAsync("settings", ctx => ctx.Settings.IncludingDeleted().AsNoTracking()
+            .OrderByDescending(s => s.SysUpdatedAt)
+            .Select(s => (DateTime?)s.SysUpdatedAt)
             .FirstOrDefaultAsync());
 
         var authSubjectsTask = _subjects.LastModifiedAsync(CancellationToken.None);
@@ -719,22 +715,18 @@ public class StatusService : IStatusService
     /// <summary>
     /// Get the PostgreSQL server version string, read once per process
     /// </summary>
+    /// <remarks>
+    /// A failed read throws and caches nothing, so the v3 status and version answer 500 as Nightscout does
+    /// when its storage version cannot be read.
+    /// </remarks>
     private async Task<string> GetPostgresVersionAsync()
     {
         if (_postgresVersion is { } cached)
             return cached;
 
-        try
-        {
-            await using var ctx = await _dbContextFactory.CreatePlatformAsync();
-            await ctx.Database.OpenConnectionAsync();
-            return _postgresVersion = ctx.Database.GetDbConnection().ServerVersion;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to retrieve PostgreSQL version");
-            return "unknown";
-        }
+        await using var ctx = await _dbContextFactory.CreatePlatformAsync();
+        await ctx.Database.OpenConnectionAsync();
+        return _postgresVersion = ctx.Database.GetDbConnection().ServerVersion;
     }
 
     /// <summary>
@@ -783,23 +775,6 @@ public class StatusService : IStatusService
             ["settings:read"] = true,
             ["settings:write"] = false,
             ["admin"] = false,
-        };
-    }
-
-    /// <summary>
-    /// Get list of available API collections
-    /// </summary>
-    private static List<string> GetAvailableCollections()
-    {
-        return new List<string>
-        {
-            "entries",
-            "treatments",
-            "profile",
-            "devicestatus",
-            "food",
-            "settings",
-            "activity",
         };
     }
 

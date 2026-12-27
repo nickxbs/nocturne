@@ -15,9 +15,8 @@ namespace Nocturne.Core.Models.V4;
 /// </para>
 /// <para>
 /// <see cref="Mmol"/> is computed from <see cref="Mgdl"/> using
-/// <see cref="GlucoseConstants.MgdlPerMmol"/>. <see cref="Trend"/> is computed by casting
-/// <see cref="Direction"/> to its integer equivalent, providing a 1:1 mapping between
-/// <see cref="GlucoseDirection"/> and <see cref="GlucoseTrend"/>.
+/// <see cref="GlucoseConstants.MgdlPerMmol"/>. <see cref="Trend"/> is computed from
+/// <see cref="Direction"/>.
 /// </para>
 /// </remarks>
 /// <seealso cref="Entry"/>
@@ -27,8 +26,12 @@ namespace Nocturne.Core.Models.V4;
 /// <seealso cref="MeterGlucose"/>
 /// <seealso cref="BGCheck"/>
 [JsonSchemaFlatten]
-public class SensorGlucose : V4RecordBase, IDeviceAttributed
+public class SensorGlucose : V4RecordBase, IDeviceAttributed, IPersonEditable, IPartlyMarkedEdits
 {
+    /// <inheritdoc />
+    [JsonIgnore]
+    public string[]? EditedFields { get; set; }
+
     /// <summary>
     /// FK to the patient's registered CGM device (null if not yet resolved)
     /// </summary>
@@ -72,14 +75,12 @@ public class SensorGlucose : V4RecordBase, IDeviceAttributed
     public GlucoseDirection? Direction { get; set; }
 
     /// <summary>
-    /// Numeric trend value computed from <see cref="Direction"/> via a 1:1 integer cast.
+    /// Numeric trend value computed from <see cref="Direction"/> via <see cref="DirectionExtensions.ToTrendNumber"/>.
     /// </summary>
     /// <remarks>
-    /// Computed as <c>(GlucoseTrend)(int)Direction.Value</c>. Returns <c>null</c> when
-    /// <see cref="Direction"/> is not set. The <see cref="GlucoseTrend"/> enum values
-    /// mirror <see cref="GlucoseDirection"/> by ordinal.
+    /// Returns <c>null</c> when <see cref="Direction"/> is not set.
     /// </remarks>
-    public GlucoseTrend? Trend => Direction.HasValue ? (GlucoseTrend)(int)Direction.Value : null;
+    public GlucoseTrend? Trend => Direction is { } direction ? (GlucoseTrend)direction.ToDirection().ToTrendNumber() : null;
 
     /// <summary>
     /// Rate of glucose change in mg/dL per minute
@@ -115,6 +116,26 @@ public class SensorGlucose : V4RecordBase, IDeviceAttributed
     /// </remarks>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? Rssi { get; set; }
+
+    /// <summary>
+    /// Whether the sensor trusted the value. Omitted when null, like <see cref="Rssi"/>.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SensorGlucoseQuality? Quality { get; set; }
+
+    /// <summary>
+    /// The vendor's raw state behind <see cref="Quality"/>, e.g. <c>G7:Errors/info2</c>, so nothing
+    /// is lost in the mapping. Omitted when null, like <see cref="Rssi"/>.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SensorStatus { get; set; }
+
+    /// <summary>
+    /// Set when glucose was past what the sensor can measure, so <see cref="Mgdl"/> is a stand-in and not a
+    /// measurement. Null when the source did not say. Omitted when null, like <see cref="Rssi"/>.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SensorRangeSide? OutsideSensorRange { get; set; }
 
     /// <summary>
     /// Whether this glucose value has been algorithmically smoothed or is raw sensor output.

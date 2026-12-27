@@ -69,7 +69,7 @@ public class ChatIdentityController : ControllerBase
         => ChatLinkScope.ForOwner(_tenantAccessor.TenantId, GetUserIdOrThrow());
 
     /// <summary>
-    /// List active chat identity links for the current tenant, including other members' links.
+    /// List the chat identity links for the current tenant, including other members' links.
     /// The chat account ID is withheld on other members' links, and the default-link label is filled in only for the caller's own.
     /// </summary>
     /// <remarks>
@@ -125,6 +125,7 @@ public class ChatIdentityController : ControllerBase
     /// </remarks>
     [HttpPost("links/claim")]
     [RequireInteractiveSession]
+    [OpenToRemoteSession(RemoteSessionOpening.ChatLinkClaim)]
     [RemoteCommand(Invalidates = ["GetLinks"])]
     [ProducesResponseType(typeof(ChatIdentityLinkResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
@@ -137,19 +138,8 @@ public class ChatIdentityController : ControllerBase
 
         var tenantId = _tenantAccessor.TenantId;
         var userId = GetUserIdOrThrow();
-        try
-        {
-            var entry = await _service.ClaimPendingLinkAsync(tenantId, userId, body.Token, ct);
-            return Ok(MapResponse(entry, ownedByCaller: true));
-        }
-        catch (ChatLinkTokenRejectedException ex)
-        {
-            return Problem(detail: ex.Message, statusCode: StatusCodes.Status400BadRequest, title: "Bad Request");
-        }
-        catch (ChatAccountLinkedToAnotherMemberException ex)
-        {
-            return Problem(detail: ex.Message, statusCode: StatusCodes.Status409Conflict, title: "Conflict");
-        }
+        var entry = await _service.ClaimPendingLinkAsync(tenantId, userId, body.Token, ct);
+        return Ok(MapResponse(entry, ownedByCaller: true));
     }
 
     /// <inheritdoc cref="ChatIdentityService.SetDefaultAsync"/>
@@ -248,8 +238,6 @@ public class ChatIdentityController : ControllerBase
             Label = e.Label,
             DisplayName = e.DisplayName,
             IsDefault = e.IsDefault,
-            DisplayUnit = e.DisplayUnit,
-            IsActive = e.IsActive,
             CreatedAt = e.CreatedAt,
         };
 }
@@ -287,8 +275,6 @@ public class ChatIdentityLinkResponse
     /// </summary>
     public bool IsOwnedByCaller { get; set; }
 
-    public string DisplayUnit { get; set; } = "mg/dL";
-    public bool IsActive { get; set; }
     public DateTime CreatedAt { get; set; }
 }
 

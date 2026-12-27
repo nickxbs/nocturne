@@ -12,20 +12,16 @@ public class TreatmentTypesTests
             "Temp Basal", "Temp Basal Start", "TempBasal");
     }
 
-    [Fact]
-    public void InsulinContextBolusEventTypes_AreFourBolusTypes()
+    [Theory]
+    [InlineData("Temp Basal", true)]
+    [InlineData(" temp basal start ", true)]
+    [InlineData("TEMPBASAL", true)]
+    [InlineData("Correction Bolus", false)]
+    [InlineData("", false)]
+    [InlineData(null, false)]
+    public void IsTempBasal_ReadsEverySpellingInAnyCase(string? eventType, bool tempBasal)
     {
-        TreatmentTypes.InsulinContextBolusEventTypes.Should().BeEquivalentTo(
-            "Snack Bolus", "Meal Bolus", "Correction Bolus", "Combo Bolus");
-    }
-
-    [Fact]
-    public void InsulinContextBasalEventTypes_LeaveOutTheOneWordSpelling()
-    {
-        TreatmentTypes.InsulinContextBasalEventTypes.Should().BeEquivalentTo(
-            "Temp Basal", "Temp Basal Start");
-        TreatmentTypes.TempBasalEventTypes.Should().Contain(TreatmentTypes.InsulinContextBasalEventTypes);
-        TreatmentTypes.TempBasalEventTypes.Should().Contain("TempBasal");
+        TreatmentTypes.IsTempBasal(eventType).Should().Be(tempBasal);
     }
 
     [Theory]

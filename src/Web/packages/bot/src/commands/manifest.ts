@@ -1,12 +1,12 @@
 /**
- * Discord application command definitions.
- * Shape matches Discord's PUT /applications/{id}/commands schema.
- * See: https://docs.discord.com/developers/interactions/application-commands
+ * The bot's commands, in the shape of Discord's PUT /applications/{id}/commands schema. The
+ * typed-command router (./typed.ts) reads the names and its help reply lists the descriptions, so
+ * they name no platform. See:
+ * https://docs.discord.com/developers/interactions/application-commands
  *
- * Keep this in sync with the handlers registered in ./index.ts. This manifest
- * is consumed by scripts/register-discord-commands.ts to bulk-PUT commands
- * to Discord. Removing an entry here and re-running the script will delete
- * the command from Discord (bulk overwrite semantics).
+ * Keep this in sync with the handlers registered in ./index.ts. This manifest is consumed by
+ * scripts/register-discord-commands.ts to bulk-PUT commands to Discord. Removing an entry here and
+ * re-running the script will delete the command from Discord (bulk overwrite semantics).
  */
 export interface SlashCommandOption {
   type: 3; // STRING
@@ -52,12 +52,13 @@ export const DISCORD_COMMAND_MANIFEST: SlashCommandDefinition[] = [
   },
   {
     name: "connect",
-    description: "Link your Discord account to Nocturne",
+    description: "Link this chat account to your Nocturne account",
     options: [
       {
         type: 3,
         name: "slug",
-        description: "Your Nocturne instance slug (e.g. 'myfamily'). Optional on single-tenant instances.",
+        description:
+          "Your Nocturne instance slug (e.g. 'myfamily'). Optional on single-tenant instances.",
         required: false,
         max_length: 64,
       },
@@ -65,12 +66,13 @@ export const DISCORD_COMMAND_MANIFEST: SlashCommandDefinition[] = [
   },
   {
     name: "disconnect",
-    description: "Unlink a Nocturne account from your Discord",
+    description: "Unlink a Nocturne account from this chat account",
     options: [
       {
         type: 3,
         name: "label",
-        description: "The label of the linked account to disconnect (optional if you only have one)",
+        description:
+          "The label of the linked account to disconnect (optional if you only have one)",
         required: false,
         max_length: 64,
       },

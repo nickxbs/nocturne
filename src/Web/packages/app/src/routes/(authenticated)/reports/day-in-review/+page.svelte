@@ -1,8 +1,10 @@
 <script lang="ts">
+  import ExcludedTimeNotice from "#lib/components/reports/ExcludedTimeNotice.svelte";
+  import BasalScheduleNote from "#lib/components/reports/BasalScheduleNote.svelte";
   import { timeDay } from "d3-time";
   import { EmptyState } from "#lib/components/shared/index.js";
   import { distinct } from "#lib/utils/collections.js";
-  import { goto } from "$app/navigation";
+  import { goto, refreshAll } from "$app/navigation";
   import { resolve } from "$app/paths";
   import { page } from "$app/state";
   import type { Bolus, CarbIntake } from "#lib/api/index.js";
@@ -24,9 +26,13 @@
   import Edit from "@lucide/svelte/icons/square-pen";
   import Filter from "@lucide/svelte/icons/funnel";
   import X from "@lucide/svelte/icons/x";
+  import { getChartData } from "#lib/api/chart-data.remote.js";
   import { getDayInReviewData } from "./data.remote";
-  import { glucoseUnits } from "#lib/stores/appearance-store.svelte.js";
-  import { formatGlucoseValue, formatLongDate, getUnitLabel, time } from "#lib/utils/formatting.js";
+  import { saveEntry } from "../treatments/save-entry.svelte";
+  import { formatGmi } from "#lib/utils/a1c-formatting.js";
+  import { formatLongDate, time } from "#lib/utils/formatting.js";
+  import SensorRangeNote from "#lib/components/reports/SensorRangeNote.svelte";
+  import { glucoseFigure, glucoseSpan, percentText } from "./day-figures.js";
   import {
     getRowTypeStyle,
     mergeTreatmentRows,
@@ -39,28 +45,48 @@
   import ApsStateCard from "#lib/components/reports/ApsStateCard.svelte";
   import TreatmentEditDialog from "#lib/components/treatments/TreatmentEditDialog.svelte";
   import { GlucoseChartCard } from "#lib/components/dashboard/glucose-chart/index.js";
+  import { documentAnswers } from "#lib/reports/document-answers.svelte.js";
+  import { setRecordZone } from "#lib/hooks/record-zone.svelte.js";
+  import TimeZoneLine from "#lib/components/shared/TimeZoneLine.svelte";
   import { contextResource } from "#lib/hooks/resource-context.svelte.js";
   import { apsSnapshotToPrediction } from "#lib/utils/aps-snapshot-to-prediction.js";
-  import { endOfDay, isDayString, startOfDay, timeOnDay, toDayString } from "#lib/utils/date-range.js";
+  import {
+    dayPart,
+    endOfDay,
+    isDayString,
+    isTimeZone,
+    startOfDay,
+    timeOnDay,
+    toDayString,
+  } from "#lib/utils/date-range.js";
+  import { reportInstants, reportTimeZone, reportToday } from "#lib/reports/report-day.js";
   import { setReportPrintMeta } from "#lib/components/reports/print/report-print.svelte.js";
 
-  // Get date from URL search params. The default is the local calendar day —
-  // taking it from `toISOString()` names yesterday for anyone east of UTC.
-  const today = toDayString();
+  const today = reportToday();
   const dateParam = $derived.by(() => {
     const fromUrl = page.url.searchParams.get("date");
-    return isDayString(fromUrl) ? fromUrl : today;
+    return isDayString(fromUrl) ? dayPart(fromUrl) : today;
   });
 
   setReportPrintMeta(() => ({ period: { from: dateParam, to: dateParam } }));
 
   // Create resource with automatic layout registration
-  const dayDataResource = contextResource(
-    () => getDayInReviewData(dateParam),
-    { errorTitle: "Error loading day in review" }
+  const sent = documentAnswers();
+  const readChartData = sent.over("getChartData", getChartData);
+  const readDay = sent.over("getDayInReviewData", ({ date }: { date: string }) =>
+    getDayInReviewData(date)
   );
+  const dayDataResource = contextResource(() => readDay({ date: dateParam }), {
+    errorTitle: "Error loading day in review",
+  });
 
   const dayData = $derived(dayDataResource.current);
+
+  // The chart's answer can be here with the day's, and drawing it would hold the figures back.
+  let figuresShown = $state(false);
+  $effect(() => {
+    if (dayData) figuresShown = true;
+  });
 
   // Short aliases for deeply-nested backend data
   const analysis = $derived(dayData?.analysis);
@@ -81,23 +107,22 @@
   function goToDayOffset(days: number) {
     const target = timeDay.offset(currentDate, days);
 
-    goto(resolve(`reports/day-in-review?date=${toDayString(target)}`), { refreshAll: true, replace: true });
+    goto(resolve(`reports/day-in-review?date=${toDayString(target)}`), {
+      refreshAll: true,
+      replace: true,
+    });
   }
 
   function goBackToPreviousView() {
     if (window.history.length > 1) {
       window.history.back();
     } else {
-      goto(resolve('calendar'));
+      goto(resolve("calendar"));
     }
   }
 
   // Format date for display
   const dateDisplay = $derived(formatLongDate(currentDate));
-
-  // Get units preference
-  const units = $derived(glucoseUnits.current);
-  const unitLabel = $derived(getUnitLabel(units));
 
   // Merge boluses and carb intakes into a single timeline using existing utility
   const treatmentRows = $derived(
@@ -105,7 +130,7 @@
   );
 
   function getRowLabel(row: TreatmentRow): string {
-    return row.rowType === "bolus" ? row.bolusType ?? "Bolus" : "Carb intake";
+    return row.rowType === "bolus" ? (row.bolusType ?? "Bolus") : "Carb intake";
   }
 
   // Get unique event types for filter dropdown
@@ -131,23 +156,21 @@
           comparison = getRowLabel(a).localeCompare(getRowLabel(b));
           break;
 
-        case "carbs":
-          {
-            const ac = a.rowType === "carbIntake" ? a.carbs ?? 0 : 0;
-            const bc = b.rowType === "carbIntake" ? b.carbs ?? 0 : 0;
+        case "carbs": {
+          const ac = a.rowType === "carbIntake" ? (a.carbs ?? 0) : 0;
+          const bc = b.rowType === "carbIntake" ? (b.carbs ?? 0) : 0;
 
-            comparison = ac - bc;
-            break;
-          }
+          comparison = ac - bc;
+          break;
+        }
 
-        case "insulin":
-          {
-            const ai = a.rowType === "bolus" ? a.insulin ?? 0 : 0;
-            const bi = b.rowType === "bolus" ? b.insulin ?? 0 : 0;
+        case "insulin": {
+          const ai = a.rowType === "bolus" ? (a.insulin ?? 0) : 0;
+          const bi = b.rowType === "bolus" ? (b.insulin ?? 0) : 0;
 
-            comparison = ai - bi;
-            break;
-          }
+          comparison = ai - bi;
+          break;
+        }
       }
       return sortDirection === "asc" ? comparison : -comparison;
     });
@@ -160,6 +183,25 @@
   let editDialogRecord = $state<EntryRecord | null>(null);
   let editCorrelatedRecords = $state<EntryRecord[]>([]);
 
+  function linkedNotes(correlationId: string | undefined): EntryRecord[] {
+    if (!correlationId) return [];
+    return (dayData?.notes ?? [])
+      .filter((note) => note.correlationId === correlationId)
+      .map((note) => ({ kind: "note", data: note }));
+  }
+
+  let editSaving = $state(false);
+
+  async function handleEditSave(record: EntryRecord) {
+    editSaving = true;
+    const saved = await saveEntry(record);
+    editSaving = false;
+    if (!saved) return;
+    editDialogOpen = false;
+    // The chart holds a day of the past and does not follow writes, so it is read again too.
+    await refreshAll().catch((err) => console.error("Failed to refresh the day:", err));
+  }
+
   function openBolusDialog(bolus: Bolus) {
     const record: EntryRecord = { kind: "bolus", data: bolus };
     const correlated: EntryRecord[] = [];
@@ -170,7 +212,7 @@
       if (linkedCarb) correlated.push({ kind: "carbs", data: linkedCarb });
     }
     editDialogRecord = record;
-    editCorrelatedRecords = correlated;
+    editCorrelatedRecords = [...correlated, ...linkedNotes(bolus.correlationId)];
     editDialogOpen = true;
   }
 
@@ -186,7 +228,7 @@
         );
         if (linkedBolus) correlated.push({ kind: "bolus", data: linkedBolus });
       }
-      editCorrelatedRecords = correlated;
+      editCorrelatedRecords = [...correlated, ...linkedNotes(row.correlationId)];
       editDialogOpen = true;
     }
   }
@@ -218,7 +260,11 @@
   // Primitives, so a refetch of the same day leaves a scrubbed position alone.
   const timeParam = $derived(page.url.searchParams.get("time"));
   const loadedDay = $derived(dayData?.date === dateParam ? dayData.date : null);
-  const loadedZone = $derived(dayData?.timeZone);
+  // The browser can lack a zone that the server knows.
+  const loadedZone = $derived(
+    dayData && !isTimeZone(dayData.timeZone) ? reportTimeZone() : dayData?.timeZone
+  );
+  setRecordZone(() => loadedZone);
 
   // The day's boundaries in the zone its data was loaded in; `currentDate` stays the viewer's
   // midnight, which only names the day.
@@ -256,7 +302,11 @@
   }
 </script>
 
-{#snippet sortableHeader(column: "time" | "type" | "carbs" | "insulin", label: string, alignRight = false)}
+{#snippet sortableHeader(
+  column: "time" | "type" | "carbs" | "insulin",
+  label: string,
+  alignRight = false
+)}
   <Table.Head class={alignRight ? "text-right" : ""}>
     <span class="hidden print:inline">{label}</span>
     <Button
@@ -281,6 +331,10 @@
 
 {#if dayDataResource.current}
   <div class="@container space-y-6">
+    <ExcludedTimeNotice periods={[reportInstants({ from: dateParam, to: dateParam })]} />
+
+    <TimeZoneLine />
+
     <div
       class="flex flex-col gap-3 print:hidden @2xl:flex-row @2xl:flex-wrap @2xl:items-center @2xl:justify-between"
     >
@@ -295,36 +349,24 @@
       </Button>
 
       <div class="flex items-center justify-center gap-2">
-        <Button
-          variant="outline"
-          size="icon"
-          class="shrink-0"
-          onclick={() => goToDayOffset(-1)}
-      >
-        <ChevronLeft class="h-4 w-4" />
-      </Button>
-        <div
-          class="flex min-w-0 items-center justify-center gap-2 px-1 @2xl:min-w-[220px]"
-        >
+        <Button variant="outline" size="icon" class="shrink-0" onclick={() => goToDayOffset(-1)}>
+          <ChevronLeft class="h-4 w-4" />
+        </Button>
+        <div class="flex min-w-0 items-center justify-center gap-2 px-1 @2xl:min-w-[220px]">
           <Calendar class="h-4 w-4 shrink-0 text-muted-foreground" />
-        <span class="truncate text-base font-medium @2xl:text-lg">
-          {dateDisplay}
-        </span>
+          <span class="truncate text-base font-medium @2xl:text-lg">
+            {dateDisplay}
+          </span>
         </div>
-        <Button
-          variant="outline"
-          size="icon"
-          class="shrink-0"
-          onclick={() => goToDayOffset(1)}
-      >
-        <ChevronRight class="h-4 w-4" />
-      </Button>
+        <Button variant="outline" size="icon" class="shrink-0" onclick={() => goToDayOffset(1)}>
+          <ChevronRight class="h-4 w-4" />
+        </Button>
       </div>
 
       <div class="hidden @2xl:block @2xl:w-[100px]"><!-- Spacer for alignment --></div>
     </div>
 
-  <div class="grid @4xl:grid-cols-3 print:grid-cols-3 gap-6">
+    <div class="grid @4xl:grid-cols-3 print:grid-cols-3 gap-6">
       <Card.Root class="@4xl:col-span-2 print:col-span-2">
         <Card.Content class="p-4 space-y-4">
           <TIRStackedChart
@@ -333,43 +375,55 @@
             keyOnScreen
             compact
           />
-        <div class="grid grid-cols-2 @lg:grid-cols-4 gap-x-6 gap-y-3 text-sm">
+          <div class="grid grid-cols-2 @lg:grid-cols-4 gap-x-6 gap-y-3 text-sm">
             <div>
               <div class="text-muted-foreground">Mean</div>
-              <div class="font-medium tabular-nums">{formatGlucoseValue(basicStats?.mean ?? 0, units)} {unitLabel}</div>
+              <div class="font-medium tabular-nums">
+                {glucoseFigure(basicStats, "mean")}
+              </div>
             </div>
 
             <div>
               <div class="text-muted-foreground">Median</div>
-              <div class="font-medium tabular-nums">{formatGlucoseValue(basicStats?.median ?? 0, units)} {unitLabel}</div>
+              <div class="font-medium tabular-nums">
+                {glucoseFigure(basicStats, "median")}
+              </div>
             </div>
 
             <div>
               <div class="text-muted-foreground">Std dev</div>
-              <div class="font-medium tabular-nums">{formatGlucoseValue(basicStats?.standardDeviation ?? 0, units)} {unitLabel}</div>
+              <div class="font-medium tabular-nums">
+                {glucoseFigure(basicStats, "standardDeviation")}
+              </div>
             </div>
 
             <div>
               <div class="text-muted-foreground">CV</div>
-              <div class="font-medium tabular-nums">{analysis?.glycemicVariability?.coefficientOfVariation?.toFixed(1) ?? "–"}%</div>
+              <div class="font-medium tabular-nums">
+                {percentText(analysis?.glycemicVariability?.coefficientOfVariation)}
+              </div>
             </div>
 
             <div>
               <div class="text-muted-foreground">Range</div>
               <div class="font-medium tabular-nums">
-                {formatGlucoseValue(basicStats?.min ?? 0, units)} – {formatGlucoseValue(basicStats?.max ?? 0, units)} {unitLabel}
+                {glucoseSpan(basicStats)}
               </div>
             </div>
             <div>
               <div class="text-muted-foreground">GMI</div>
-              <div class="font-medium tabular-nums">{analysis?.gmi?.value ? `${analysis.gmi.value.toFixed(1)}%` : '–'}</div>
+              <div class="font-medium tabular-nums">
+                {formatGmi(analysis?.gmi?.value)}
+              </div>
             </div>
 
             <div>
               <div class="text-muted-foreground">Readings</div>
-              <div class="font-medium tabular-nums">{basicStats?.count ?? '–'}</div>
+              <div class="font-medium tabular-nums">{basicStats?.count ?? "–"}</div>
             </div>
           </div>
+
+          <SensorRangeNote share={analysis?.timeInRange?.outsideSensorRange} />
 
           <ReliabilityBadge
             reliability={analysis?.reliability}
@@ -388,17 +442,21 @@
               totalBolus={delivery?.totalBolus ?? 0}
               manualBolus={delivery?.manualBolus ?? 0}
               automaticBolus={delivery?.automaticBolus ?? 0}
-              scheduledBasal={delivery?.scheduledBasal ?? 0}
-              additionalBasal={delivery?.additionalBasal ?? 0}
+              scheduledBasal={delivery?.scheduledBasal}
+              additionalBasal={delivery?.additionalBasal}
               totalInsulin={delivery?.totalInsulin ?? 0}
               carbIntakes={dayData?.carbIntakes ?? []}
               onBolusClick={openBolusDialog}
+              timeZone={loadedZone}
             />
           {/key}
-        <div class="grid grid-cols-2 gap-x-6 gap-y-2 text-sm w-full">
+          <BasalScheduleNote hours={delivery?.basalScheduleMissingHours} />
+          <div class="grid grid-cols-2 gap-x-6 gap-y-2 text-sm w-full">
             <div>
               <div class="text-muted-foreground">Total carbs</div>
-              <div class="font-medium tabular-nums">{(summary?.totals?.food?.carbs ?? 0).toFixed(0)}g</div>
+              <div class="font-medium tabular-nums">
+                {(summary?.totals?.food?.carbs ?? 0).toFixed(0)}g
+              </div>
             </div>
 
             <div>
@@ -415,14 +473,16 @@
       </Card.Root>
     </div>
 
-  <GlucoseChartCard
-    dateRange={{
-      from: dayData?.dateRange?.from ?? dayStart,
-      to: dayData?.dateRange?.to ?? dayEnd,
-    }}
-    showPredictions={hasApsSnapshots && selectedPredictionData != null}
-    externalPredictionData={selectedPredictionData}
-  />
+    <GlucoseChartCard
+      dateRange={{
+        from: dayData?.dateRange?.from ?? dayStart,
+        to: dayData?.dateRange?.to ?? dayEnd,
+      }}
+      showPredictions={hasApsSnapshots && selectedPredictionData != null}
+      externalPredictionData={selectedPredictionData}
+      {readChartData}
+      deferDrawing={!figuresShown}
+    />
 
     <!-- Both follow the scrubber, which paper cannot move. -->
     {#if hasApsSnapshots}
@@ -434,17 +494,17 @@
           onTimeChange={handleScrubberTimeChange}
           stepMinutes={5}
         />
-        <ApsStateCard snapshot={selectedSnapshot} />
+        <ApsStateCard snapshot={selectedSnapshot} timeZone={loadedZone} />
       </div>
     {/if}
 
     <Card.Root>
       <Card.Header class="pb-2">
-      <div class="flex flex-wrap items-center justify-between gap-4">
-        <Card.Title class="flex items-center gap-2">
-          <Apple class="h-5 w-5" />
-          Treatments timeline
-        </Card.Title>
+        <div class="flex flex-wrap items-center justify-between gap-4">
+          <Card.Title class="flex items-center gap-2">
+            <Apple class="h-5 w-5" />
+            Treatments timeline
+          </Card.Title>
 
           <div class="flex items-center gap-2 print:hidden">
             <Select.Root
@@ -469,15 +529,17 @@
             </Select.Root>
 
             {#if filterEventType}
-            <Button variant="ghost" size="icon" onclick={clearFilter}>
-              <X class="h-4 w-4" />
-            </Button>
+              <Button variant="ghost" size="icon" onclick={clearFilter}>
+                <X class="h-4 w-4" />
+              </Button>
             {/if}
           </div>
         </div>
         <Card.Description class="print:hidden">Select a treatment to edit it</Card.Description>
         {#if filterEventType}
-        <p class="hidden text-sm text-muted-foreground print:block">Showing {filterEventType} only</p>
+          <p class="hidden text-sm text-muted-foreground print:block">
+            Showing {filterEventType} only
+          </p>
         {/if}
       </Card.Header>
       <Card.Content>
@@ -496,40 +558,44 @@
               <Table.Body>
                 {#each filteredTreatments as row (`${row.rowType}-${row.id}`)}
                   {@const style = getRowTypeStyle(row.rowType)}
-                  <Table.Row
-                    class="cursor-pointer"
-                    onclick={() => handleTreatmentClick(row)}
-                  >
-                <Table.Cell class="font-medium">
-                  {row.mills ? time(row.mills) : "—"}
-                </Table.Cell>
-                <Table.Cell>
-                  <Badge variant={style.badge}>
-                    {getRowLabel(row)}
-                  </Badge>
-                </Table.Cell>
+                  <Table.Row class="cursor-pointer" onclick={() => handleTreatmentClick(row)}>
+                    <Table.Cell class="font-medium">
+                      {row.mills ? time(row.mills, { timeZone: loadedZone }) : "—"}
+                    </Table.Cell>
+                    <Table.Cell>
+                      <Badge variant={style.badge}>
+                        {getRowLabel(row)}
+                      </Badge>
+                    </Table.Cell>
                     <Table.Cell class="text-right">
                       {#if row.rowType === "carbIntake" && (row.carbs ?? 0) > 0}
-                    <span class={cn(getRowTypeStyle("carbIntake").colorClass, "print:text-foreground")}>
-                      {row.carbs}g
-                    </span>
+                        <span
+                          class={cn(
+                            getRowTypeStyle("carbIntake").colorClass,
+                            "print:text-foreground"
+                          )}
+                        >
+                          {row.carbs}g
+                        </span>
                       {:else}
                         —
                       {/if}
                     </Table.Cell>
                     <Table.Cell class="text-right">
                       {#if row.rowType === "bolus" && (row.insulin ?? 0) > 0}
-                    <span class={cn(getRowTypeStyle("bolus").colorClass, "print:text-foreground")}>
-                      {(row.insulin ?? 0).toFixed(2)}U
-                    </span>
+                        <span
+                          class={cn(getRowTypeStyle("bolus").colorClass, "print:text-foreground")}
+                        >
+                          {(row.insulin ?? 0).toFixed(2)}U
+                        </span>
                       {:else}
                         —
                       {/if}
                     </Table.Cell>
                     <Table.Cell class="print:hidden">
-                  <Button variant="ghost" size="icon-sm" aria-label="Edit treatment">
-                    <Edit class="h-4 w-4" />
-                  </Button>
+                      <Button variant="ghost" size="icon-sm" aria-label="Edit treatment">
+                        <Edit class="h-4 w-4" />
+                      </Button>
                     </Table.Cell>
                   </Table.Row>
                 {/each}
@@ -540,9 +606,11 @@
           <EmptyState
             art="report-pages"
             size="compact"
-            title={filterEventType
-              ? `No ${filterEventType} treatments found for this day`
-              : "No treatments recorded for this day"}
+            title={
+              filterEventType
+                ? `No ${filterEventType} treatments found for this day`
+                : "No treatments recorded for this day"
+            }
           />
         {/if}
       </Card.Content>
@@ -553,7 +621,10 @@
     bind:open={editDialogOpen}
     record={editDialogRecord}
     correlatedRecords={editCorrelatedRecords}
-  onClose={() => { editDialogOpen = false; }}
-  onSave={() => { editDialogOpen = false; }}
+    onClose={() => {
+      editDialogOpen = false;
+    }}
+    isLoading={editSaving}
+    onSave={handleEditSave}
   />
 {/if}

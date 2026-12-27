@@ -16,7 +16,7 @@ namespace Nocturne.API.Tests.Integration;
 /// <c>_id</c> and the recalculated value. Nightscout's v1 create upserts on <c>{sysTime, type}</c>,
 /// so the re-send updates the fields it carries.
 /// </summary>
-[Collection(ApiIntegrationShards.Four)]
+[Collection(ApiIntegrationShards.Eight)]
 [Trait("Category", "Integration")]
 public class V1EntryResendIntegrationTests : ApiIntegrationTestBase
 {
@@ -43,6 +43,20 @@ public class V1EntryResendIntegrationTests : ApiIntegrationTestBase
 
         (await V1SgvsAtDateAsync()).Should().Equal(134d);
         (await V4SgvsAsync()).Should().Equal(134d);
+    }
+
+    [Theory]
+    [InlineData("SGV", "sgv")]
+    [InlineData("MBG", "mbg")]
+    [InlineData("Cal", "slope")]
+    public async Task ResendOfATypeInAnotherCase_StoresOneEntry(string type, string field)
+    {
+        for (var sent = 0; sent < 3; sent++)
+            (await PostAsync($$"""[{"type":"{{type}}","{{field}}":120,"device":"{{Device}}","date":{{Date}}}]""")).Dispose();
+
+        using var stored = JsonDocument.Parse(await AuthenticatedClient.GetStringAsync("/api/v1/entries?count=10"));
+        stored.RootElement.EnumerateArray().Should().ContainSingle()
+            .Which.GetProperty("type").GetString().Should().Be(type.ToLowerInvariant());
     }
 
     [Fact]

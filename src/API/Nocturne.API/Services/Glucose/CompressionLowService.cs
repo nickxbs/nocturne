@@ -1,12 +1,15 @@
 using Microsoft.Extensions.Logging;
+using Nocturne.API.Services.Profiles;
 using Nocturne.Core.Contracts.Identity;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Contracts.Notifications;
 using Nocturne.Core.Contracts.Profiles;
 using Nocturne.Core.Contracts.Treatments;
 using Nocturne.Core.Contracts.Glucose;
+using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Models;
 using Nocturne.Core.Contracts.Entries;
+using Nocturne.Core.Models.Configuration;
 using Nocturne.Infrastructure.Data;
 
 namespace Nocturne.API.Services.Glucose;
@@ -22,6 +25,7 @@ public class CompressionLowService : ICompressionLowService
 {
     private readonly ICompressionLowRepository _repository;
     private readonly IStateSpanService _stateSpanService;
+    private readonly IDataExclusionService _dataExclusions;
     private readonly IEntryService _entryService;
     private readonly ITreatmentService _treatmentService;
     private readonly IInAppNotificationService _notificationService;
@@ -35,6 +39,7 @@ public class CompressionLowService : ICompressionLowService
     public CompressionLowService(
         ICompressionLowRepository repository,
         IStateSpanService stateSpanService,
+        IDataExclusionService dataExclusions,
         IEntryService entryService,
         ITreatmentService treatmentService,
         IInAppNotificationService notificationService,
@@ -47,6 +52,7 @@ public class CompressionLowService : ICompressionLowService
     {
         _repository = repository;
         _stateSpanService = stateSpanService;
+        _dataExclusions = dataExclusions;
         _entryService = entryService;
         _treatmentService = treatmentService;
         _notificationService = notificationService;
@@ -77,8 +83,16 @@ public class CompressionLowService : ICompressionLowService
         // The overnight window is cut from the tenant's own bedtime and wake time, and a null
         // return from this method already means "no such suggestion".
         // <see cref="SettingsUnavailableException"/>.
-        var settings = await _uiSettingsService.GetSettingsAsync(cancellationToken)
-            ?? throw new SettingsUnavailableException("UI settings");
+        UISettingsConfiguration settings;
+        try
+        {
+            settings = await _uiSettingsService.GetSettingsAsync(cancellationToken);
+        }
+        catch (Exception ex) when (SettingsReadFailure.Is(ex))
+        {
+            _logger.LogWarning(ex, "UI settings could not be read for suggestion {SuggestionId}", id);
+            throw new SettingsUnavailableException("UI settings", ex);
+        }
 
         var window = await _nightWindowResolver.ResolveAsync(
             suggestion.NightOf, settings.DataQuality.SleepSchedule, cancellationToken);
@@ -117,25 +131,18 @@ public class CompressionLowService : ICompressionLowService
         if (suggestion.Status != CompressionLowStatus.Pending)
             throw new InvalidOperationException($"Suggestion {id} is not pending");
 
-        // Create DataExclusion StateSpan
-        var stateSpan = new StateSpan
+        var metadata = new Dictionary<string, object>
         {
-            Category = StateSpanCategory.DataExclusion,
-            State = "CompressionLow",
-            StartTimestamp = startMills.ToUtcDateTime(),
-            EndTimestamp = endMills.ToUtcDateTime(),
-            Source = "compression-low-detection",
-            Metadata = new Dictionary<string, object>
-            {
-                ["Confidence"] = suggestion.Confidence,
-                ["DetectedAt"] = suggestion.CreatedAt,
-                ["SuggestionId"] = suggestion.Id.ToString()
-            }
+            ["Confidence"] = suggestion.Confidence,
+            ["DetectedAt"] = suggestion.CreatedAt,
+            ["SuggestionId"] = suggestion.Id.ToString()
         };
         if (demoSeed)
-            stateSpan.Metadata["DemoSeed"] = true;
+            metadata["DemoSeed"] = true;
 
-        var createdSpan = await _stateSpanService.UpsertStateSpanAsync(stateSpan, cancellationToken);
+        var createdSpan = await _dataExclusions.MarkAsync(
+            DataExclusionState.CompressionLow, startMills, endMills, "compression-low-detection",
+            demoSeed ? WriteOrigin.Backfill : WriteOrigin.Live, metadata, cancellationToken);
 
         // Update suggestion
         suggestion.Status = CompressionLowStatus.Accepted;
@@ -189,6 +196,7 @@ public class CompressionLowService : ICompressionLowService
         {
             await _stateSpanService.DeleteStateSpanAsync(
                 suggestion.StateSpanId.Value.ToString(),
+                WriteOrigin.Live,
                 cancellationToken);
             _logger.LogInformation(
                 "Deleted StateSpan {StateSpanId} for suggestion {SuggestionId}",
@@ -285,7 +293,7 @@ public class CompressionLowService : ICompressionLowService
 
             await _notificationService.ArchiveBySourceAsync(
                 userId: ownerId,
-                type: CompressionLowDetectionService.NotificationType,
+                type: InAppNotificationType.GlucoseCompressionLowReview,
                 sourceId: CompressionLowDetectionService.NotificationSourceId(nightOf),
                 reason: NotificationArchiveReason.Completed,
                 cancellationToken: cancellationToken);

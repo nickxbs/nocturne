@@ -17,7 +17,7 @@ namespace Nocturne.API.Tests.Integration.Auth;
 /// Nightscout token whose role held only <c>notifications:*:ack</c>, which the import stores as a
 /// migrated direct grant of the translated scopes on the tenant's membership.
 /// </summary>
-[Collection(ApiIntegrationShards.Three)]
+[Collection(ApiIntegrationShards.Seven)]
 [Trait("Category", "Integration")]
 public class AlarmAcknowledgeCredentialIntegrationTests : ApiIntegrationTestBase
 {
@@ -125,6 +125,8 @@ public class AlarmAcknowledgeCredentialIntegrationTests : ApiIntegrationTestBase
         (await key.PostAsJsonAsync("/api/v4/alert-rules", new { name = "rule" }))
             .StatusCode.Should().Be(HttpStatusCode.Forbidden);
         (await key.PatchAsync($"/api/v4/alert-rules/{rule}/toggle", null))
+            .StatusCode.Should().Be(HttpStatusCode.Forbidden);
+        (await key.PutAsJsonAsync($"/api/v4/alert-rules/{rule}/enabled", new { enabled = false }))
             .StatusCode.Should().Be(HttpStatusCode.Forbidden);
         (await key.DeleteAsync($"/api/v4/alert-rules/{rule}"))
             .StatusCode.Should().Be(HttpStatusCode.Forbidden);

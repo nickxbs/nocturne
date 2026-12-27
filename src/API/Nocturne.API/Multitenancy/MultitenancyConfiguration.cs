@@ -32,6 +32,12 @@ public class BaseDomainOptions
     public string? TenantOrigin(string slug) =>
         string.IsNullOrEmpty(BaseDomain) ? null : $"https://{slug}.{BaseDomain}";
 
+    /// <summary>Public origin of the share host for <paramref name="token"/>, or null when no base domain is configured.</summary>
+    public string? ShareOrigin(string token) => TenantOrigin($"{token}.{SubdomainParser.ShareSubdomainLabel}");
+
+    /// <summary>Public origin of the year-in-review host, or null when no base domain is configured.</summary>
+    public string? WrappedOrigin => TenantOrigin(SubdomainParser.WrappedHostLabel);
+
     /// <summary>
     /// Splits <see cref="BaseDomain"/> into host and optional port. Returns a null host when the
     /// value is empty, carries more than one colon without being a bracketed IPv6 literal, or
@@ -44,6 +50,15 @@ public class BaseDomainOptions
     /// matching (which is byte-exact) fails, or matches something it should not.
     /// </remarks>
     public (string? Host, int? Port) SplitHostPort() => SplitHostPort(BaseDomain);
+
+    /// <summary>Whether <paramref name="requestHost"/> is the public year-in-review host, <c>wrapped.{BaseDomain}</c>.</summary>
+    public bool IsWrappedHost(HostString requestHost)
+    {
+        var (baseHost, _) = SplitHostPort();
+        if (baseHost is null || string.IsNullOrEmpty(requestHost.Host))
+            return false;
+        return SubdomainParser.Extract(requestHost.Host, baseHost) is { } slug && SubdomainParser.IsWrappedHost(slug);
+    }
 
     /// <inheritdoc cref="SplitHostPort()"/>
     public static (string? Host, int? Port) SplitHostPort(string value)

@@ -1,5 +1,5 @@
 using System.Diagnostics;
-using System.Text.Json;
+using System.Net.WebSockets;
 using Nocturne.Tests.Shared.Infrastructure;
 using Activity = System.Diagnostics.Activity;
 using FluentAssertions;
@@ -11,36 +11,65 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Nocturne.API.Extensions;
 using Nocturne.API.Services.BackgroundServices;
+using Nocturne.API.Tests.TestDoubles;
 using Nocturne.Connectors.Core.Extensions;
 using Nocturne.Connectors.Nightscout;
 using Nocturne.Connectors.Nightscout.Services;
+using Nocturne.Infrastructure.Outbound;
 using OpenTelemetry.Trace;
 
 namespace Nocturne.API.Tests.Migration;
 
 /// <summary>
 /// A Nightscout site's path can be its credential, so the span the HTTP client instrumentation
-/// records for a request through the import's client, any client of the Nightscout connector, the
-/// real-time listener, or the compatibility proxy's clients that reach a Nightscout holds the masked
-/// URL, as registered for the running API with the service defaults' tracing.
+/// records for a request through the import's client, any client of the Nightscout connector or the
+/// real-time listener shows the origin, <c>/…</c> for what the site's path holds, and the Nightscout route, as registered for the running
+/// API with the service defaults' tracing.
 /// </summary>
 public class NightscoutClientSpanTests
 {
     private const string Secret = "AGYLdvgzOeq24CB8XwYVaZDkXyxFxPGI";
+    private const string ShortSecret = "s3cr3t";
     private const string RedirectSecret = "BGYLdvgzOeq24CB8XwYVaZDkXyxFxPGI";
     private const string Token = "synthetic-token";
     private const string ControlClient = "connector-client-without-the-mark";
 
     [Theory]
     [MemberData(nameof(NightscoutClientRequestLoggingTests.NightscoutClients), MemberType = typeof(NightscoutClientRequestLoggingTests))]
-    public async Task The_span_of_a_request_through_the_client_holds_the_masked_url(string client)
+    public async Task The_span_of_a_request_through_the_client_shows_the_origin_and_the_route(string client)
     {
         await using var site = await StartSiteAsync(context => context.Response.WriteAsync("{}"));
 
         var (spans, port) = await ObserveAsync(site, (services, port) => GetAsync(services, client, port, Secret));
 
         var span = spans.Should().ContainSingle().Subject;
-        span.GetTagItem("url.full").Should().Be($"127.0.0.1:{port}/AGYL…/api/v1/status.json");
+        span.GetTagItem("url.full").Should().Be($"http://127.0.0.1:{port}/…/api/v1/status.json");
+        HoldsNoCredential(span);
+    }
+
+    [Theory]
+    [MemberData(nameof(NightscoutClientRequestLoggingTests.NightscoutClients), MemberType = typeof(NightscoutClientRequestLoggingTests))]
+    public async Task The_span_of_a_request_under_a_short_secret_segment_does_not_show_it(string client)
+    {
+        await using var site = await StartSiteAsync(context => context.Response.WriteAsync("{}"));
+
+        var (spans, port) = await ObserveAsync(site, (services, port) => GetAsync(services, client, port, ShortSecret));
+
+        var span = spans.Should().ContainSingle().Subject;
+        span.GetTagItem("url.full").Should().Be($"http://127.0.0.1:{port}/…/api/v1/status.json");
+        HoldsNoCredential(span);
+    }
+
+    [Theory]
+    [MemberData(nameof(NightscoutClientRequestLoggingTests.NightscoutClients), MemberType = typeof(NightscoutClientRequestLoggingTests))]
+    public async Task The_span_of_a_request_to_a_site_with_no_path_shows_the_origin_and_the_route(string client)
+    {
+        await using var site = await StartSiteAsync(context => context.Response.WriteAsync("{}"));
+
+        var (spans, port) = await ObserveAsync(site, (services, port) => GetAsync(services, client, port, secret: null));
+
+        var span = spans.Should().ContainSingle().Subject;
+        span.GetTagItem("url.full").Should().Be($"http://127.0.0.1:{port}/api/v1/status.json");
         HoldsNoCredential(span);
     }
 
@@ -56,7 +85,7 @@ public class NightscoutClientSpanTests
     }
 
     [Fact]
-    public async Task Each_hop_of_a_redirect_the_link_local_guard_follows_holds_the_masked_url()
+    public async Task Each_hop_of_a_redirect_the_link_local_guard_follows_shows_the_origin_and_the_route()
     {
         await using var site = await StartSiteAsync(context =>
         {
@@ -72,62 +101,90 @@ public class NightscoutClientSpanTests
             (services, port) => GetAsync(services, nameof(NightscoutConnectorService), port, Secret));
 
         spans.Select(span => span.GetTagItem("url.full")).Should().Equal(
-            $"127.0.0.1:{port}/AGYL…/api/v1/status.json",
-            $"127.0.0.1:{port}/BGYL…/api/v1/status.json");
+            $"http://127.0.0.1:{port}/…/api/v1/status.json",
+            $"http://127.0.0.1:{port}/…/api/v1/status.json");
         spans.Should().AllSatisfy(HoldsNoCredential);
     }
 
     [Fact]
-    public async Task The_realtime_listener_stays_on_polling_against_a_site_that_offers_the_websocket_upgrade()
+    public async Task The_realtime_listeners_websocket_span_shows_the_origin_and_the_route()
     {
-        var site = new EngineIoPollingSite("websocket");
-        await using var app = await StartSiteAsync(site.AnswerAsync);
+        var site = new EngineIoSite();
+        await using var app = await site.StartAsync();
+        var updated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
         var (spans, port) = await ObserveAsync(
             app,
-            async (services, port, polled) =>
+            async (services, port, upgraded) =>
             {
                 using var client = NightscoutConnectorBackgroundService.NewClient(
                     NightscoutAddress.Resolve($"http://127.0.0.1:{port}/{Secret}/?token={Token}"),
-                    services.GetRequiredService<IHttpClientFactory>());
+                    services.GetRequiredService<IHttpClientFactory>(),
+                    services.GetRequiredService<IHttpMessageHandlerFactory>());
+                client.On("dataUpdate", _ =>
+                {
+                    updated.TrySetResult();
+                    return Task.CompletedTask;
+                });
                 using var deadline = new CancellationTokenSource(Eventually.DefaultPatience);
 
-                try
-                {
-                    await client.ConnectAsync(deadline.Token);
-                    await polled.WaitAsync(deadline.Token);
-
-                    client.Connected.Should().BeTrue();
-                }
-                finally
-                {
-                    site.WebSocketRequests.Should().Be(0);
-                }
+                await client.ConnectAsync(deadline.Token);
+                await upgraded.WaitAsync(deadline.Token);
+                await updated.Task.WaitAsync(deadline.Token);
             },
-            spans => spans.Any(span => span.DisplayName == "GET") && spans.Any(span => span.DisplayName == "POST"));
+            spans => spans.Any(IsUpgrade));
 
+        site.WebSocketUserAgent.Should().StartWith("Nocturne");
+        spans.Should().Contain(span => IsUpgrade(span));
         spans.Should().AllSatisfy(span =>
         {
-            span.DisplayName.Should().BeOneOf("GET", "POST");
-            span.GetTagItem("url.full").Should().Be($"127.0.0.1:{port}/AGYL…/socket.io");
+            var scheme = IsUpgrade(span) ? "ws" : "http";
+            span.GetTagItem("url.full").Should().Be($"{scheme}://127.0.0.1:{port}/…/socket.io");
             HoldsNoCredential(span);
         });
     }
 
+    [Fact]
+    public async Task The_realtime_listeners_websocket_is_refused_a_link_local_target()
+    {
+        var builder = Host.CreateApplicationBuilder();
+        builder.Configuration["Connectors:Nightscout:Enabled"] = "true";
+        new NightscoutConnectorInstaller().Install(builder.Services, builder.Configuration);
+        using var host = builder.Build();
+        using var http = host.Services.GetRequiredService<IHttpClientFactory>()
+            .CreateClient(NightscoutConnectorInstaller.RealtimeHttpClientName);
+        using var socket = new ConnectorClientWebSocket(
+            host.Services.GetRequiredService<IHttpMessageHandlerFactory>(),
+            NightscoutConnectorInstaller.RealtimeHttpClientName,
+            http.DefaultRequestHeaders);
+
+        var connect = () => socket.ConnectAsync(
+            new Uri($"ws://169.254.169.254/{Secret}/socket.io/?EIO=4&transport=websocket"),
+            CancellationToken.None);
+
+        await connect.Should().ThrowAsync<WebSocketException>()
+            .WithInnerException(typeof(OutboundRefusedException));
+    }
+
+    private static bool IsUpgrade(Activity span) =>
+        span.GetTagItem("http.response.status_code") is 101;
+
     private static void HoldsNoCredential(Activity span)
     {
-        span.DisplayName.Should().NotContain(Secret).And.NotContain(RedirectSecret).And.NotContain(Token);
+        span.DisplayName.Should().NotContain(Secret).And.NotContain(ShortSecret).And.NotContain(RedirectSecret).And.NotContain(Token);
         span.TagObjects.Should().NotContain(tag =>
             tag.Value is string
             && (((string)tag.Value).Contains(Secret)
+                || ((string)tag.Value).Contains(ShortSecret)
                 || ((string)tag.Value).Contains(RedirectSecret)
                 || ((string)tag.Value).Contains(Token)));
     }
 
-    private static async Task GetAsync(IServiceProvider services, string client, int port, string secret)
+    private static async Task GetAsync(IServiceProvider services, string client, int port, string? secret)
     {
         using var http = services.GetRequiredService<IHttpClientFactory>().CreateClient(client);
-        using var response = await http.GetAsync($"http://127.0.0.1:{port}/{secret}/api/v1/status.json?token={Token}");
+        var path = secret is null ? "" : $"/{secret}";
+        using var response = await http.GetAsync($"http://127.0.0.1:{port}{path}/api/v1/status.json?token={Token}");
         response.EnsureSuccessStatusCode();
     }
 
@@ -153,13 +210,11 @@ public class NightscoutClientSpanTests
         });
         builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
         {
-            ["ASPNETCORE_URLS"] = "http://127.0.0.1:0",
             ["OTEL_EXPORTER_OTLP_ENDPOINT"] = "",
             ["Connectors:Nightscout:Enabled"] = "true",
         });
         builder.AddServiceDefaults();
         builder.Services.AddMigrationServices();
-        builder.Services.AddCompatibilityProxyServices(builder.Configuration);
         new NightscoutConnectorInstaller().Install(builder.Services, builder.Configuration);
         builder.Services.AddHttpClient(ControlClient).ConfigureConnectorClient(baseUrl: null);
         using var host = builder.Build();
@@ -188,58 +243,6 @@ public class NightscoutClientSpanTests
 
         lock (spans)
             return (spans.ToList(), port);
-    }
-
-    /// <summary>
-    /// An Engine.IO server, polling only, as far as a client's connect: it opens a session that offers
-    /// <paramref name="upgrades"/>, takes the namespace connect, answers it on the next poll, and holds
-    /// every poll after. It refuses a WebSocket request and counts it.
-    /// </summary>
-    private sealed class EngineIoPollingSite(params string[] upgrades)
-    {
-        private int _polls;
-        private int _webSocketRequests;
-
-        public int WebSocketRequests => Volatile.Read(ref _webSocketRequests);
-
-        public async Task AnswerAsync(HttpContext context)
-        {
-            if (context.Request.Query["transport"] == "websocket"
-                || context.Request.Headers.Upgrade.Count > 0)
-            {
-                Interlocked.Increment(ref _webSocketRequests);
-                context.Response.StatusCode = StatusCodes.Status400BadRequest;
-                return;
-            }
-
-            context.Response.ContentType = "text/plain; charset=UTF-8";
-            if (HttpMethods.IsPost(context.Request.Method))
-            {
-                await context.Response.WriteAsync("ok");
-                return;
-            }
-
-            if (!context.Request.Query.ContainsKey("sid"))
-            {
-                await context.Response.WriteAsync(
-                    $"0{{\"sid\":\"session\",\"upgrades\":{JsonSerializer.Serialize(upgrades)},\"pingInterval\":25000,\"pingTimeout\":20000,\"maxPayload\":1000000}}");
-                return;
-            }
-
-            if (Interlocked.Increment(ref _polls) == 1)
-            {
-                await context.Response.WriteAsync("40{\"sid\":\"namespace\"}");
-                return;
-            }
-
-            try
-            {
-                await Task.Delay(Timeout.Infinite, context.RequestAborted);
-            }
-            catch (OperationCanceledException)
-            {
-            }
-        }
     }
 
     private static async Task<WebApplication> StartSiteAsync(RequestDelegate answer)

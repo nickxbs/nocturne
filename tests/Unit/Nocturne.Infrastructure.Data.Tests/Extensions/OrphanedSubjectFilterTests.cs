@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Moq;
 using Nocturne.Core.Contracts.Auth;
+using Nocturne.Core.Models.Authorization;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Infrastructure.Data.Extensions;
 using Nocturne.Infrastructure.Data.Repositories;
@@ -154,7 +155,7 @@ public class OrphanedSubjectFilterTests : IDisposable
         var ids = Enum.GetValues<Email>().ToDictionary(e => SeedMember(e.ToString(), email: e), e => e.ToString());
 
         var sentTo = new List<string>();
-        var lookup = new SubjectRepository(new TestNocturneDbContextFactory(_db.CreateContext(_tenant)), AccountLinkRoutes.Off);
+        var lookup = new SubjectRepository(new TestNocturneDbContextFactory(_db.CreateContext(_tenant)), AccountLinkRoutes.Off, time: TimeProvider.System);
         foreach (var subject in _context.Subjects.AsNoTracking().Where(s => s.Email != null).ToList())
         {
             var recipients = await lookup.FindMembersByConfirmedEmailAsync(_tenant, subject.Email!.ToUpperInvariant(), DateTime.UtcNow, CancellationToken.None);
@@ -220,5 +221,32 @@ public class OrphanedSubjectFilterTests : IDisposable
         SeedMember("Elsewhere", tenantId: _otherTenant);
 
         (await OrphansAsync()).Should().BeEmpty();
+    }
+
+    public static TheoryData<bool, bool, bool, bool> StandingCases()
+    {
+        var cases = new TheoryData<bool, bool, bool, bool>();
+        foreach (var bits in Enumerable.Range(0, 16))
+            cases.Add((bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0, (bits & 8) != 0);
+        return cases;
+    }
+
+    /// <summary>
+    /// <see cref="SubjectStanding.Holds"/> is the standing rule for a record outside Infrastructure;
+    /// the SQL predicate here is the one it states.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(StandingCases))]
+    public void TheLoadedStandingRule_IsTheSqlOne(bool isActive, bool isSystem, bool isDemo, bool isRemote)
+    {
+        var subject = isRemote
+            ? SubjectEntity.NewRemote(Guid.CreateVersion7(), "Follower")
+            : new SubjectEntity { Id = Guid.CreateVersion7(), Name = "Local" };
+        subject.IsActive = isActive;
+        subject.IsSystemSubject = isSystem;
+        subject.IsDemoSubject = isDemo;
+
+        OrphanedSubjectFilter.IsStanding(subject)
+            .Should().Be(SubjectStanding.Holds(isActive, isSystem, isDemo, subject.Kind));
     }
 }

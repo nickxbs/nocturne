@@ -3,6 +3,7 @@ using Nocturne.API.Services.Caching;
 using Nocturne.API.Services.Profiles.Resolvers;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Contracts.V4.Repositories;
+using Nocturne.Core.Models;
 using Nocturne.Infrastructure.Data.Services;
 
 namespace Nocturne.API.Services.V4;
@@ -46,11 +47,10 @@ public interface ITempBasalRateReresolver
 /// as they were. It is a system-derived recompute in a job scope of its own that reads as no one, so
 /// a history-clamped writer still moves older rates, and no resolver memo of the writing scope
 /// answers for the change. It reads profile versions uncached (<see cref="ProfileVersionCache.ReadUncached"/>),
-/// since it persists what it computes and a read racing the write could have filled the cache with
-/// the versions from before it. A tenant with no schedule-derived percent temps costs one indexed probe.
+/// since it persists what it computes. A tenant with no schedule-derived percent temps costs one indexed probe.
 /// <para>
 /// A version's window runs to the next version of its profile; the newest also covers the time
-/// before the first, which reads the newest (<see cref="ProfileVersionCache.ActiveAt{TRecord}"/>),
+/// before the first, which can read the newest (<see cref="ProfileVersionCache.ActiveAt{TRecord}"/>),
 /// and with no version left every time is covered. A document's stores each get a window from its
 /// start, which covers the per-time default store moving there. An activation with no end is
 /// open-ended: a permanent one applies again after a temporary one ends
@@ -109,7 +109,11 @@ internal sealed class TempBasalRateReresolver(
                 changed += await ReresolveAsync(window, rates, tempBasals, ct);
 
             if (changed > 0)
-                await services.GetRequiredService<ITenantCache>().RemoveFamilyAsync(TenantCacheFamily.Statistics, ct);
+            {
+                var cache = services.GetRequiredService<ITenantCache>();
+                foreach (var family in LegacyReadCacheInvalidation.MadeFromSchedule)
+                    await cache.RemoveFamilyAsync(family, CancellationToken.None);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -190,13 +194,11 @@ internal sealed class TempBasalRateReresolver(
 
             current = current with
             {
-                To = current.To is null || window.To is null ? null : Max(current.To.Value, window.To.Value),
+                To = current.To is null || window.To is null ? null : TimeBounds.Later(current.To.Value, window.To.Value),
             };
         }
 
         if (current is not null)
             yield return current;
     }
-
-    private static DateTime Max(DateTime a, DateTime b) => a > b ? a : b;
 }

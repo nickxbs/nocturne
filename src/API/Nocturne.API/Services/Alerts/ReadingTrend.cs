@@ -12,7 +12,7 @@ namespace Nocturne.API.Services.Alerts;
 /// A stored (vendor) <see cref="SensorGlucose.TrendRate"/> is used unchanged. Without one, the rate
 /// is derived from the reading and the nearest earlier reading of its stream
 /// (<see cref="CanonicalGlucoseStream.StreamKey"/>) from its uploader
-/// (<see cref="SensorGlucose.DataSource"/>), when that reading is at least <see cref="MinGap"/>
+/// (<see cref="V4RecordBase.DataSource"/>), when that reading is at least <see cref="MinGap"/>
 /// and at most <see cref="MaxGap"/> older; many uploaders send only the arrow.
 /// <para>
 /// The uploader must match because two apps uploading one registered CGM give one stream, and
@@ -58,7 +58,7 @@ internal readonly record struct ReadingTrend(decimal? Rate, TrendBucket? Bucket)
     public static async Task<ReadingTrend> ForAsync(
         SensorGlucose reading, ICanonicalGlucoseService canonical, CancellationToken ct)
     {
-        if (reading.TrendRate is not null || reading.Mgdl <= 0)
+        if (reading.TrendRate is not null || !AlertReadings.HasValue(reading))
             return Of(reading, []);
 
         var previous = await canonical.GetStreamPredecessorAsync(reading, reading.Timestamp - MaxGap, ct);
@@ -80,7 +80,7 @@ internal readonly record struct ReadingTrend(decimal? Rate, TrendBucket? Bucket)
             .Where(c => c.DuplicateOf != reading.Id)
             .Select(c => c.Reading)
             .Where(c => c.Id != reading.Id
-                        && c.Mgdl > 0
+                        && AlertReadings.HasValue(c)
                         && c.Timestamp <= reading.Timestamp
                         && reading.Timestamp - c.Timestamp <= MaxGap
                         && (c.DataSource ?? "") == source
@@ -90,7 +90,7 @@ internal readonly record struct ReadingTrend(decimal? Rate, TrendBucket? Bucket)
 
     private static decimal? Derive(SensorGlucose reading, SensorGlucose? previous)
     {
-        if (previous is null || reading.Mgdl <= 0) return null;
+        if (previous is null || !AlertReadings.HasValue(reading)) return null;
 
         var gap = reading.Timestamp - previous.Timestamp;
         if (gap < MinGap) return null;
@@ -100,18 +100,8 @@ internal readonly record struct ReadingTrend(decimal? Rate, TrendBucket? Bucket)
         return (reading.Mgdl.ToDecimal() - previous.Mgdl.ToDecimal()) / minutes;
     }
 
-    /// <summary>
-    /// Boundary rates fall into the more aggressive bucket, matching the "rising" CGM clients show
-    /// at +1 mg/dL/min.
-    /// </summary>
-    internal static TrendBucket BucketOf(decimal rate) => rate switch
-    {
-        >= 3.0m => TrendBucket.RisingFast,
-        >= 1.0m => TrendBucket.Rising,
-        >= -1.0m => TrendBucket.Flat,
-        >= -3.0m => TrendBucket.Falling,
-        _ => TrendBucket.FallingFast,
-    };
+    internal static TrendBucket BucketOf(decimal rate) =>
+        BucketOf(DirectionExtensions.FromRate(rate).ToGlucoseDirection())!.Value;
 
     /// <summary>
     /// <see cref="BucketOf(decimal)"/> read through the rate range each arrow stands for
@@ -119,11 +109,11 @@ internal readonly record struct ReadingTrend(decimal? Rate, TrendBucket? Bucket)
     /// </summary>
     internal static TrendBucket? BucketOf(GlucoseDirection? direction) => direction switch
     {
-        GlucoseDirection.DoubleUp => TrendBucket.RisingFast,
+        GlucoseDirection.TripleUp or GlucoseDirection.DoubleUp => TrendBucket.RisingFast,
         GlucoseDirection.SingleUp or GlucoseDirection.FortyFiveUp => TrendBucket.Rising,
         GlucoseDirection.Flat => TrendBucket.Flat,
         GlucoseDirection.FortyFiveDown or GlucoseDirection.SingleDown => TrendBucket.Falling,
-        GlucoseDirection.DoubleDown => TrendBucket.FallingFast,
+        GlucoseDirection.TripleDown or GlucoseDirection.DoubleDown => TrendBucket.FallingFast,
         _ => null,
     };
 }

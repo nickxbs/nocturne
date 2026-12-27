@@ -17,6 +17,31 @@ namespace Nocturne.Infrastructure.Data.Services;
 public static class DevSnapshotMemberships
 {
     /// <summary>
+    /// Takes the lock of every membership <paramref name="tenantIds"/> hold and of every one in
+    /// <paramref name="restored"/>, in one call inside the import's transaction: tenant by tenant, a later one's
+    /// could come before an earlier one's (<see cref="LockRank.Membership"/>). It leaves the context pinned to
+    /// the last tenant.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">No transaction is open on the context.</exception>
+    public static async Task LockMembersAsync(
+        NocturneDbContext db, IEnumerable<Guid> tenantIds, IEnumerable<(Guid TenantId, Guid SubjectId)> restored,
+        CancellationToken ct)
+    {
+        var memberships = restored.ToList();
+        foreach (var tenantId in tenantIds)
+        {
+            await db.PinTenantAsync(tenantId, ct);
+            var subjectIds = await db.TenantMembers.AsNoTracking()
+                .Where(m => m.TenantId == tenantId)
+                .Select(m => m.SubjectId)
+                .ToListAsync(ct);
+            memberships.AddRange(subjectIds.Select(subjectId => (tenantId, subjectId)));
+        }
+
+        await db.LockMembershipsAsync(memberships, ct);
+    }
+
+    /// <summary>
     /// Removes every membership of <paramref name="tenantId"/> with its reasons and role links, and
     /// saves, in a transaction under their locks (<see cref="MembershipLock"/>): the caller's, when it
     /// has one open.
@@ -33,11 +58,13 @@ public static class DevSnapshotMemberships
 
     /// <summary>
     /// Restores <paramref name="member"/>, which carries only its row-only state, with a direct reason
-    /// that gives <paramref name="direct"/>. It takes no membership lock: it reads no reasons, and the
-    /// import restores only into a tenant whose memberships it has just removed.
+    /// that gives <paramref name="direct"/>. The import holds its lock (<see cref="LockMembersAsync"/>), which
+    /// <see cref="MembershipReasons.AddNewMemberAsync"/> asks for again when it gives a role to a subject not
+    /// of this server or with no row.
     /// </summary>
-    public static void Restore(
-        NocturneDbContext db, TenantMemberEntity member, MembershipGrant direct, Guid? createdFromInviteId) =>
-        MembershipReasons.AddMember(
-            db, member, direct, createdFromInviteId, MembershipJoinHow.System, by: null, source: null);
+    public static Task RestoreAsync(
+        NocturneDbContext db, TenantMemberEntity member, MembershipGrant direct, Guid? createdFromInviteId,
+        CancellationToken ct) =>
+        MembershipReasons.AddNewMemberAsync(
+            db, member, direct, createdFromInviteId, MembershipJoinHow.System, by: null, source: null, ct);
 }

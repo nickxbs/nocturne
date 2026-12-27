@@ -4,6 +4,7 @@ using Moq;
 using Nocturne.Connectors.Core.Interfaces;
 using Nocturne.Connectors.Core.Models;
 using Nocturne.Connectors.Core.Services;
+using Nocturne.Core.Models.Connectors;
 using Xunit;
 using Nocturne.Tests.Shared.Connectors;
 
@@ -23,10 +24,9 @@ public class TokenConnectorServiceTests
 
         var result = await service.RunAsync();
 
-        provider.SignInFailureReason.Should().Contain("did not accept this sign-in");
+        provider.SignInFailureReason.Should().Be(ConnectorSyncReason.SignInReconnectRequired);
         result.Success.Should().BeFalse();
-        result.Message.Should().Be(provider.SignInFailureReason);
-        result.Errors.Should().ContainSingle().Which.Should().Be(provider.SignInFailureReason);
+        result.Reason.Should().Be(ConnectorSyncReason.SignInReconnectRequired);
         service.SyncRan.Should().BeFalse();
     }
 
@@ -39,7 +39,7 @@ public class TokenConnectorServiceTests
         var result = await service.RunAsync();
 
         result.Success.Should().BeFalse();
-        result.Message.Should().Be(provider.SignInFailureReason);
+        result.Reason.Should().Be(ConnectorSyncReason.SignInUnavailable);
         service.SyncRan.Should().BeFalse();
     }
 
@@ -52,7 +52,7 @@ public class TokenConnectorServiceTests
         var result = await service.RunAsync();
 
         result.Success.Should().BeTrue();
-        service.Failed().Message.Should().Be("Authentication failed");
+        service.Failed().Reason.Should().Be(ConnectorSyncReason.SignInUnavailable);
         service.TokenSeen.Should().Be("token-1");
         provider.Acquired.Should().Be(1);
     }
@@ -122,7 +122,52 @@ public class TokenConnectorServiceTests
         reauthenticated.Should().BeFalse();
         service.Session.Token.Should().Be("old-token");
         provider.Acquired.Should().Be(2);
-        service.Failed().Message.Should().Be(provider.SignInFailureReason);
+        service.Failed().Reason.Should().Be(ConnectorSyncReason.SignInReconnectRequired);
+    }
+
+    [Fact]
+    public async Task Reauthenticate_AfterARefusedSignIn_DoesNotSendTheCredentialsAgain()
+    {
+        var provider = new ScriptedTokenProvider(
+            refuse: true, tokens: ["old-token", null, "never-asked-for"], ConnectorSyncReason.SignInCredentialsRefused);
+        var service = new ProbeService(provider);
+        await service.RunAsync();
+
+        (await service.Session!.ReauthenticateAsync()).Should().BeFalse();
+        (await service.Session!.ReauthenticateAsync()).Should().BeFalse();
+
+        provider.Acquired.Should().Be(2, "the run's next request meets the same refusal");
+        service.Failed().Reason.Should().Be(ConnectorSyncReason.SignInCredentialsRefused);
+    }
+
+    [Fact]
+    public async Task Reauthenticate_FromTwoRequestsAtOnce_SendsRefusedCredentialsOnce()
+    {
+        var answer = new TaskCompletionSource();
+        var provider = new ScriptedTokenProvider(
+            refuse: true, tokens: ["old-token", null, null], ConnectorSyncReason.SignInCredentialsRefused);
+        var service = new ProbeService(provider);
+        await service.RunAsync();
+        provider.Answers = answer.Task;
+
+        var both = Task.WhenAll(service.Session!.ReauthenticateAsync(), service.Session!.ReauthenticateAsync());
+        answer.SetResult();
+
+        (await both).Should().Equal(false, false);
+        provider.Acquired.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task Reauthenticate_AfterASignInTheSourceDidNotJudge_SignsInAgain()
+    {
+        var provider = new ScriptedTokenProvider(refuse: false, tokens: ["old-token", null, "new-token"]);
+        var service = new ProbeService(provider);
+        await service.RunAsync();
+
+        (await service.Session!.ReauthenticateAsync()).Should().BeFalse();
+        (await service.Session!.ReauthenticateAsync()).Should().BeTrue();
+
+        service.Session.Token.Should().Be("new-token");
     }
 
     [Fact]
@@ -152,7 +197,7 @@ public class TokenConnectorServiceTests
         var result = await service.RunScheduledAsync();
 
         result.Success.Should().BeTrue();
-        publisher.Verify(p => p.Glucose.GetLatestEntryTimestampAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()),
+        publisher.Verify(p => p.Glucose.GetLatestEntryTimestampAsync(It.IsAny<string>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()),
             Times.Never);
     }
 
@@ -160,7 +205,7 @@ public class TokenConnectorServiceTests
     {
         var publisher = new Mock<IConnectorPublisher>();
         publisher.SetupGet(p => p.IsAvailable).Returns(true);
-        var read = publisher.Setup(p => p.Glucose.GetLatestEntryTimestampAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()));
+        var read = publisher.Setup(p => p.Glucose.GetLatestEntryTimestampAsync(It.IsAny<string>(), It.IsAny<DateTime>(), It.IsAny<CancellationToken>()));
         if (fails)
             read.ThrowsAsync(new HttpRequestException("watermark store down"));
         else
@@ -176,6 +221,7 @@ public class TokenConnectorServiceTests
             NullLogger<ProbeService>.Instance,
             new RecordingRetryDelayStrategy(),
             provider,
+            TimeProvider.System,
             publisher)
     {
         private readonly TestConnectorConfig _config = new();
@@ -219,10 +265,11 @@ public class TokenConnectorServiceTests
     }
 
     /// <summary>Hands out <paramref name="tokens"/> in order, one per acquisition.</summary>
-    private sealed class ScriptedTokenProvider(bool refuse, string?[] tokens)
+    private sealed class ScriptedTokenProvider(
+        bool refuse, string?[] tokens, ConnectorSyncReason refusal = ConnectorSyncReason.SignInReconnectRequired)
         : AuthTokenProviderBase<TestConnectorConfig>(
             new HttpClient(),
-            new ConnectorTokenCache(),
+            new ConnectorTokenCache(TimeProvider.System),
             new ConnectorServerResolver<TestConnectorConfig>(null, null, null),
             ResolvedTenant.Accessor(),
             NullLogger<ScriptedTokenProvider>.Instance,
@@ -232,15 +279,18 @@ public class TokenConnectorServiceTests
 
         protected override string ConnectorName => "Scripted";
 
-        protected override Task<(string? Token, DateTime ExpiresAt, IReadOnlyDictionary<string, string>? Metadata)> AcquireTokenAsync(
+        /// <summary>When the source answers; at once unless a test holds it.</summary>
+        public Task Answers { get; set; } = Task.CompletedTask;
+
+        protected override async Task<(string? Token, DateTime ExpiresAt, IReadOnlyDictionary<string, string>? Metadata)> AcquireTokenAsync(
             TestConnectorConfig config, CancellationToken cancellationToken)
         {
             var token = tokens[Acquired++];
+            await Answers;
             if (token is null && refuse)
-                RecordSignInRefused();
+                RecordSignInRefused(refusal);
 
-            return Task.FromResult<(string?, DateTime, IReadOnlyDictionary<string, string>?)>(
-                (token, DateTime.UtcNow.AddHours(1), null));
+            return (token, DateTime.UtcNow.AddHours(1), null);
         }
 
     }

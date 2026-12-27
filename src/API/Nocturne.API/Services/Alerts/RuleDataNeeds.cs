@@ -38,8 +38,11 @@ public sealed record DataNeedsSet(
     bool NeedsSensorState,
     bool NeedsApsDetermination,
     bool NeedsTargetRange,
+    bool NeedsGlucoseSeries,
+    bool NeedsFluid,
     IReadOnlySet<(StateSpanCategory Category, string? State)> ReferencedStateSpans,
-    IReadOnlySet<Guid> ReferencedTrackerDefinitions)
+    IReadOnlySet<Guid> ReferencedTrackerDefinitions,
+    IReadOnlySet<Guid> ReferencedAlertRules)
 // Note: there is intentionally no `NeedsDoNotDisturb` here. DND state must be available for
 // every evaluation pass because engine-level suppression applies to every rule regardless of
 // whether the rule's condition tree references the `do_not_disturb` fact. Gating fetch on a
@@ -50,8 +53,9 @@ public sealed record DataNeedsSet(
     public static DataNeedsSet None { get; } =
         new(false, false, false, false, false, false, false,
             false, false, false, false, false, false, false, false,
-            false, false, false, false, false, false, false, false,
+            false, false, false, false, false, false, false, false, false, false,
             new HashSet<(StateSpanCategory, string?)>(),
+            new HashSet<Guid>(),
             new HashSet<Guid>());
 }
 
@@ -96,13 +100,12 @@ public static class RuleDataNeeds
         if (leaf.Kind is not { } kind) return;
         ApplyLeaf(kind, b);
 
-        // A limit from a fact reads that fact: a target as the bucket does, through the schedule at
-        // the tenant's local time, and the newest reading through the sensor's state.
+        // A limit from a fact reads that fact: a target as the bucket does, and the newest reading
+        // through the sensor's state.
         switch (leaf.LimitFact())
         {
             case AlertLimitFact.TargetLow or AlertLimitFact.TargetHigh:
                 b.TargetRange = true;
-                b.TenantTimeZone = true;
                 break;
             case AlertLimitFact.LatestGlucose:
                 b.SensorState = true;
@@ -114,6 +117,9 @@ public static class RuleDataNeeds
         {
             case AlertConditionType.StateSpanActive when leaf.EnumParam<StateSpanCategory>("category") is { } category:
                 b.StateSpans.Add((category, leaf.StringParam("state")));
+                break;
+            case AlertConditionType.AlertState when leaf.GuidParam("alert_id") is { } alertId:
+                b.AlertRuleIds.Add(alertId);
                 break;
             case AlertConditionType.TrackerAge when leaf.GuidParam("tracker_definition_id") is { } definitionId:
                 b.TrackerDefinitionIds.Add(definitionId);
@@ -133,14 +139,7 @@ public static class RuleDataNeeds
             case AlertConditionType.SensorAge: b.SensorAge = true; break;
             case AlertConditionType.AlertState: b.ActiveAlerts = true; break;
             case AlertConditionType.LoopStale: b.LastApsCycle = true; break;
-            case AlertConditionType.LoopEnactionStale:
-                b.LastApsEnacted = true;
-                // Co-fetch LastApsCycle so HasEverApsCycled is populated. The evaluator's
-                // cold-start guard reads HasEverApsCycled (there is no separate
-                // HasEverApsEnacted flag); without this co-fetch a tenant whose only
-                // enabled rule is LoopEnactionStale would never fire.
-                b.LastApsCycle = true;
-                break;
+            case AlertConditionType.LoopEnactionStale: b.LastApsEnacted = true; break;
             case AlertConditionType.PumpSuspended: b.PumpStatus = true; break;
             case AlertConditionType.PumpBattery: b.PumpStatus = true; break;
             case AlertConditionType.TempBasal: b.TempBasal = true; break;
@@ -148,17 +147,11 @@ public static class RuleDataNeeds
             case AlertConditionType.TransmitterBattery: b.TransmitterStatus = true; break;
             case AlertConditionType.OverrideActive: b.Override = true; break;
             case AlertConditionType.SensitivityRatio: b.SensitivityRatio = true; break;
-            case AlertConditionType.GlucoseBucket:
-                b.GlucoseBucket = true;
-                // Glucose-bucket resolution maps a UTC `at` into the tenant's local
-                // wall-clock to pick the right schedule entry, so the enricher must fetch
-                // the tenant timezone. Without this co-fetch the resolver silently falls
-                // back to UTC and picks the wrong target-range entry.
-                b.TenantTimeZone = true;
-                break;
+            case AlertConditionType.GlucoseBucket: b.GlucoseBucket = true; break;
             // Carb/bolus times are derived from the same treatment fetch; one flag covers both.
             case AlertConditionType.TimeSinceLastCarb: b.Treatments = true; break;
             case AlertConditionType.TimeSinceLastBolus: b.Treatments = true; break;
+            case AlertConditionType.TimeSinceLastFluid: b.Fluid = true; break;
             case AlertConditionType.DayOfWeek: b.TenantTimeZone = true; break;
             // TimeOfDay falls back to the tenant timezone when the rule's own Timezone is
             // null (the default the UI saves), so the enricher must populate it. Without
@@ -173,9 +166,14 @@ public static class RuleDataNeeds
             case AlertConditionType.CarbsRequired:
                 b.ApsDetermination = true;
                 break;
-            // DoNotDisturb deliberately not handled here — see DataNeedsSet docs above.
-            // SignalLoss, Staleness, Composite, Not, Sustained require no extra context: the base
-            // SensorContext carries what they read.
+            case AlertConditionType.GlucoseChange:
+            case AlertConditionType.GlucoseCount:
+            case AlertConditionType.GlucoseExtreme:
+                b.GlucoseSeries = true;
+                break;
+                // DoNotDisturb deliberately not handled here — see DataNeedsSet docs above.
+                // SignalLoss, Staleness, Composite, Not, Sustained require no extra context: the base
+                // SensorContext carries what they read.
         }
 
         // A judged glucose leaf is unknown while the sensor reports a state other than ok.
@@ -185,6 +183,9 @@ public static class RuleDataNeeds
             case AlertConditionType.RateOfChange:
             case AlertConditionType.Trend:
             case AlertConditionType.GlucoseBucket:
+            case AlertConditionType.GlucoseChange:
+            case AlertConditionType.GlucoseCount:
+            case AlertConditionType.GlucoseExtreme:
                 b.SensorState = true;
                 break;
         }
@@ -219,16 +220,20 @@ public static class RuleDataNeeds
         public bool SensorState;
         public bool ApsDetermination;
         public bool TargetRange;
+        public bool GlucoseSeries;
+        public bool Fluid;
         public readonly HashSet<(StateSpanCategory Category, string? State)> StateSpans = new();
         public readonly HashSet<Guid> TrackerDefinitionIds = new();
+        public readonly HashSet<Guid> AlertRuleIds = new();
 
         public DataNeedsSet Build() =>
             new(Iob, Cob, Predicted, Reservoir, SiteAge, SensorAge, ActiveAlerts,
                 LastApsCycle, LastApsEnacted, PumpStatus, TempBasal, UploaderStatus, TransmitterStatus, Override,
                 SensitivityRatio,
                 GlucoseBucket, Treatments, TenantTimeZone, SleepSession, PumpModes, SensorState, ApsDetermination,
-                TargetRange,
+                TargetRange, GlucoseSeries, Fluid,
                 StateSpans,
-                TrackerDefinitionIds);
+                TrackerDefinitionIds,
+                AlertRuleIds);
     }
 }

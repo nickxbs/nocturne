@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
+using Nocturne.Core.Constants;
 
 namespace Nocturne.Infrastructure.Data.Entities;
 
@@ -8,7 +9,7 @@ namespace Nocturne.Infrastructure.Data.Entities;
 /// Maps to Nocturne.Core.Models.SleepSession.
 /// </summary>
 [Table("sleep_sessions")]
-public class SleepSessionEntity : ITenantScoped, IAuditable, ISoftDeletable, IOriginalIdentified
+public class SleepSessionEntity : ITenantScoped, IAuditable, ISoftDeletable, IOriginalIdentified, IUpstreamFingerprinted, IWriteBackFingerprinted
 {
     /// <summary>
     /// The unique identifier of the tenant this record belongs to.
@@ -35,7 +36,7 @@ public class SleepSessionEntity : ITenantScoped, IAuditable, ISoftDeletable, IOr
     /// IANA timezone of the sleeper at the time of the session.
     /// </summary>
     [Column("timezone")]
-    [MaxLength(100)]
+    [MaxLength(ColumnLengths.SleepSession.Timezone)]
     public string? Timezone { get; set; }
 
     /// <summary>
@@ -162,21 +163,43 @@ public class SleepSessionEntity : ITenantScoped, IAuditable, ISoftDeletable, IOr
     /// Device that recorded the session (e.g. "Fitbit Sense 2").
     /// </summary>
     [Column("source_device")]
-    [MaxLength(200)]
+    [MaxLength(ColumnLengths.SleepSession.SourceDevice)]
     public string? SourceDevice { get; set; }
 
     /// <summary>
     /// Application that provided the data (e.g. "Fitbit iOS 4.12").
     /// </summary>
     [Column("source_app")]
-    [MaxLength(200)]
+    [MaxLength(ColumnLengths.SleepSession.SourceApp)]
     public string? SourceApp { get; set; }
+
+    /// <summary>
+    /// The connector that published the session, or null. <see cref="Source"/> is the platform that recorded it, half
+    /// of the session's key, and the same for every activity.
+    /// </summary>
+    [Column("data_source")]
+    [MaxLength(RecordColumnLengths.Provenance)]
+    public string? DataSource { get; set; }
+
+    /// <inheritdoc />
+    [AuditIgnored]
+    [Column("upstream_fingerprint")]
+    public string? UpstreamFingerprint { get; set; }
+
+    string? IUpstreamFingerprinted.UpstreamSource => DataSource;
+
+    string? IUpstreamFingerprinted.UpstreamKey => OriginalId;
+
+    /// <inheritdoc />
+    [AuditIgnored]
+    [Column("write_back_sent_fingerprint")]
+    public string? WriteBackSentFingerprint { get; set; }
 
     /// <summary>
     /// Original ID from the source system for deduplication.
     /// </summary>
     [Column("original_id")]
-    [MaxLength(255)]
+    [MaxLength(ColumnLengths.SleepSession.OriginalId)]
     public string? OriginalId { get; set; }
 
     /// <summary>

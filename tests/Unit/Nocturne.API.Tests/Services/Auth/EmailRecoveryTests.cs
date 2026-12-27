@@ -1,4 +1,3 @@
-using Nocturne.API.Tests.TestDoubles;
 using FluentAssertions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -7,21 +6,22 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
+using Nocturne.Infrastructure.Data;
 using Nocturne.API.Controllers.Authentication;
 using Nocturne.API.Extensions;
 using Nocturne.API.Multitenancy;
 using Nocturne.API.Services.Auth;
 using Nocturne.API.Services.Identity;
+using Nocturne.API.Tests.TestDoubles;
 using Nocturne.Core.Contracts.Auth;
 using Nocturne.Core.Contracts.Identity;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models.Configuration;
-using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Infrastructure.Data.Repositories;
 using Nocturne.Infrastructure.Data.Services;
 using Nocturne.Tests.Shared.Infrastructure;
-using Nocturne.Tests.Shared.Mocks;
+using Npgsql;
 using Xunit;
 
 namespace Nocturne.API.Tests.Services.Auth;
@@ -33,12 +33,6 @@ namespace Nocturne.API.Tests.Services.Auth;
 [Trait("Category", "Unit")]
 public class EmailRecoveryTests : IDisposable
 {
-    private sealed class SharedSqliteFactory(DbContextOptions<NocturneDbContext> options)
-        : IDbContextFactory<NocturneDbContext>
-    {
-        public NocturneDbContext CreateDbContext() => new(options);
-    }
-
     /// <summary>Records what it is asked to deliver, after an optional gate opens.</summary>
     internal sealed class RecordingDelivery : IAccountLinkDelivery
     {
@@ -81,10 +75,10 @@ public class EmailRecoveryTests : IDisposable
     public void Dispose() => _db.Dispose();
 
     private INocturneDbContextFactory Contexts(Guid tenantId) =>
-        new SharedSqliteFactory(_db.Options).AsNocturneFactory(tenantId);
+        _db.ContextFactory.AsNocturneFactory(tenantId);
 
     private AccountLinkService Links(Guid? tenantId = null) => new(
-        Contexts(tenantId ?? _tenantId), _loginCodes, new SubjectRepository(Contexts(tenantId ?? _tenantId), AccountLinkRoutes.Off), _delivery,
+        Contexts(tenantId ?? _tenantId), _loginCodes, new SubjectRepository(Contexts(tenantId ?? _tenantId), AccountLinkRoutes.Off, time: TimeProvider.System), _delivery,
         Options.Create(new BaseDomainOptions { BaseDomain = "nocturne.example" }), TimeProvider.System);
 
     private async Task<Guid> SeedMemberAsync(
@@ -376,14 +370,6 @@ public class EmailRecoveryTests : IDisposable
         }
     }
 
-    private sealed class SettableTenantAccessor : ITenantAccessor
-    {
-        public TenantContext? Context { get; private set; }
-        public Guid TenantId => Context?.TenantId ?? Guid.Empty;
-        public bool IsResolved => Context is not null;
-        public void SetTenant(TenantContext context) => Context = context;
-    }
-
     private CapturingRequests Requests()
     {
         var services = new ServiceCollection();
@@ -399,15 +385,15 @@ public class EmailRecoveryTests : IDisposable
         var controller = new PasskeyController(
             new Mock<IPasskeyService>().Object,
             new SignInCompletion(new Mock<ITotpService>().Object, new TenantMemberService(new TenantMembershipRepository(contexts, AccountLinkRoutes.Off), TimeProvider.System), new Mock<ISessionService>().Object, new Mock<ISubjectService>().Object, new Mock<IAuthAuditService>().Object),
+            PasskeyEnrolments.NotReached(),
             new Mock<ITrustedDeviceService>().Object,
             new Mock<IRecoveryCodeService>().Object,
-            new RecoverySession(contexts, _loginCodes, new TenantMemberService(new TenantMembershipRepository(contexts, AccountLinkRoutes.Off), TimeProvider.System), Options.Create(new OidcOptions()), NullLogger<RecoverySession>.Instance),
+            new RecoverySession(contexts, _loginCodes, new TenantMemberService(new TenantMembershipRepository(contexts, AccountLinkRoutes.Off), TimeProvider.System), Options.Create(new OidcOptions()), Mock.Of<IPendingIdentityLinkRepository>(), NullLogger<RecoverySession>.Instance),
             new Mock<ISubjectService>().Object,
             new Mock<IAuthAuditService>().Object,
-            MockTenantAccessor.Create(tenant).Object,
+            SettableTenantAccessor.Resolved(tenant),
             new Mock<ITenantService>().Object,
-            new TenantMemberService(new TenantMembershipRepository(contexts, AccountLinkRoutes.Off), TimeProvider.System),
-            new SubjectRepository(contexts, AccountLinkRoutes.Off),
+            new SubjectRepository(contexts, AccountLinkRoutes.Off, time: TimeProvider.System),
             new TenantRepository(contexts),
             new TenantMembershipRepository(contexts, AccountLinkRoutes.Off),
             contexts,
@@ -657,17 +643,18 @@ public class EmailRecoveryTests : IDisposable
         var code = await EmailedLinkAsync();
         var failing = new Mock<INocturneDbContextFactory>();
         failing.Setup(f => f.CreateAsync(It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new InvalidOperationException("database unavailable"));
+            .ThrowsAsync(new NpgsqlException("database unavailable"));
         var contexts = Contexts(_tenantId);
         var controller = new PasskeyController(
             new Mock<IPasskeyService>().Object,
             new SignInCompletion(new Mock<ITotpService>().Object, new TenantMemberService(new TenantMembershipRepository(contexts, AccountLinkRoutes.Off), TimeProvider.System), new Mock<ISessionService>().Object, new Mock<ISubjectService>().Object, new Mock<IAuthAuditService>().Object),
+            PasskeyEnrolments.NotReached(),
             new Mock<ITrustedDeviceService>().Object,
             new Mock<IRecoveryCodeService>().Object,
-            new RecoverySession(failing.Object, _loginCodes, Mock.Of<ITenantMemberService>(), Options.Create(new OidcOptions()), NullLogger<RecoverySession>.Instance),
+            new RecoverySession(failing.Object, _loginCodes, Mock.Of<ITenantMemberService>(), Options.Create(new OidcOptions()), Mock.Of<IPendingIdentityLinkRepository>(), NullLogger<RecoverySession>.Instance),
             new Mock<ISubjectService>().Object, new Mock<IAuthAuditService>().Object,
-            MockTenantAccessor.Create(_tenantId).Object, new Mock<ITenantService>().Object,
-            new TenantMemberService(new TenantMembershipRepository(contexts, AccountLinkRoutes.Off), TimeProvider.System), new SubjectRepository(contexts, AccountLinkRoutes.Off),
+            SettableTenantAccessor.Resolved(_tenantId), new Mock<ITenantService>().Object,
+            new SubjectRepository(contexts, AccountLinkRoutes.Off, time: TimeProvider.System),
             new TenantRepository(contexts), new TenantMembershipRepository(contexts, AccountLinkRoutes.Off), contexts,
             Options.Create(new OidcOptions()), NullLogger<PasskeyController>.Instance, TimeProvider.System)
         {
@@ -676,7 +663,7 @@ public class EmailRecoveryTests : IDisposable
 
         var redeeming = () => RedeemAsync(code, controller);
 
-        await redeeming.Should().ThrowAsync<InvalidOperationException>();
+        await redeeming.Should().ThrowAsync<NpgsqlException>();
         await using var check = _db.CreateContext(_tenantId);
         (await _loginCodes.FindLiveAsync(check, code, [LoginCodePurpose.EmailRecovery])).Should().NotBeNull();
         controller.HttpContext.Response.Headers.SetCookie.Should().BeEmpty();
@@ -691,12 +678,13 @@ public class EmailRecoveryTests : IDisposable
         var controller = new PasskeyController(
             new Mock<IPasskeyService>().Object,
             new SignInCompletion(new Mock<ITotpService>().Object, new TenantMemberService(new TenantMembershipRepository(contexts, AccountLinkRoutes.Off), TimeProvider.System), new Mock<ISessionService>().Object, new Mock<ISubjectService>().Object, new Mock<IAuthAuditService>().Object),
+            PasskeyEnrolments.NotReached(),
             new Mock<ITrustedDeviceService>().Object,
             recoveryCodes.Object,
-            new RecoverySession(contexts, _loginCodes, new TenantMemberService(new TenantMembershipRepository(contexts, AccountLinkRoutes.Off), TimeProvider.System), Options.Create(new OidcOptions()), NullLogger<RecoverySession>.Instance),
+            new RecoverySession(contexts, _loginCodes, new TenantMemberService(new TenantMembershipRepository(contexts, AccountLinkRoutes.Off), TimeProvider.System), Options.Create(new OidcOptions()), Mock.Of<IPendingIdentityLinkRepository>(), NullLogger<RecoverySession>.Instance),
             new Mock<ISubjectService>().Object, new Mock<IAuthAuditService>().Object,
-            MockTenantAccessor.Create(_tenantId).Object, new Mock<ITenantService>().Object,
-            new TenantMemberService(new TenantMembershipRepository(contexts, AccountLinkRoutes.Off), TimeProvider.System), new SubjectRepository(contexts, AccountLinkRoutes.Off),
+            SettableTenantAccessor.Resolved(_tenantId), new Mock<ITenantService>().Object,
+            new SubjectRepository(contexts, AccountLinkRoutes.Off, time: TimeProvider.System),
             new TenantRepository(contexts), new TenantMembershipRepository(contexts, AccountLinkRoutes.Off), contexts,
             Options.Create(new OidcOptions()), NullLogger<PasskeyController>.Instance, TimeProvider.System)
         {
@@ -706,7 +694,7 @@ public class EmailRecoveryTests : IDisposable
         var result = await RedeemAsync(await EmailedLinkAsync(), controller);
 
         result.Result.Should().BeOfType<OkObjectResult>();
-        recoveryCodes.Verify(r => r.InvalidateAllAsync(memberId), Times.Once);
+        recoveryCodes.Verify(r => r.InvalidateAllAsync(memberId, It.IsNotNull<DbUnitOfWork>()), Times.Once);
     }
 
     #endregion

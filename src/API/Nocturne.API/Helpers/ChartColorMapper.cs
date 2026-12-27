@@ -1,4 +1,5 @@
 using Nocturne.Core.Models;
+using Nocturne.Core.Models.V4;
 
 namespace Nocturne.API.Helpers;
 
@@ -9,18 +10,18 @@ namespace Nocturne.API.Helpers;
 public static class ChartColorMapper
 {
     public static ChartColor FromPumpMode(string state) =>
-        state switch
+        PumpModeLines.ModeOf(state) switch
         {
-            "Automatic" => ChartColor.PumpModeAutomatic,
-            "Limited" => ChartColor.PumpModeLimited,
-            "Manual" => ChartColor.PumpModeManual,
-            "Boost" => ChartColor.PumpModeBoost,
-            "EaseOff" => ChartColor.PumpModeEaseOff,
-            "Sleep" => ChartColor.PumpModeSleep,
-            "Exercise" => ChartColor.PumpModeExercise,
-            "Suspended" => ChartColor.PumpModeSuspended,
-            "Off" => ChartColor.PumpModeOff,
-            "Liberty" => ChartColor.PumpModeLiberty,
+            PumpModeState.Automatic => ChartColor.PumpModeAutomatic,
+            PumpModeState.Limited => ChartColor.PumpModeLimited,
+            PumpModeState.Manual => ChartColor.PumpModeManual,
+            PumpModeState.Boost => ChartColor.PumpModeBoost,
+            PumpModeState.EaseOff => ChartColor.PumpModeEaseOff,
+            PumpModeState.Sleep => ChartColor.PumpModeSleep,
+            PumpModeState.Exercise => ChartColor.PumpModeExercise,
+            PumpModeState.Suspended => ChartColor.PumpModeSuspended,
+            PumpModeState.Off => ChartColor.PumpModeOff,
+            PumpModeState.Liberty => ChartColor.PumpModeLiberty,
             _ => ChartColor.PumpModeManual,
         };
 
@@ -35,18 +36,13 @@ public static class ChartColorMapper
         };
 
     public static ChartColor FromDeviceEvent(DeviceEventType type) =>
-        type switch
+        type == DeviceEventType.SensorStop ? ChartColor.GlucoseLow
+        : DeviceRenewals.KindOf(type) switch
         {
-            DeviceEventType.SensorStart or DeviceEventType.SensorChange
-                or DeviceEventType.TransmitterSensorInsert =>
-                ChartColor.GlucoseInRange,
-            DeviceEventType.SensorStop => ChartColor.GlucoseLow,
-            DeviceEventType.SiteChange or DeviceEventType.PodChange
-                or DeviceEventType.PodActivated or DeviceEventType.CannulaChange =>
-                ChartColor.InsulinBolus,
-            DeviceEventType.InsulinChange or DeviceEventType.ReservoirChange =>
-                ChartColor.InsulinBasal,
-            DeviceEventType.PumpBatteryChange => ChartColor.Carbs,
+            LegacyConsumableKind.Sensor => ChartColor.GlucoseInRange,
+            LegacyConsumableKind.Site => ChartColor.InsulinBolus,
+            LegacyConsumableKind.Reservoir => ChartColor.InsulinBasal,
+            LegacyConsumableKind.PumpBattery => ChartColor.Carbs,
             _ => ChartColor.MutedForeground,
         };
 
@@ -75,22 +71,26 @@ public static class ChartColorMapper
         };
 
     public static ChartColor FromOverride(string state) =>
-        state switch
-        {
-            "Boost" => ChartColor.PumpModeBoost,
-            "Exercise" => ChartColor.PumpModeExercise,
-            "Sleep" => ChartColor.PumpModeSleep,
-            "EaseOff" => ChartColor.PumpModeEaseOff,
-            _ => ChartColor.Override,
-        };
+        EnumNames.TryParseDefined<PumpModeState>(state, out var mode)
+            ? mode switch
+            {
+                PumpModeState.Boost => ChartColor.PumpModeBoost,
+                PumpModeState.Exercise => ChartColor.PumpModeExercise,
+                PumpModeState.Sleep => ChartColor.PumpModeSleep,
+                PumpModeState.EaseOff => ChartColor.PumpModeEaseOff,
+                _ => ChartColor.Override,
+            }
+            : ChartColor.Override;
 
     public static ChartColor FillFromBasalOrigin(BasalDeliveryOrigin origin) =>
         origin switch
         {
             BasalDeliveryOrigin.Algorithm => ChartColor.InsulinTempBasal,
             BasalDeliveryOrigin.Manual => ChartColor.InsulinTempBasal,
+            BasalDeliveryOrigin.ExtendedBolus => ChartColor.InsulinExtendedBolus,
             BasalDeliveryOrigin.Suspended => ChartColor.PumpModeSuspended,
             BasalDeliveryOrigin.Inferred => ChartColor.InsulinBasal,
+            BasalDeliveryOrigin.Unknown => ChartColor.InsulinBasalUnknown,
             _ => ChartColor.InsulinBasal,
         };
 
@@ -99,8 +99,10 @@ public static class ChartColorMapper
         {
             BasalDeliveryOrigin.Algorithm => ChartColor.InsulinBolus,
             BasalDeliveryOrigin.Manual => ChartColor.InsulinBolus,
+            BasalDeliveryOrigin.ExtendedBolus => ChartColor.InsulinExtendedBolus,
             BasalDeliveryOrigin.Suspended => ChartColor.PumpModeSuspended,
             BasalDeliveryOrigin.Inferred => ChartColor.InsulinBasal,
+            BasalDeliveryOrigin.Unknown => ChartColor.InsulinBasalUnknown,
             _ => ChartColor.InsulinBasal,
         };
 }

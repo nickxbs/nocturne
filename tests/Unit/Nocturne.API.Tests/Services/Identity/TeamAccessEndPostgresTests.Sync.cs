@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Caching.Memory;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -42,7 +43,7 @@ public partial class TeamAccessEndPostgresTests
     private Task ReconcileAsync() =>
         DatabaseInitializationExtensions.ReconcileMembershipReasonsAsync(
             database.MigratorConnectionString, Now,
-            (unit, changes, ct) => TeamReasonWrites.ApplyAsync(unit, changes, new GrantRevocationService(NewSessions()), Now, ct),
+            (unit, changes, ct) => TeamReasonWrites.ApplyAsync(unit, changes, new GrantRevocationService(NewSessions(), new MemoryCache(new MemoryCacheOptions())), Now, ct),
             NullLogger.Instance, Ct);
 
     /// <summary>The sites where a sync of <paramref name="subject"/>'s memberships would change a team reason now.</summary>
@@ -63,12 +64,11 @@ public partial class TeamAccessEndPostgresTests
             new NewTenantRole(site.Tenant, "Night", $"night-{Guid.NewGuid():N}", null, [Scope.GlucoseRead, Scope.TreatmentsRead], IsSystem: false),
             Ct)).Id;
 
-    private static TeamAccessGrant Gives(Site site, IReadOnlyList<Guid> roles, bool teamManagesStaff = true, bool limit = false, DateTime? end = null) =>
-        new(site.Tenant, roles, limit, end, teamManagesStaff);
+    private static TeamAccessGrant Gives(Site site, IReadOnlyList<Guid> roles, string staffRule = TeamStaffRule.TeamDecides, bool limit = false, DateTime? end = null) =>
+        new(site.Tenant, roles, limit, end, staffRule);
 
     private async Task ApproveSiteRowsAsync(Site site) =>
-        await NpgsqlTestCommands.ExecuteAsync(database.MigratorConnectionString, $"""
-            SELECT set_config('app.current_tenant_id', '{site.Tenant}', false);
+        await NpgsqlTestCommands.ExecuteAsTenantAsync(database.MigratorConnectionString, site.Tenant, $"""
             UPDATE team_site_staff SET status = 'approved'
              WHERE team_tenant_access_id IN (SELECT id FROM team_tenant_access WHERE tenant_id = '{site.Tenant}');
             """);
@@ -83,7 +83,7 @@ public partial class TeamAccessEndPostgresTests
         var waits = await SiteAsync("join-waits");
         var team = await TeamAsync("Clinic");
         var access = await FollowAsync(team, decides);
-        var pending = await FollowAsync(team, waits, Gives(waits, [waits.ViewerRole], teamManagesStaff: false));
+        var pending = await FollowAsync(team, waits, Gives(waits, [waits.ViewerRole], staffRule: TeamStaffRule.OwnerApproves));
         var staff = await NewSubjectAsync("staff");
 
         (await JoinAsync(team, staff, new TeamStaffNarrowing(null, false, null))).Refusal.Should().BeNull();
@@ -103,20 +103,21 @@ public partial class TeamAccessEndPostgresTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Approving_gives_every_staff_member_the_team_approves_a_reason(bool teamManagesStaff)
+    [InlineData(TeamStaffRule.OwnerApproves)]
+    [InlineData(TeamStaffRule.TeamDecides)]
+    [InlineData(TeamStaffRule.TeamTrusted)]
+    public async Task Approving_gives_every_staff_member_the_team_approves_a_reason(string staffRule)
     {
-        var site = await SiteAsync($"approve-{teamManagesStaff}");
+        var site = await SiteAsync($"approve-{staffRule.Replace('_', '-')}");
         var team = await TeamAsync("Clinic");
         var first = await JoinStaffAsync(team);
         var second = await JoinStaffAsync(team);
 
-        var access = await FollowAsync(team, site, Gives(site, [site.ViewerRole], teamManagesStaff));
+        var access = await FollowAsync(team, site, Gives(site, [site.ViewerRole], staffRule));
 
         foreach (var staff in new[] { first, second })
         {
-            if (teamManagesStaff)
+            if (staffRule != TeamStaffRule.OwnerApproves)
                 await HoldsTeamReasonAsync(site, staff, access);
             else
                 (await Members(site.Tenant).FindMemberAsync(site.Tenant, staff, Ct)).Should().BeNull();
@@ -203,7 +204,7 @@ public partial class TeamAccessEndPostgresTests
     {
         var site = await SiteAsync("widen");
         var team = await TeamAsync("Clinic");
-        var access = await FollowAsync(team, site, Gives(site, [site.ViewerRole], teamManagesStaff: false));
+        var access = await FollowAsync(team, site, Gives(site, [site.ViewerRole], staffRule: TeamStaffRule.OwnerApproves));
         var staff = await NewSubjectAsync("staff");
         await JoinAsync(team, staff, new TeamStaffNarrowing(RoleSeeds.Viewer, false, null));
         await ApproveSiteRowsAsync(site);
@@ -231,8 +232,8 @@ public partial class TeamAccessEndPostgresTests
         (await ReasonAsync(site, staff, access))!.DirectPermissions.Should().Equal(Scope.GlucoseRead);
 
         var edited = await TeamReasonWrites.EditRoleAsync(
-            Contexts(site.Tenant, site.Owner), new GrantRevocationService(NewSessions()), site.Tenant, night,
-            new TenantRoleEdit("Night", "night", null, [Scope.GlucoseRead, Scope.TreatmentsRead, Scope.ReportsRead]), site.Owner, Now, Ct);
+            Contexts(site.Tenant, site.Owner), new GrantRevocationService(NewSessions(), new MemoryCache(new MemoryCacheOptions())), site.Tenant, night,
+            new TenantRoleEdit("Night", "night", null, [Scope.GlucoseRead, Scope.TreatmentsRead, Scope.ReportsRead]), OwnerEdits(site), Now, Ct);
 
         edited.Outcome.Should().Be(RoleChangeOutcome.Changed);
         (await ReasonAsync(site, staff, access)).Should().BeEquivalentTo(
@@ -251,8 +252,8 @@ public partial class TeamAccessEndPostgresTests
         var audited = await AuditCountAsync(site);
 
         await TeamReasonWrites.EditRoleAsync(
-            Contexts(site.Tenant, site.Owner), new GrantRevocationService(NewSessions()), site.Tenant, night,
-            new TenantRoleEdit("Night", "night", null, [Scope.GlucoseRead, Scope.TreatmentsRead, Scope.ReportsRead]), site.Owner, Now, Ct);
+            Contexts(site.Tenant, site.Owner), new GrantRevocationService(NewSessions(), new MemoryCache(new MemoryCacheOptions())), site.Tenant, night,
+            new TenantRoleEdit("Night", "night", null, [Scope.GlucoseRead, Scope.TreatmentsRead, Scope.ReportsRead]), OwnerEdits(site), Now, Ct);
 
         (await ReasonAsync(site, staff, access)).Should().BeEquivalentTo(new Held([night], null, false, null));
         (await AuditCountAsync(site)).Should().Be(audited + 1, "only the role's own change is recorded");
@@ -265,7 +266,7 @@ public partial class TeamAccessEndPostgresTests
     {
         var site = await SiteAsync("backfill");
         var team = await TeamAsync("Clinic");
-        var access = await FollowAsync(team, site, Gives(site, [site.ViewerRole], teamManagesStaff: false));
+        var access = await FollowAsync(team, site, Gives(site, [site.ViewerRole], staffRule: TeamStaffRule.OwnerApproves));
         var staff = await JoinStaffAsync(team);
         await ApproveSiteRowsAsync(site);
         (await Members(site.Tenant).FindMemberAsync(site.Tenant, staff, Ct)).Should().BeNull();
@@ -295,7 +296,7 @@ public partial class TeamAccessEndPostgresTests
                 () => Service(Guid.Empty, staff).JoinStaffAsync(token, staff, Ct),
                 () => Deletion(staff).DeleteAsync(staff, false, Ct));
 
-            (await new SubjectRepository(Contexts(Guid.Empty), AccountLinkRoutes.Off).GetAsync(staff, Ct)).Should().BeNull();
+            (await new SubjectRepository(Contexts(Guid.Empty), AccountLinkRoutes.Off, time: TimeProvider.System).GetAsync(staff, Ct)).Should().BeNull();
             (await ReadAsync($"SELECT count(*)::text FROM tenant_members WHERE subject_id = '{staff}'")).Should().Equal("0");
             (await ReadAsync($"SELECT count(*)::text FROM team_members WHERE subject_id = '{staff}'")).Should().Equal("0");
         }
@@ -329,13 +330,13 @@ public partial class TeamAccessEndPostgresTests
         {
             var site = await SiteAsync($"race-backfill-stop-{run}");
             var team = await TeamAsync("Clinic");
-            var access = await FollowAsync(team, site, Gives(site, [site.ViewerRole], teamManagesStaff: false));
+            var access = await FollowAsync(team, site, Gives(site, [site.ViewerRole], staffRule: TeamStaffRule.OwnerApproves));
             var staff = await JoinStaffAsync(team);
             await ApproveSiteRowsAsync(site);
 
             await BothAsync(
                 ReconcileAsync,
-                () => Service(site.Tenant, site.Owner).StopAsync(site.Tenant, team.Id, Ct));
+                () => Service(site.Tenant, site.Owner).StopAsync(site.Tenant, team.Id, site.Owner, Ct));
 
             (await AccessExistsAsync(access)).Should().BeFalse();
             (await Members(site.Tenant).FindMemberAsync(site.Tenant, staff, Ct)).Should().BeNull();

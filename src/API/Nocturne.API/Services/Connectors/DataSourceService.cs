@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
+using Nocturne.API.Services.ConnectorPublishing;
+using Nocturne.API.Services.Profiles;
 using Nocturne.API.Services.ProfileActivations;
 using Nocturne.Connectors.Core.Extensions;
 using Nocturne.Connectors.Core.Interfaces;
@@ -39,6 +41,8 @@ public class DataSourceService : IDataSourceService
     private readonly ISensorGlucoseRepository _sensorGlucose;
     private readonly IMeterGlucoseRepository _meterGlucose;
     private readonly ICalibrationRepository _calibrations;
+    private readonly ITherapySettingsRepository _therapySettings;
+    private readonly IRemoteControlRegistrationPurge _remoteControl;
     private readonly IAuditContext _auditContext;
     private readonly IConnectorConfigurationService _connectorConfiguration;
     private readonly ProfileActivationWriter _profileActivationWriter;
@@ -55,6 +59,8 @@ public class DataSourceService : IDataSourceService
         ISensorGlucoseRepository sensorGlucose,
         IMeterGlucoseRepository meterGlucose,
         ICalibrationRepository calibrations,
+        ITherapySettingsRepository therapySettings,
+        IRemoteControlRegistrationPurge remoteControl,
         IAuditContext auditContext,
         IConnectorConfigurationService connectorConfiguration,
         ProfileActivationWriter profileActivationWriter,
@@ -72,6 +78,8 @@ public class DataSourceService : IDataSourceService
         _sensorGlucose = sensorGlucose;
         _meterGlucose = meterGlucose;
         _calibrations = calibrations;
+        _therapySettings = therapySettings;
+        _remoteControl = remoteControl;
         _auditContext = auditContext;
         _connectorConfiguration = connectorConfiguration;
         _purgeGuards = purgeGuards;
@@ -84,7 +92,7 @@ public class DataSourceService : IDataSourceService
     /// <paramref name="Handle"/> is which handle the bucket's key names, or <see langword="null"/>
     /// when no contributing table could tell.
     /// </remarks>
-    private record TableStats(long Count, int CountLast24H, DateTime Latest, DateTime? Oldest, SourceHandle? Handle);
+    private record TableStats(long Count, int CountLast24H, DateTime? Latest, DateTime? Oldest, SourceHandle? Handle);
 
     private static void ApplyStatus(DataSourceInfo info, DateTimeOffset now, int activeMinutes, int staleMinutes)
     {
@@ -166,11 +174,18 @@ public class DataSourceService : IDataSourceService
     /// identifier the row carries. The bucket key is <c>DataSource ?? Device</c>, the same key the
     /// discovery merge resolves an entry under, and each bucket records which handle produced it
     /// (<see cref="SourceHandle"/>) so an entry surfaced from a bucket alone can say so — or records
-    /// that no contributing table could tell.
+    /// that no contributing table could tell. A state span holds a long device name cut
+    /// (<see cref="StateSpan.StoredSource"/>), so its bucket is keyed by the one of <paramref name="devices"/>
+    /// and the other tables' keys that is stored so, the shortest of several.
     /// </summary>
     private async Task<Dictionary<string, TableStats>> GetNonGlucoseStatsAsync(
-        DateTime windowStart, DateTime last24HoursDate, CancellationToken ct)
+        DateTime windowStart, DateTime last24HoursDate, IEnumerable<string> devices, CancellationToken ct)
     {
+        var buckets = await _sourceData.BucketsAsync(windowStart, last24HoursDate, ct);
+        var nameBySpanSource = devices
+            .Concat(buckets.Where(b => b.DataType != SourceDataTypes.StateSpans).Select(b => b.Key).OfType<string>())
+            .GroupBy(d => StateSpan.StoredSource(d), StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.MinBy(d => d.Length)!, StringComparer.Ordinal);
         var result = new Dictionary<string, TableStats>(StringComparer.OrdinalIgnoreCase);
 
         // A table that stores the two handles in separate columns can say which one the key came
@@ -190,7 +205,7 @@ public class DataSourceService : IDataSourceService
                 result[key] = new TableStats(
                     existing.Count + add.Count,
                     existing.CountLast24H + add.CountLast24H,
-                    add.Latest > existing.Latest ? add.Latest : existing.Latest,
+                    TimeBounds.Later(add.Latest, existing.Latest),
                     add.Oldest.HasValue && (!existing.Oldest.HasValue || add.Oldest.Value < existing.Oldest.Value)
                         ? add.Oldest : existing.Oldest,
                     CombineHandles(existing.Handle, add.Handle));
@@ -201,8 +216,8 @@ public class DataSourceService : IDataSourceService
             }
         }
 
-        foreach (var bucket in await _sourceData.BucketsAsync(windowStart, last24HoursDate, ct))
-            Merge(bucket.Key, new TableStats(
+        foreach (var bucket in buckets)
+            Merge(KeyOf(bucket), new TableStats(
                 bucket.Count, bucket.CountLast24Hours, bucket.Latest, bucket.Oldest, bucket.Handle));
 
         foreach (var purge in _dataPurges)
@@ -215,6 +230,11 @@ public class DataSourceService : IDataSourceService
         }
 
         return result;
+
+        string? KeyOf(SourceBucket bucket) =>
+            bucket is { DataType: SourceDataTypes.StateSpans, Key: { } source }
+                ? nameBySpanSource.GetValueOrDefault(source, source)
+                : bucket.Key;
     }
 
     /// <inheritdoc />
@@ -243,7 +263,10 @@ public class DataSourceService : IDataSourceService
             .ToList();
 
         // Batch-aggregate non-glucose tables
-        var nonGlucoseStats = await GetNonGlucoseStatsAsync(windowStart, last24HoursDate, cancellationToken);
+        var nonGlucoseStats = await GetNonGlucoseStatsAsync(
+            windowStart, last24HoursDate,
+            [.. entryDevices.Select(d => d.Device), .. deviceStatusDevices.Select(d => d.Device)],
+            cancellationToken);
 
         // Load user threshold overrides and connector configs for LastSuccessfulSync
         var connectorConfigs = await _configurations.ListAsync(cancellationToken);
@@ -270,8 +293,7 @@ public class DataSourceService : IDataSourceService
             info.TotalEntries += stats.Count;
             info.EntriesLast24Hours += stats.CountLast24H;
 
-            var latest = new DateTimeOffset(stats.Latest, TimeSpan.Zero);
-            if (latest > info.LastSeen)
+            if (stats.Latest is { } last && new DateTimeOffset(last, TimeSpan.Zero) is var latest && latest > info.LastSeen)
                 info.LastSeen = latest;
 
             if (stats.Oldest.HasValue)
@@ -359,7 +381,7 @@ public class DataSourceService : IDataSourceService
             if (processedNonGlucoseKeys.Contains(key)) continue;
 
             var info = CreateDataSourceInfo(key, key, stats.Handle ?? SourceHandle.Unknown);
-            info.LastSeen = new DateTimeOffset(stats.Latest, TimeSpan.Zero);
+            info.LastSeen = stats.Latest is { } last ? new DateTimeOffset(last, TimeSpan.Zero) : null;
             info.FirstSeen = stats.Oldest.HasValue ? new DateTimeOffset(stats.Oldest.Value, TimeSpan.Zero) : info.LastSeen;
             info.TotalEntries = stats.Count;
             info.EntriesLast24Hours = stats.CountLast24H;
@@ -379,7 +401,7 @@ public class DataSourceService : IDataSourceService
     )
     {
         var sources = await GetActiveDataSourcesAsync(cancellationToken);
-        return sources.FirstOrDefault(s => s.DeviceId == deviceId || s.Id == deviceId);
+        return sources.FirstOrDefault(s => s.DeviceId == ColumnText.DeviceOrApp(deviceId) || s.Id == deviceId);
     }
 
     /// <inheritdoc />
@@ -418,7 +440,8 @@ public class DataSourceService : IDataSourceService
     }
 
     /// <inheritdoc />
-    public ConnectorCapabilities? GetConnectorCapabilities(string connectorId)
+    public async Task<ConnectorCapabilities?> GetConnectorCapabilitiesAsync(
+        string connectorId, bool readsConfiguration, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(connectorId))
         {
@@ -439,107 +462,60 @@ public class DataSourceService : IDataSourceService
                 .ToList()
                 ?? new List<string>(),
             SupportsHistoricalSync = registration.SupportsHistoricalSync,
-            MaxHistoricalDays = registration.MaxHistoricalDays > 0
-                ? registration.MaxHistoricalDays
-                : null,
-            SupportsManualSync = registration.SupportsManualSync
+            HistoryReach = (readsConfiguration
+                    ? await _connectorConfiguration.GetHistoryReachAsync(connectorId, cancellationToken)
+                    : null)
+                ?? registration.HistoryReach,
+            SupportsManualSync = registration.SupportsManualSync,
+            NoProfileCame = readsConfiguration
+                && await _connectorConfiguration.NoProfileCameAsync(connectorId, cancellationToken)
+                && !(await _therapySettings.GetAsync(null, null, null, null, limit: 1, ct: cancellationToken)).Any()
         };
     }
 
     /// <inheritdoc />
-    public List<UploaderApp> GetUploaderApps()
+    public List<UploaderApp> GetUploaderApps() => UploaderApps();
+
+    /// <summary>The uploader setup list, each app named by its <see cref="DataSourceNames.Brands"/> entry.</summary>
+    internal static List<UploaderApp> UploaderApps() =>
+    [
+        Uploader(DataSources.XDrip, UploaderPlatform.Android, UploaderCategory.Cgm, "xdrip",
+            "https://github.com/NightscoutFoundation/xDrip"),
+        Uploader(DataSources.Spike, UploaderPlatform.iOS, UploaderCategory.Cgm, "spike", "https://spike-app.com"),
+        Uploader(DataSources.Loop, UploaderPlatform.iOS, UploaderCategory.AidSystem, "loop",
+            "https://loopkit.github.io/loopdocs/"),
+        Uploader(DataSources.AndroidAps, UploaderPlatform.Android, UploaderCategory.AidSystem, "aaps",
+            "https://wiki.aaps.app"),
+        Uploader(DataSources.Trio, UploaderPlatform.iOS, UploaderCategory.AidSystem, "trio", "https://triodocs.org"),
+        Uploader(DataSources.IAps, UploaderPlatform.iOS, UploaderCategory.AidSystem, "iaps",
+            "https://iaps.readthedocs.io"),
+        Uploader(DataSources.Rockit, UploaderPlatform.Mobile, UploaderCategory.AidSystem, "device"),
+        Uploader(DataSources.NightscoutUploader, UploaderPlatform.Android, UploaderCategory.Uploader, "nightscout",
+            "https://github.com/nightscout/android-uploader"),
+        Uploader(DataSources.XDrip4iOS, UploaderPlatform.iOS, UploaderCategory.Cgm, "xdrip4ios",
+            "https://github.com/JohanDegraworksve/xdripswift"),
+        Uploader(DataSources.Juggluco, UploaderPlatform.Android, UploaderCategory.Cgm, "juggluco",
+            "https://juggluco.nl"),
+        Uploader(DataSources.GlucoTracker, UploaderPlatform.Android, UploaderCategory.Cgm, "glucotracker",
+            "https://glucotracker.app"),
+        Uploader(DataSources.Prelude, UploaderPlatform.Android, UploaderCategory.Uploader, "prelude"),
+    ];
+
+    private static UploaderApp Uploader(
+        string id,
+        UploaderPlatform platform,
+        UploaderCategory category,
+        string icon,
+        string? url = null
+    ) => new()
     {
-        return new List<UploaderApp>
-        {
-            new()
-            {
-                Id = "xdrip",
-                Platform = UploaderPlatform.Android,
-                Category = UploaderCategory.Cgm,
-                Icon = "xdrip",
-                Url = "https://github.com/NightscoutFoundation/xDrip",
-            },
-            new()
-            {
-                Id = "spike",
-                Platform = UploaderPlatform.iOS,
-                Category = UploaderCategory.Cgm,
-                Icon = "spike",
-                Url = "https://spike-app.com",
-            },
-            new()
-            {
-                Id = "loop",
-                Platform = UploaderPlatform.iOS,
-                Category = UploaderCategory.AidSystem,
-                Icon = "loop",
-                Url = "https://loopkit.github.io/loopdocs/",
-            },
-            new()
-            {
-                Id = "aaps",
-                Platform = UploaderPlatform.Android,
-                Category = UploaderCategory.AidSystem,
-                Icon = "aaps",
-                Url = "https://wiki.aaps.app",
-            },
-            new()
-            {
-                Id = "trio",
-                Platform = UploaderPlatform.iOS,
-                Category = UploaderCategory.AidSystem,
-                Icon = "trio",
-                Url = "https://triodocs.org",
-            },
-            new()
-            {
-                Id = "iaps",
-                Platform = UploaderPlatform.iOS,
-                Category = UploaderCategory.AidSystem,
-                Icon = "iaps",
-                Url = "https://iaps.readthedocs.io",
-            },
-            new()
-            {
-                Id = "nightscout-uploader",
-                Platform = UploaderPlatform.Android,
-                Category = UploaderCategory.Uploader,
-                Icon = "nightscout",
-                Url = "https://github.com/nightscout/android-uploader",
-            },
-            new()
-            {
-                Id = "xdrip4ios",
-                Platform = UploaderPlatform.iOS,
-                Category = UploaderCategory.Cgm,
-                Icon = "xdrip4ios",
-                Url = "https://github.com/JohanDegraworksve/xdripswift",
-            },
-            new()
-            {
-                Id = "juggluco",
-                Platform = UploaderPlatform.Android,
-                Category = UploaderCategory.Cgm,
-                Icon = "juggluco",
-                Url = "https://juggluco.nl",
-            },
-            new()
-            {
-                Id = "glucotracker",
-                Platform = UploaderPlatform.Android,
-                Category = UploaderCategory.Cgm,
-                Icon = "glucotracker",
-                Url = "https://glucotracker.app",
-            },
-            new()
-            {
-                Id = "prelude",
-                Platform = UploaderPlatform.Android,
-                Category = UploaderCategory.Uploader,
-                Icon = "prelude",
-            },
-        };
-    }
+        Id = id,
+        Name = DataSourceNames.Brands.GetValueOrDefault(id, string.Empty),
+        Platform = platform,
+        Category = category,
+        Icon = icon,
+        Url = url,
+    };
 
     /// <inheritdoc />
     public async Task<ServicesOverview> GetServicesOverviewAsync(
@@ -568,8 +544,84 @@ public class DataSourceService : IDataSourceService
     }
 
     /// <summary>
-    /// Create a DataSourceInfo from a device identifier
+    /// A data source recognized by its device string. <see cref="SourceId"/> is the id whose catalogue
+    /// entry (<see cref="ConnectorMetadataService.GetDataSourceLabels"/>) names it, so the source reads
+    /// the same here as wherever the web names that id.
     /// </summary>
+    internal sealed record RecognizedSource(
+        string SourceId,
+        string SourceType,
+        string Category,
+        string Icon,
+        Func<string, string?, bool> Matches,
+        Func<string, string> Describe);
+
+    private static readonly RecognizedSource AndroidApsSource = new(
+        DataSources.AndroidAps, "aaps", "aid-system", "aaps",
+        (device, _) => device.Contains("aaps") || device.Contains("androidaps"),
+        _ => "AndroidAPS AID System");
+
+    /// <summary>The sources a device string names, the first match winning.</summary>
+    internal static readonly IReadOnlyList<RecognizedSource> RecognizedSources =
+    [
+        new(DataSources.XDrip4iOS, "xdrip4ios", "cgm", "xdrip4ios",
+            (device, _) => device.Contains("xdrip4ios") || device.Contains("xdripswift"),
+            id => ExtractDeviceDescription(id, "xDrip4iOS on")),
+        new(DataSources.XDrip, "xdrip", "cgm", "xdrip",
+            (device, _) => device.Contains("xdrip"),
+            id => ExtractDeviceDescription(id, "xDrip+ on")),
+        new(DataSources.Juggluco, "juggluco", "cgm", "juggluco",
+            (device, _) => device.Contains("juggluco"),
+            id => ExtractDeviceDescription(id, "Juggluco on")),
+        new(DataSources.GlucoTracker, "glucotracker", "cgm", "glucotracker",
+            (device, _) => device.Contains("glucotracker"),
+            id => ExtractDeviceDescription(id, "GlucoTracker on")),
+        new(DataSources.Spike, "spike", "cgm", "spike",
+            (device, _) => device.Contains("spike"),
+            id => ExtractDeviceDescription(id, "Spike")),
+        new(DataSources.Loop, "loop", "aid-system", "loop",
+            (device, _) => device.Contains("loop") && !device.Contains("openaps"),
+            _ => "Loop iOS AID System"),
+        AndroidApsSource,
+        new(DataSources.OpenAps, "openaps", "aid-system", "openaps",
+            (device, _) => device.Contains("openaps") || device.Contains("oref"),
+            _ => "OpenAPS AID System"),
+        new(DataSources.Trio, "trio", "aid-system", "trio",
+            (device, _) => device.Contains("trio"),
+            _ => "Trio iOS AID System"),
+        new(DataSources.IAps, "iaps", "aid-system", "iaps",
+            (device, _) => device.Contains("iaps"),
+            _ => "iAPS iOS AID System"),
+        new(DataSources.Rockit, "rockit", "aid-system", "device",
+            (device, _) => device.Contains("rockit"),
+            _ => "Rockit AID System"),
+        new(DataSources.DexcomConnector, "dexcom", "cgm", "dexcom",
+            (device, _) => device.Contains("dexcom"),
+            id => ExtractDeviceDescription(id, "Dexcom CGM")),
+        new(DataSources.LibreConnector, "libre", "cgm", "libre",
+            (device, _) => device.Contains("libre") || device.Contains("freestyle"),
+            _ => "FreeStyle Libre CGM"),
+        new(DataSources.CareLinkConnector, "medtronic", "pump", "medtronic",
+            (device, dataSource) =>
+                (device.Contains("medtronic") || device.Contains("minimed") || device.Contains("carelink"))
+                && ConnectorMetadataService.GetByDataSourceId(dataSource) != null,
+            _ => "Medtronic Pump/CGM"),
+        new(DataSources.Omnipod, "omnipod", "pump", "omnipod",
+            (device, _) => device.Contains("omnipod"),
+            _ => "Omnipod Pump"),
+        new(DataSources.TConnectSyncConnector, "tandem", "pump", "tandem",
+            (device, _) => device.Contains("tandem") || device.Contains("t:slim"),
+            _ => "Tandem Pump"),
+    ];
+
+    /// <summary>
+    /// The brand of <paramref name="sourceId"/>: its connector's registered display name, else its app's
+    /// <see cref="DataSourceNames.Brands"/> entry.
+    /// </summary>
+    internal static string? BrandOf(string sourceId) =>
+        ConnectorMetadataService.GetByDataSourceId(sourceId)?.DisplayName
+        ?? DataSourceNames.Brands.GetValueOrDefault(sourceId);
+
     internal static DataSourceInfo CreateDataSourceInfo(string deviceId, string? dataSource, SourceHandle handle)
     {
         var info = new DataSourceInfo
@@ -580,159 +632,53 @@ public class DataSourceService : IDataSourceService
             TotalEntriesWindowDays = DiscoveryWindowDays,
         };
 
-        // Parse device identifier to determine type
         var lowerDevice = deviceId.ToLowerInvariant();
 
-        // Detect source type and category
-        if (lowerDevice.Contains("xdrip4ios") || lowerDevice.Contains("xdripswift"))
+        if (RecognizedSources.FirstOrDefault(s => s.Matches(lowerDevice, dataSource)) is { } recognized)
         {
-            info.Name = "xDrip4iOS";
-            info.SourceType = "xdrip4ios";
-            info.Category = "cgm";
-            info.Icon = "xdrip4ios";
-            info.Description = ExtractDeviceDescription(deviceId, "xDrip4iOS on");
+            Describe(info, recognized);
         }
-        else if (lowerDevice.Contains("xdrip"))
-        {
-            info.Name = "xDrip+";
-            info.SourceType = "xdrip";
-            info.Category = "cgm";
-            info.Icon = "xdrip";
-            info.Description = ExtractDeviceDescription(deviceId, "xDrip+ on");
-        }
-        else if (lowerDevice.Contains("juggluco"))
-        {
-            info.Name = "Juggluco";
-            info.SourceType = "juggluco";
-            info.Category = "cgm";
-            info.Icon = "juggluco";
-            info.Description = ExtractDeviceDescription(deviceId, "Juggluco on");
-        }
-        else if (lowerDevice.Contains("glucotracker"))
-        {
-            info.Name = "GlucoTracker";
-            info.SourceType = "glucotracker";
-            info.Category = "cgm";
-            info.Icon = "glucotracker";
-            info.Description = ExtractDeviceDescription(deviceId, "GlucoTracker on");
-        }
-        else if (lowerDevice.Contains("spike"))
-        {
-            info.Name = "Spike";
-            info.SourceType = "spike";
-            info.Category = "cgm";
-            info.Icon = "spike";
-            info.Description = ExtractDeviceDescription(deviceId, "Spike");
-        }
-        else if (lowerDevice.Contains("loop") && !lowerDevice.Contains("openaps"))
-        {
-            info.Name = "Loop";
-            info.SourceType = "loop";
-            info.Category = "aid-system";
-            info.Icon = "loop";
-            info.Description = "Loop iOS AID System";
-        }
-        else if (lowerDevice.Contains("aaps") || lowerDevice.Contains("androidaps"))
-        {
-            DescribeAsAndroidAps(info);
-        }
-        else if (lowerDevice.Contains("openaps") || lowerDevice.Contains("oref"))
-        {
-            info.Name = "OpenAPS";
-            info.SourceType = "openaps";
-            info.Category = "aid-system";
-            info.Icon = "openaps";
-            info.Description = "OpenAPS AID System";
-        }
-        else if (lowerDevice.Contains("trio"))
-        {
-            info.Name = "Trio";
-            info.SourceType = "trio";
-            info.Category = "aid-system";
-            info.Icon = "trio";
-            info.Description = "Trio iOS AID System";
-        }
-        else if (lowerDevice.Contains("iaps"))
-        {
-            info.Name = "iAPS";
-            info.SourceType = "iaps";
-            info.Category = "aid-system";
-            info.Icon = "iaps";
-            info.Description = "iAPS iOS AID System";
-        }
-        else if (lowerDevice.Contains("dexcom"))
-        {
-            info.Name = "Dexcom";
-            info.SourceType = "dexcom";
-            info.Category = "cgm";
-            info.Icon = "dexcom";
-            info.Description = ExtractDeviceDescription(deviceId, "Dexcom CGM");
-        }
-        else if (lowerDevice.Contains("libre") || lowerDevice.Contains("freestyle"))
-        {
-            info.Name = "FreeStyle Libre";
-            info.SourceType = "libre";
-            info.Category = "cgm";
-            info.Icon = "libre";
-            info.Description = "FreeStyle Libre CGM";
-        }
-        else if (
-            (lowerDevice.Contains("medtronic")
-                || lowerDevice.Contains("minimed")
-                || lowerDevice.Contains("carelink"))
-            && ConnectorMetadataService.GetByDataSourceId(dataSource) != null
-        )
-        {
-            info.Name = "Medtronic";
-            info.SourceType = "medtronic";
-            info.Category = "pump";
-            info.Icon = "medtronic";
-            info.Description = "Medtronic Pump/CGM";
-        }
-        else if (lowerDevice.Contains("omnipod"))
-        {
-            info.Name = "Omnipod";
-            info.SourceType = "omnipod";
-            info.Category = "pump";
-            info.Icon = "omnipod";
-            info.Description = "Omnipod Pump";
-        }
-        else if (lowerDevice.Contains("tandem") || lowerDevice.Contains("t:slim"))
-        {
-            info.Name = "Tandem";
-            info.SourceType = "tandem";
-            info.Category = "pump";
-            info.Icon = "tandem";
-            info.Description = "Tandem Pump";
-        }
-        // Check if this is data from a connector using centralized metadata
         else if (ConnectorMetadataService.GetByDataSourceId(dataSource) is { } connectorInfo)
         {
-            info.Name = connectorInfo.ConnectorName;
+            info.Name = connectorInfo.DisplayName;
             info.SourceType = connectorInfo.DataSourceId;
             info.Category = "connector";
             info.Icon = connectorInfo.Icon;
             info.Description = connectorInfo.Description;
         }
-        else if (dataSource == DataSources.DemoService)
-        {
-            info.Name = "Demo Data";
-            info.SourceType = "demo";
-            info.Category = "demo";
-            info.Icon = "demo";
-            info.Description = "Simulated demo data";
-        }
         else
         {
-            // Unknown device - use the raw identifier
             info.Name = CleanDeviceName(deviceId);
             info.SourceType = "unknown";
             info.Category = "unknown";
             info.Icon = "device";
             info.Description = deviceId;
+
+            if (dataSource is not null && DataSourceNames.Kinds.TryGetValue(dataSource, out var kind))
+            {
+                info.Kind = kind;
+                if (kind == DataSourceKind.Demo)
+                {
+                    info.SourceType = "demo";
+                    info.Category = "demo";
+                    info.Icon = "demo";
+                    info.Description = "Simulated demo data";
+                }
+            }
         }
 
         return info;
+    }
+
+    private static void Describe(DataSourceInfo info, RecognizedSource source)
+    {
+        info.Name = BrandOf(source.SourceId)
+            ?? throw new InvalidOperationException($"No catalogue entry names {source.SourceId}");
+        info.Kind = null;
+        info.SourceType = source.SourceType;
+        info.Category = source.Category;
+        info.Icon = source.Icon;
+        info.Description = source.Describe(info.DeviceId);
     }
 
     /// <summary>
@@ -743,15 +689,20 @@ public class DataSourceService : IDataSourceService
     internal static bool IsAndroidAps(string? aidAlgorithm) =>
         aidAlgorithm == nameof(Core.Models.V4.AidAlgorithm.AndroidAps);
 
-    internal static void DescribeAsAndroidAps(DataSourceInfo info)
+    /// <summary>
+    /// What a stream of records sharing <paramref name="dataSource"/> and <paramref name="device"/> is, as the
+    /// connections list names it: AndroidAPS when <paramref name="androidApsDevices"/> holds the device
+    /// (<see cref="IsAndroidAps"/>).
+    /// </summary>
+    internal static DataSourceInfo DescribeStream(string? dataSource, string? device, IReadOnlySet<string> androidApsDevices)
     {
-        info.Name = "AndroidAPS";
-        info.SourceType = "aaps";
-        info.Category = "aid-system";
-        info.Icon = "aaps";
-        info.Description = "AndroidAPS AID System";
+        var described = CreateDataSourceInfo(device ?? dataSource ?? string.Empty, dataSource, SourceHandle.Unknown);
+        if (device is not null && androidApsDevices.Contains(device))
+            DescribeAsAndroidAps(described);
+        return described;
     }
 
+    internal static void DescribeAsAndroidAps(DataSourceInfo info) => Describe(info, AndroidApsSource);
 
     /// <inheritdoc />
     public async Task<bool> ConnectorHoldsDataAsync(string connectorId, CancellationToken cancellationToken = default)
@@ -770,6 +721,30 @@ public class DataSourceService : IDataSourceService
         }
 
         return false;
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlySet<string>> ConnectorsWithRecordsSinceAsync(
+        DateTime since, CancellationToken cancellationToken = default)
+    {
+        var sources = await _sourceData.SourcesSinceAsync(since, cancellationToken);
+        var connectors = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var connector in ConnectorMetadataService.GetAll())
+        {
+            if (sources.Contains(connector.DataSourceId))
+            {
+                connectors.Add(connector.DataSourceId);
+                continue;
+            }
+
+            foreach (var purge in PurgesOf(connector))
+            {
+                if ((await purge.DescribeAsync(since, since, cancellationToken)).Any(stats => stats.Count > 0))
+                    connectors.Add(connector.DataSourceId);
+            }
+        }
+
+        return connectors;
     }
 
     /// <inheritdoc />
@@ -830,7 +805,7 @@ public class DataSourceService : IDataSourceService
 
             return await PurgeConnectorDataAsync(metadata, connectorId, allowReimport, cancellationToken);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ConnectorStoreFailure.IsRawOrTranslated(ex))
         {
             _logger.LogError(ex, "Error deleting data for connector: {ConnectorId}", connectorId);
             return DataSourceDeleteResult.Failed(
@@ -919,8 +894,13 @@ public class DataSourceService : IDataSourceService
         CancellationToken cancellationToken
     )
     {
+        var stamps = (await _configurations.GetResumeStateAsync(metadata.ConnectorName, cancellationToken))
+            .Where(stamp => stamp.Key is ConnectorReimport.FromStamp or ConnectorReimport.KeptOutFromStamp)
+            .ToDictionary(stamp => stamp.Key, stamp => (DateTime?)stamp.Value);
         await _configurations.ClearStateAsync(
             metadata.ConnectorName, PurgeClears(metadata, allowReimport), cancellationToken);
+        if (stamps.Count > 0)
+            await _configurations.SetResumeStateAsync(metadata.ConnectorName, stamps, cancellationToken);
 
         var deletedCounts = await DeleteAllAsync(RecordSelector.ForSource(metadata.DataSourceId), allowReimport, cancellationToken);
         foreach (var purge in PurgesOf(metadata))
@@ -941,7 +921,9 @@ public class DataSourceService : IDataSourceService
     /// <summary>
     /// Deletes every data type <paramref name="selector"/> names: glucose through its V4 repositories,
     /// everything else through <see cref="ISourceOwnedDataPurge"/>, whose remarks give the path each
-    /// table takes. Returns the per-type deleted counts (non-zero only).
+    /// table takes, and the source's remote-control registration, which is not a record and is not
+    /// counted (its delete is announced as a change of the profile it was served on). Returns the per-type
+    /// deleted counts (non-zero only).
     /// </summary>
     /// <remarks>
     /// With <paramref name="allowReimport"/>, every user tombstone the selector names is released after
@@ -969,6 +951,7 @@ public class DataSourceService : IDataSourceService
         var purged = await _sourcePurge.SoftDeleteAsync(selector, cancellationToken);
         foreach (var (type, deleted) in purged.DeletedCounts)
             Add(type, deleted);
+        await _remoteControl.PurgeAsync(selector, cancellationToken);
         await _profileActivationWriter.AfterBulkRemovalAsync(cancellationToken);
 
         if (allowReimport)
@@ -979,10 +962,11 @@ public class DataSourceService : IDataSourceService
 
     /// <summary>
     /// The source <paramref name="key"/> names under either origin handle, however long ago it last
-    /// wrote: the connections list drops a source after the discovery window but keeps its records.
+    /// wrote: the connections list drops a source after the discovery window but keeps its records. A
+    /// source whose only data is its remote-control registration is found too, so it can be deleted.
     /// </summary>
     private async Task<DataSourceInfo?> FindStoredSourceAsync(string key, CancellationToken ct) =>
-        (await _sourceData.CountsBySourceAsync(key, ct)).Count > 0
+        await _sourceData.HoldsRowsAsync(key, ct) || await _remoteControl.HoldsAsync(key, ct)
             ? CreateDataSourceInfo(key, key, SourceHandle.Unknown)
             : null;
 
@@ -1022,7 +1006,7 @@ public class DataSourceService : IDataSourceService
 
             var sources = await GetActiveDataSourcesAsync(cancellationToken);
             var source = sources.FirstOrDefault(s =>
-                s.Id == dataSourceId || s.DeviceId == dataSourceId
+                s.Id == dataSourceId || s.DeviceId == ColumnText.DeviceOrApp(dataSourceId)
             );
 
             source ??= await FindStoredSourceAsync(dataSourceId, cancellationToken);
@@ -1057,7 +1041,7 @@ public class DataSourceService : IDataSourceService
                 DeletedCounts = deletedCounts,
             };
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ConnectorStoreFailure.IsRawOrTranslated(ex))
         {
             _logger.LogError(
                 ex,
@@ -1123,7 +1107,7 @@ public class DataSourceService : IDataSourceService
                 DeletedCounts = deletedCounts,
             };
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ConnectorStoreFailure.IsRawOrTranslated(ex))
         {
             _logger.LogError(ex, "Error deleting demo data");
             return DataSourceDeleteResult.Failed(
@@ -1138,13 +1122,54 @@ public class DataSourceService : IDataSourceService
         _demoPurge.HoldsDataAsync(cancellationToken);
 
     /// <inheritdoc />
+    /// <remarks>The connectors page asks for every connector there is, and a tenant has rows from a few of them.</remarks>
+    public async Task<IReadOnlyDictionary<string, DataSourceStats>> GetDataSourceStatsAsync(
+        IReadOnlyCollection<string> dataSources,
+        CancellationToken cancellationToken = default
+    )
+    {
+        var withRows = await _sourceData.SourcesWithStatsAsync(dataSources, cancellationToken);
+        var stats = new Dictionary<string, DataSourceStats>();
+        foreach (var dataSource in dataSources.Distinct())
+        {
+            stats[dataSource] = withRows.Contains(dataSource)
+                ? await GetDataSourceStatsAsync(dataSource, cancellationToken)
+                : await WithSourcelessRecordsAsync(DataSourceStats.Empty(dataSource), cancellationToken);
+        }
+
+        return stats;
+    }
+
+    /// <summary>
+    /// <paramref name="stats"/> with the records of the source's connector that carry no data source id. A type
+    /// the stats already count is left as it is: the food entries of a connector are in both reads.
+    /// </summary>
+    private async Task<DataSourceStats> WithSourcelessRecordsAsync(DataSourceStats stats, CancellationToken ct)
+    {
+        var last24Hours = _time.GetUtcNow().UtcDateTime.AddHours(-24);
+        foreach (var connector in ConnectorMetadataService.GetAll().Where(c => c.DataSourceId == stats.DataSource))
+        foreach (var purge in PurgesOf(connector))
+        foreach (var type in await purge.DescribeAsync(null, last24Hours, ct))
+        {
+            if (type.Count == 0 || !stats.TypeBreakdown.TryAdd(type.DataType, type.Count))
+                continue;
+
+            stats.TypeBreakdownLast24Hours[type.DataType] = type.CountLast24Hours;
+            stats = stats with { LastOtherTime = Later(stats.LastOtherTime, type.Latest) };
+        }
+
+        return stats;
+    }
+
+    private static DateTime? Later(DateTime? one, DateTime? other) => one > other || other is null ? one : other;
+
+    /// <summary>The statistics of one data source, aggregated across all tables.</summary>
     public async Task<DataSourceStats> GetDataSourceStatsAsync(
         string dataSource,
         CancellationToken cancellationToken = default
     )
     {
-        var now = _time.GetUtcNow();
-        var oneDayAgoDate = now.AddHours(-24).UtcDateTime;
+        var oneDayAgoDate = _time.GetUtcNow().AddHours(-24).UtcDateTime;
 
         var stats = await _sourceData.StatsBySourceAsync(dataSource, oneDayAgoDate, cancellationToken);
         SourceTypeStats Of(string type) => stats.First(s => s.DataType == type);
@@ -1161,27 +1186,29 @@ public class DataSourceService : IDataSourceService
         var stateSpanStats = Of(SourceDataTypes.StateSpans);
         var treatments = _sourceData.TreatmentDataTypes.Select(Of).ToList();
         var totalTreatments = treatments.Sum(t => t.Count);
-        var treatments24h = treatments.Sum(t => t.CountLast24Hours);
-        var lastTreatmentTime = await GetLatestTreatmentTimestampBySourceAsync(dataSource, cancellationToken);
-        var firstTreatmentTime = await GetOldestTreatmentTimestampBySourceAsync(dataSource, cancellationToken);
+        var firstTreatmentTime = totalTreatments > 0
+            ? await GetOldestTreatmentTimestampBySourceAsync(dataSource, cancellationToken)
+            : null;
 
-        return new DataSourceStats(
+        var held = new DataSourceStats(
             dataSource,
             sgStats.Count,
             sgStats.CountLast24Hours,
             sgStats.Latest,
             sgStats.Oldest,
             totalTreatments,
-            treatments24h,
-            lastTreatmentTime,
+            treatments.Sum(t => t.CountLast24Hours),
+            treatments.Max(t => t.Latest),
             firstTreatmentTime,
             stateSpanStats.Count,
             stateSpanStats.CountLast24Hours,
             stateSpanStats.Latest,
             stateSpanStats.Oldest,
             typeBreakdown,
-            typeBreakdown24h
+            typeBreakdown24h,
+            stats.Except([sgStats, stateSpanStats, .. treatments]).Max(t => t.Latest)
         );
+        return await WithSourcelessRecordsAsync(held, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -1190,9 +1217,10 @@ public class DataSourceService : IDataSourceService
         CancellationToken cancellationToken = default
     )
     {
-        var sgTimestamp = await _sensorGlucose.GetLatestTimestampAsync(dataSource, cancellationToken);
-        var mgTimestamp = await _meterGlucose.GetLatestTimestampAsync(dataSource, cancellationToken);
-        var calTimestamp = await _calibrations.GetLatestTimestampAsync(dataSource, cancellationToken);
+        var notAfter = DeviceClockSkew.LatestCredible(_time.GetUtcNow().UtcDateTime);
+        var sgTimestamp = await _sensorGlucose.GetLatestTimestampAsync(dataSource, notAfter, cancellationToken);
+        var mgTimestamp = await _meterGlucose.GetLatestTimestampAsync(dataSource, notAfter, cancellationToken);
+        var calTimestamp = await _calibrations.GetLatestTimestampAsync(dataSource, notAfter, cancellationToken);
 
         return new[] { sgTimestamp, mgTimestamp, calTimestamp }
             .Where(t => t.HasValue)

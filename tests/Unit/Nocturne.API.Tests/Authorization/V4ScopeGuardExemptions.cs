@@ -19,12 +19,14 @@ internal static class V4ScopeGuardExemptions
         {
             ["AccessRequestController"] = PlatformAdminRole,
             ["ConnectorAdminController"] = PlatformAdminRole,
+            ["ConnectorCaptureAdminController"] = PlatformAdminRole,
             ["DemoAdminController"] = PlatformAdminRole,
             ["OidcProviderAdminController"] = PlatformAdminRole,
             ["PlatformSettingsController"] = PlatformAdminRole,
             ["TenantController"] = PlatformAdminRole,
             ["TenantDirectGrantController"] = PlatformAdminRole,
             ["ChatIdentityDirectoryController"] = InstanceKey,
+            ["RelayChatController"] = InstanceKey,
         };
 
     /// <summary>Whether <paramref name="attributes"/> carry the mechanism <paramref name="reason"/> names.</summary>

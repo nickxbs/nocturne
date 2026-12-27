@@ -2,19 +2,25 @@ using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
 using Moq;
 using Nocturne.API.Services;
 using Nocturne.API.Services.Audit;
 using Nocturne.API.Services.Connectors;
+using Nocturne.API.Services.Jobs;
+using Nocturne.API.Tests.Services.Jobs;
 using Nocturne.Connectors.Core.Interfaces;
 using Nocturne.Connectors.Core.Models;
 using Nocturne.Core.Contracts.Audit;
+using Nocturne.Core.Contracts.Jobs;
 using Nocturne.Core.Contracts.Multitenancy;
+using Nocturne.Core.Models.Connectors;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Services;
 using Nocturne.Tests.Shared.Infrastructure;
+using Nocturne.Tests.Shared.Logging;
 using Xunit;
 
 namespace Nocturne.API.Tests.Services.Connectors;
@@ -27,20 +33,21 @@ public class ConnectorSyncServiceTests
     private static ConnectorSyncService CreateService(
         IServiceProvider serviceProvider,
         ITenantAccessor? tenantAccessor = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        IJobLedger? ledger = null,
+        TenantRunGuard? runGuard = null,
+        ILogger<ConnectorSyncService>? logger = null)
     {
         var ta = tenantAccessor ?? CreateTenantAccessor();
-        var logger = NullLogger<ConnectorSyncService>.Instance;
+        logger ??= NullLogger<ConnectorSyncService>.Instance;
         var progressReporter = Mock.Of<ISyncProgressReporter>();
-        return new ConnectorSyncService(serviceProvider, ta, logger, progressReporter, new TenantRunGuard(), timeProvider ?? TimeProvider.System);
+        return new ConnectorSyncService(
+            serviceProvider, ta, logger, progressReporter, runGuard ?? new TenantRunGuard(), ledger ?? Mock.Of<IJobLedger>(),
+            timeProvider ?? TimeProvider.System);
     }
 
-    private static ITenantAccessor CreateTenantAccessor(TenantContext? context = null)
-    {
-        var mock = new Mock<ITenantAccessor>();
-        mock.Setup(x => x.Context).Returns(context);
-        return mock.Object;
-    }
+    private static ITenantAccessor CreateTenantAccessor(TenantContext? context = null) =>
+        new SettableTenantAccessor(context);
 
     private static IServiceProvider BuildProvider(
         params IConnectorSyncExecutor[] executors)
@@ -48,11 +55,7 @@ public class ConnectorSyncServiceTests
         var services = new ServiceCollection();
 
         // Register a scoped ITenantAccessor so the service can resolve it in the child scope
-        services.AddScoped<ITenantAccessor>(_ =>
-        {
-            var mock = new Mock<ITenantAccessor>();
-            return mock.Object;
-        });
+        services.AddScoped<ITenantAccessor>(_ => new SettableTenantAccessor());
 
         // Mirrors the production registration (Program.cs) — the sync scope resolves
         // the mutable scoped AuditContext to mark it system for the sync's duration.
@@ -130,6 +133,41 @@ public class ConnectorSyncServiceTests
         result.DurationMs.Should().Be(1250);
     }
 
+    [Theory]
+    [InlineData("MyLife", false, 2027, ConnectorSourceEnd.MyLifeCloud)]
+    [InlineData("MyLife", false, 2026, null)]
+    [InlineData("MyLife", true, 2027, null)]
+    [InlineData("glooko", false, 2027, null)]
+    public async Task TriggerSyncAsync_AFailedMyLifeSyncNamesTheEndOfItsCloudOnceItEnded(
+        string connector, bool success, int year, ConnectorSourceEnd? expected)
+    {
+        var failed = new SyncResult { Success = success, Reason = success ? null : ConnectorSyncReason.SignInUnavailable };
+        var sut = CreateService(
+            BuildProvider(CreateMockExecutor(connector, failed)),
+            timeProvider: new FakeTimeProvider(new DateTimeOffset(year, 1, 2, 0, 0, 0, TimeSpan.Zero)));
+
+        var result = await sut.TriggerSyncAsync(connector, new SyncRequest(), CancellationToken.None);
+
+        result.SourceEnd.Should().Be(expected);
+    }
+
+    [Fact]
+    public async Task TriggerSyncAsync_AMyLifeSyncThatThrowsNamesTheEndToo()
+    {
+        var executor = new Mock<IConnectorSyncExecutor>();
+        executor.Setup(x => x.ConnectorId).Returns("mylife");
+        executor.Setup(x => x.ExecuteSyncAsync(
+                It.IsAny<IServiceProvider>(), It.IsAny<SyncRequest>(), It.IsAny<CancellationToken>(), It.IsAny<ISyncProgressReporter?>()))
+            .ThrowsAsync(new HttpRequestException("gone"));
+        var sut = CreateService(
+            BuildProvider(executor.Object),
+            timeProvider: new FakeTimeProvider(new DateTimeOffset(2027, 1, 2, 0, 0, 0, TimeSpan.Zero)));
+
+        var result = await sut.TriggerSyncAsync("mylife", new SyncRequest(), CancellationToken.None);
+
+        result.SourceEnd.Should().Be(ConnectorSourceEnd.MyLifeCloud);
+    }
+
     [Fact]
     public async Task TriggerSyncAsync_WhenTheExecutorThrows_StillReturnsTheTimeSpent()
     {
@@ -179,6 +217,7 @@ public class ConnectorSyncServiceTests
 
         result.Success.Should().BeFalse();
         result.Message.Should().Contain("'from'");
+        result.Reason.Should().Be(ConnectorSyncReason.InvalidRange);
         Mock.Get(executor).Verify(
             x => x.ExecuteSyncAsync(
                 It.IsAny<IServiceProvider>(),
@@ -223,13 +262,33 @@ public class ConnectorSyncServiceTests
                 It.IsAny<SyncRequest>(),
                 It.IsAny<CancellationToken>(),
                 It.IsAny<ISyncProgressReporter?>()))
-            .ThrowsAsync(new TaskCanceledException("HttpClient.Timeout"));
+            .ThrowsAsync(new TaskCanceledException("HttpClient.Timeout", new TimeoutException()));
         var sut = CreateService(BuildProvider(executor.Object));
 
         var result = await sut.TriggerSyncAsync("test", new SyncRequest(), CancellationToken.None);
 
         result.Success.Should().BeFalse();
         result.Message.Should().Contain("HttpClient.Timeout");
+        result.Reason.Should().Be(ConnectorSyncReason.SourceUnreachable);
+    }
+
+    /// <summary>A lost ledger lease or a disconnect stops the run through a token of its own, not the caller's.</summary>
+    [Fact]
+    public async Task TriggerSyncAsync_WhenNocturneStopsTheRunItself_DoesNotBlameTheSource()
+    {
+        var executor = new Mock<IConnectorSyncExecutor>();
+        executor.Setup(x => x.ConnectorId).Returns("test");
+        executor.Setup(x => x.ExecuteSyncAsync(
+                It.IsAny<IServiceProvider>(),
+                It.IsAny<SyncRequest>(),
+                It.IsAny<CancellationToken>(),
+                It.IsAny<ISyncProgressReporter?>()))
+            .ThrowsAsync(new OperationCanceledException());
+        var sut = CreateService(BuildProvider(executor.Object));
+
+        var result = await sut.TriggerSyncAsync("test", new SyncRequest(), CancellationToken.None);
+
+        result.Reason.Should().Be(ConnectorSyncReason.Failed);
     }
 
     [Fact]
@@ -246,6 +305,7 @@ public class ConnectorSyncServiceTests
         // Assert
         result.Success.Should().BeFalse();
         result.Message.Should().Contain("Unknown connector");
+        result.Reason.Should().Be(ConnectorSyncReason.ConnectorUnavailable);
     }
 
     [Fact]
@@ -346,7 +406,9 @@ public class ConnectorSyncServiceTests
 
         second.Success.Should().BeFalse("the run was refused, not attempted");
         second.AlreadyRunning.Should().BeTrue();
+        second.LedgerHeld.Should().BeFalse("a run in this process refused it");
         second.Message.Should().Contain("already running");
+        second.Reason.Should().Be(ConnectorSyncReason.AlreadyRunning);
 
         release.SetResult();
         (await first).Success.Should().BeTrue();
@@ -430,5 +492,177 @@ public class ConnectorSyncServiceTests
 
         succeeded.Success.Should().BeTrue("the key the failed run held must have been released");
         calls.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task A_manual_sync_is_refused_while_another_holder_has_the_connectors_ledger_row()
+    {
+        var tenant = new TenantContext(Guid.NewGuid(), "test-tenant", "Test", true, false);
+        var ledger = new Mock<IJobLedger>();
+        ledger.Setup(l => l.FindAsync("connector:test", tenant.TenantId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new JobLedgerEntry(Guid.CreateVersion7(), "connector:test", tenant.TenantId,
+                null, null, null, "service:tandem-redate:1", DateTimeOffset.UtcNow.AddMinutes(5), 0, null));
+        var executor = CreateMockExecutor("test");
+
+        var result = await CreateService(BuildProvider(executor), CreateTenantAccessor(tenant), ledger: ledger.Object)
+            .TriggerSyncAsync("TEST", new SyncRequest(), CancellationToken.None);
+
+        result.Success.Should().BeFalse();
+        result.AlreadyRunning.Should().BeTrue();
+        result.LedgerHeld.Should().BeTrue();
+        ledger.Verify(l => l.TryHoldAsync(
+            "connector:test", "connector:test", tenant.TenantId, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()), Times.Once);
+        Mock.Get(executor).Verify(x => x.ExecuteSyncAsync(
+            It.IsAny<IServiceProvider>(), It.IsAny<SyncRequest>(), It.IsAny<CancellationToken>(), It.IsAny<ISyncProgressReporter?>()), Times.Never);
+    }
+
+    /// <summary>
+    /// A scheduled run takes the ledger row and then the guard. A manual sync takes them in that order too,
+    /// so one refused by the row has not taken the guard the scheduled run is about to take.
+    /// </summary>
+    [Fact]
+    public async Task A_manual_sync_refused_by_the_ledger_row_never_took_the_guard()
+    {
+        var tenant = new TenantContext(Guid.NewGuid(), "test-tenant", "Test", true, false);
+        var guard = new TenantRunGuard();
+        var guardFreeAtTheRow = false;
+        var ledger = new Mock<IJobLedger>();
+        ledger.Setup(l => l.TryHoldAsync(It.IsAny<string>(), "connector:test", tenant.TenantId, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
+            .Callback(() =>
+            {
+                using var probe = guard.TryAcquire(tenant.TenantId, "test");
+                guardFreeAtTheRow = probe is not null;
+            })
+            .ReturnsAsync((JobLease?)null);
+        ledger.Setup(l => l.FindAsync("connector:test", tenant.TenantId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new JobLedgerEntry(Guid.CreateVersion7(), "connector:test", tenant.TenantId,
+                null, null, null, "scheduler:1", DateTimeOffset.UtcNow.AddMinutes(2), 0, null));
+
+        var result = await CreateService(BuildProvider(CreateMockExecutor("test")), CreateTenantAccessor(tenant), ledger: ledger.Object, runGuard: guard)
+            .TriggerSyncAsync("test", new SyncRequest(), CancellationToken.None);
+
+        result.LedgerHeld.Should().BeTrue();
+        guardFreeAtTheRow.Should().BeTrue();
+        using var after = guard.TryAcquire(tenant.TenantId, "test");
+        after.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task A_manual_sync_refused_by_the_guard_after_taking_the_ledger_row_lets_the_row_go()
+    {
+        var tenant = new TenantContext(Guid.NewGuid(), "test-tenant", "Test", true, false);
+        var guard = new TenantRunGuard();
+        using var running = guard.TryAcquire(tenant.TenantId, "test");
+        var lease = new JobLease(Guid.CreateVersion7(), "connector:test", null, null, 0, DateTimeOffset.UtcNow, "connector:test:1");
+        var ledger = new Mock<IJobLedger>();
+        ledger.Setup(l => l.TryHoldAsync(It.IsAny<string>(), "connector:test", tenant.TenantId, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(lease);
+        var executor = CreateMockExecutor("test");
+
+        var result = await CreateService(BuildProvider(executor), CreateTenantAccessor(tenant), ledger: ledger.Object, runGuard: guard)
+            .TriggerSyncAsync("test", new SyncRequest(), CancellationToken.None);
+
+        result.AlreadyRunning.Should().BeTrue();
+        result.LedgerHeld.Should().BeFalse();
+        ledger.Verify(l => l.ReleaseAsync(lease, It.IsAny<CancellationToken>()), Times.Once);
+        Mock.Get(executor).Verify(x => x.ExecuteSyncAsync(
+            It.IsAny<IServiceProvider>(), It.IsAny<SyncRequest>(), It.IsAny<CancellationToken>(), It.IsAny<ISyncProgressReporter?>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task A_manual_sync_with_no_tenant_holds_no_ledger_row()
+    {
+        var ledger = new Mock<IJobLedger>(MockBehavior.Strict);
+        var executor = CreateMockExecutor("test");
+
+        var result = await CreateService(BuildProvider(executor), CreateTenantAccessor(), ledger: ledger.Object)
+            .TriggerSyncAsync("test", new SyncRequest(), CancellationToken.None);
+
+        result.Success.Should().BeTrue();
+        ledger.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public async Task A_manual_sync_holds_the_connectors_ledger_row_while_it_runs_and_releases_it_after()
+    {
+        var tenant = new TenantContext(Guid.NewGuid(), "test-tenant", "Test", true, false);
+        var lease = new JobLease(Guid.CreateVersion7(), "connector:test", null, null, 0, DateTimeOffset.UtcNow, "connector:test:1");
+        var ledger = new Mock<IJobLedger>();
+        ledger.Setup(l => l.TryHoldAsync("connector:test", "connector:test", tenant.TenantId, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(lease);
+        var releasedDuringRun = true;
+        var executor = CreateMockExecutor("test", onSyncScope: _ => releasedDuringRun = ledger.Invocations.Any(i => i.Method.Name == nameof(IJobLedger.ReleaseAsync)));
+
+        var result = await CreateService(BuildProvider(executor), CreateTenantAccessor(tenant), ledger: ledger.Object)
+            .TriggerSyncAsync("test", new SyncRequest(), CancellationToken.None);
+
+        result.Success.Should().BeTrue();
+        releasedDuringRun.Should().BeFalse();
+        ledger.Verify(l => l.ReleaseAsync(lease, It.IsAny<CancellationToken>()), Times.Once);
+        ledger.Verify(l => l.FindAsync(It.IsAny<string>(), It.IsAny<Guid?>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task A_manual_sync_whose_ledger_renewal_is_refused_is_cancelled()
+    {
+        var tenant = new TenantContext(Guid.NewGuid(), "test-tenant", "Test", true, false);
+        var clock = new FakeTimeProvider();
+        var lease = new JobLease(Guid.CreateVersion7(), "connector:test", null, null, 0, clock.GetUtcNow(), "connector:test:1");
+        var ledger = new Mock<IJobLedger>();
+        ledger.Setup(l => l.TryHoldAsync(It.IsAny<string>(), "connector:test", tenant.TenantId, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(lease);
+        ledger.Setup(l => l.ExtendLeaseAsync(lease, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var executor = new Mock<IConnectorSyncExecutor>();
+        executor.Setup(x => x.ConnectorId).Returns("test");
+        executor.Setup(x => x.ExecuteSyncAsync(
+                It.IsAny<IServiceProvider>(), It.IsAny<SyncRequest>(), It.IsAny<CancellationToken>(), It.IsAny<ISyncProgressReporter?>()))
+            .Returns(async (IServiceProvider _, SyncRequest _, CancellationToken token, ISyncProgressReporter? _) =>
+            {
+                entered.TrySetResult(token);
+                await Task.Delay(Timeout.Infinite, token);
+                return new SyncResult { Success = true };
+            });
+
+        var run = CreateService(BuildProvider(executor.Object), CreateTenantAccessor(tenant), clock, ledger.Object)
+            .TriggerSyncAsync("test", new SyncRequest(), CancellationToken.None);
+        await entered.Task.WaitAsync(MustEnterWithin);
+        clock.Advance(JobRowHold.Renewal);
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(30));
+
+        result.Success.Should().BeFalse();
+        ledger.Verify(l => l.ReleaseAsync(lease, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task A_manual_sync_that_finished_keeps_its_result_when_the_ledger_row_cannot_be_released()
+    {
+        var tenant = new TenantContext(Guid.NewGuid(), "test-tenant", "Test", true, false);
+        var lease = new JobLease(Guid.CreateVersion7(), "connector:test", null, null, 0, DateTimeOffset.UnixEpoch, "connector:test:1");
+        var ledger = new Mock<IJobLedger>();
+        ledger.Setup(l => l.TryHoldAsync(It.IsAny<string>(), "connector:test", tenant.TenantId, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(lease);
+        ledger.Setup(l => l.ReleaseAsync(lease, It.IsAny<CancellationToken>())).ThrowsAsync(new LedgerDown());
+        var logger = new ListLogger<ConnectorSyncService>();
+
+        var result = await CreateService(
+                BuildProvider(CreateMockExecutor("test")), CreateTenantAccessor(tenant), ledger: ledger.Object, logger: logger)
+            .TriggerSyncAsync("test", new SyncRequest(), CancellationToken.None);
+
+        result.Success.Should().BeTrue();
+        logger.Entries.Should().ContainSingle(e => e.Level == LogLevel.Warning && e.Exception is LedgerDown)
+            .Which.Message.Should().Contain("could not release its ledger row; it frees itself when the lease ends");
+    }
+
+    [Theory]
+    [InlineData("glooko", true)]
+    [InlineData("GLOOKO", true)]
+    [InlineData("tandem", true)]
+    [InlineData("carelink", false)]
+    public void CanSync_IsTrueOnlyForAConnectorWhoseExecutorIsRegistered(string connectorId, bool expected)
+    {
+        var service = CreateService(BuildProvider(CreateMockExecutor("glooko"), CreateMockExecutor("tandem")));
+
+        service.CanSync(connectorId).Should().Be(expected);
     }
 }

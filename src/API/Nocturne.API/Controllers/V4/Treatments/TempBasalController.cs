@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Mvc;
 using Nocturne.API.Attributes;
 using Nocturne.API.Controllers.V4.Base;
 using Nocturne.API.Models.Requests.V4;
+using Nocturne.API.Services.Analytics;
 using Nocturne.API.Services.Caching;
 using Nocturne.Core.Contracts.Devices;
 using Nocturne.Core.Contracts.V4;
@@ -9,6 +10,7 @@ using Nocturne.Core.Contracts.V4.Repositories;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.V4;
+using Nocturne.Infrastructure.Data;
 
 namespace Nocturne.API.Controllers.V4.Treatments;
 
@@ -25,10 +27,12 @@ namespace Nocturne.API.Controllers.V4.Treatments;
 /// On update, <see cref="TempBasal.LegacyId"/>, <see cref="TempBasal.CreatedAt"/>, <see cref="TempBasal.PumpRecordId"/>,
 /// <see cref="TempBasal.DeviceId"/>, <see cref="TempBasal.InsulinContext"/> and
 /// <see cref="TempBasal.AdditionalProperties"/> are preserved from the existing record, and so is
-/// <see cref="TempBasal.Origin"/> unless the request supplies one. <see cref="TempBasal.PatientDeviceId"/> is
+/// <see cref="TempBasal.Origin"/> unless the request supplies one; one that does restates the kept
+/// <c>reason</c> and <c>automatic</c> flag (<see cref="TempBasalUploadedFields.Restate"/>) so they agree
+/// with it. <see cref="TempBasal.PatientDeviceId"/> is
 /// preserved unless <see cref="TempBasal.Device"/> changes, which attributes the span afresh.
 /// <see cref="TempBasal.ScheduledRate"/> is replaced by the request like <see cref="TempBasal.Rate"/>,
-/// so an update that omits it clears it.
+/// so an update that omits it clears it. <see cref="TempBasal.ReportedPercent"/> stays while the rate does.
 /// <see cref="TempBasal.CorrelationId"/> falls back to the existing value if the request does not supply one.
 /// </remarks>
 /// <seealso cref="ITempBasalRepository"/>
@@ -44,7 +48,8 @@ namespace Nocturne.API.Controllers.V4.Treatments;
 [ClearsTenantCache(TenantCacheFamily.Statistics)]
 public class TempBasalController(
     ITempBasalRepository repo,
-    IPatientDeviceStamper deviceStamper)
+    IPatientDeviceStamper deviceStamper,
+    CurrentBasalReader currentBasal)
     : V4CrudControllerBase<TempBasal, CreateTempBasalRequest, UpdateTempBasalRequest, ITempBasalRepository>(repo)
 {
     /// <inheritdoc/>
@@ -73,6 +78,7 @@ public class TempBasalController(
     /// Writes temp basal spans and cancels in bulk (max 1000).
     /// </summary>
     /// <param name="requests">The spans and cancels to write, at most 1000 of them.</param>
+    /// <param name="ct">Cancellation token.</param>
     /// <remarks>
     /// Items are processed in timestamp order, one at a time, so a batch may start a temp basal
     /// and cancel it later in the same request. Semantics are per-item, not all-or-nothing:
@@ -84,43 +90,54 @@ public class TempBasalController(
     ///   This holds for a one-item array too, which answers `201 Created` with an empty array
     ///   rather than `409 Conflict`. Restore the span instead to bring it back.
     /// - A cancel (`isCancel: true`) truncates the temp basal active at its timestamp by setting
-    ///   the span end to that instant; with no active temp basal it is a no-op.
+    ///   the span end to that instant; with no active temp basal it is a no-op. A temp basal with
+    ///   no end is active until the next one starts, and for 24 hours at most. When a temp basal of
+    ///   another source would then take over, it is truncated too, until none is active, and each
+    ///   one is in the response.
     ///
     /// Validation failures reject the whole request with `400 Bad Request` before anything is
     /// persisted. The response contains every record written or truncated, in processing order.
     /// </remarks>
-    public override async Task<ActionResult<TempBasal[]>> CreateBulk(
+    public override Task<ActionResult<TempBasal[]>> CreateBulk(
         [FromBody] IReadOnlyList<CreateTempBasalRequest> requests, CancellationToken ct = default)
-    {
-        var naming = BulkNaming;
-        if (await this.ValidateBulkAsync(requests, naming.Subject, naming.Plural, ct) is { } invalid)
-            return invalid;
+        => base.CreateBulk(requests, ct);
 
-        var results = new List<TempBasal>(requests.Count);
-        foreach (var request in requests.OrderBy(r => r.Timestamp))
+    /// <inheritdoc/>
+    /// <remarks>
+    /// Writes in timestamp order, per <see cref="CreateBulk"/>. A cancel's mapped model is never
+    /// written: the cancel truncates the active spans, which are returned in its place. A span whose
+    /// re-creation is blocked is left out.
+    /// </remarks>
+    protected override async Task<TempBasal[]> WriteBulkAsync(
+        IReadOnlyList<CreateTempBasalRequest> requests, IReadOnlyList<TempBasal> models, CancellationToken ct)
+    {
+        var written = new List<TempBasal>(requests.Count);
+        HistoryClampRefusalException? refused = null;
+        foreach (var index in Enumerable.Range(0, requests.Count).OrderBy(i => requests[i].Timestamp))
         {
-            if (request.IsCancel)
+            if (requests[index].IsCancel)
             {
-                if (await CancelActiveAtAsync(request.Timestamp.UtcDateTime, ct) is { } truncated)
-                    results.Add(truncated);
+                written.AddRange(await CancelActiveAtAsync(requests[index].Timestamp.UtcDateTime, ct));
                 continue;
             }
 
-            var model = MapCreateToModel(request);
+            var model = models[index];
             await StampDeviceAsync(model, ct);
             try
             {
-                results.Add(await Repository.CreateAsync(model, WriteOrigin.Live, ct));
+                written.Add(await Repository.CreateAsync(model, WriteOrigin.Live, ct));
             }
             catch (RecreationBlockedException)
             {
-                // Skipped, per the remarks on this action.
+                // Left out of the response, per the remarks on CreateBulk.
+            }
+            catch (HistoryClampRefusalException ex)
+            {
+                refused = ex;
             }
         }
 
-        var written = results.ToArray();
-        await EnrichCommittedAsync(written, ct);
-        return StatusCode(StatusCodes.Status201Created, written);
+        return written.Count == 0 && refused is not null ? throw refused : [.. written];
     }
 
     /// <inheritdoc/>
@@ -129,7 +146,7 @@ public class TempBasalController(
         TempBasal model, CreateTempBasalRequest request, CancellationToken ct)
     {
         if (request.IsCancel)
-            return Problem(detail: "A cancel is written through the bulk endpoint", statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem("A cancel is written through the bulk endpoint");
 
         await StampDeviceAsync(model, ct);
         return null;
@@ -155,7 +172,7 @@ public class TempBasalController(
         CorrelationId = request.CorrelationId,
         Rate = request.Rate,
         ScheduledRate = request.ScheduledRate,
-        Origin = request.Origin ?? TempBasalOriginProvenance.UploaderDefault(request.App, app: null),
+        Origin = request.Origin ?? TempBasalOriginProvenance.UploaderDefault(request.App, request.App),
         OriginEvidence = request.Origin is null ? TempBasalOriginEvidence.Uploader : TempBasalOriginEvidence.Reported,
         PumpRecordId = request.PumpRecordId,
         ApsSnapshotId = request.ApsSnapshotId,
@@ -168,7 +185,6 @@ public class TempBasalController(
     {
         Id = id,
         EndTimestamp = EndOf(request.Timestamp, request.DurationMinutes),
-        SyncIdentifier = request.SyncIdentifier,
         CorrelationId = request.CorrelationId ?? existing.CorrelationId,
         Rate = request.Rate,
         ScheduledRate = request.ScheduledRate,
@@ -182,9 +198,7 @@ public class TempBasalController(
         PatientDeviceId = existing.PatientDeviceId,
         InsulinContext = existing.InsulinContext,
         AdditionalProperties = request.Origin is { } origin
-            ? TempBasalAutomaticFlag.Keep(
-                existing.AdditionalProperties is null ? null : new(existing.AdditionalProperties),
-                TempBasalAutomaticFlag.Of(origin))
+            ? TempBasalUploadedFields.Restate(existing.AdditionalProperties, origin)
             : existing.AdditionalProperties,
     }.WithHeaderFrom(request);
 
@@ -199,16 +213,19 @@ public class TempBasalController(
         => deviceStamper.StampAsync([model], DeviceAttributionCategories.TempBasal, model.DataSource, ct);
 
     /// <summary>
-    /// Truncates the temp basal active at <paramref name="at"/>, or returns null when none is
-    /// active (a cancel with nothing running is a no-op, matching pump behaviour).
+    /// Truncates <see cref="CurrentBasalReader.ReadRunningRecordsAsync"/> at <paramref name="at"/>, whatever their source, since all
+    /// describe one pump. Returns none when none is active (a cancel with nothing running is a no-op,
+    /// matching pump behaviour).
     /// </summary>
-    private async Task<TempBasal?> CancelActiveAtAsync(DateTime at, CancellationToken ct)
+    private async Task<List<TempBasal>> CancelActiveAtAsync(DateTime at, CancellationToken ct)
     {
-        var active = await Repository.GetActiveAtAsync(at, ct);
-        if (active is null)
-            return null;
+        var truncated = new List<TempBasal>();
+        foreach (var active in await currentBasal.ReadRunningRecordsAsync(at, ct))
+        {
+            active.EndTimestamp = at;
+            truncated.Add(await Repository.UpdateAsync(active.Id, active, WriteOrigin.Live, ct));
+        }
 
-        active.EndTimestamp = at;
-        return await Repository.UpdateAsync(active.Id, active, WriteOrigin.Live, ct);
+        return truncated;
     }
 }

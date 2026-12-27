@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Nocturne.Core.Contracts.Glucose;
 using Nocturne.Core.Contracts.Repositories;
+using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Contracts.V4.Repositories;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.V4;
@@ -48,31 +49,40 @@ internal sealed class SpanState
     }
 
     /// <summary>
+    /// Opens a span the store will refuse, since a user-deleted row blocks it: it is written, so the refusal is
+    /// counted, and the folds do not see it.
+    /// </summary>
+    public void OpenUnseen(StateSpan span) => Opened.Add(span);
+
+    /// <summary>
     /// The read spans the folds changed, in one update by id, then the spans they opened, in one upsert
     /// in the order they were opened. An opened span a user-deleted row blocks wrote nothing and is
-    /// counted in <see cref="DecompositionResult.SkippedDeleted"/>. Each written span takes the owner of
+    /// counted in <see cref="DecompositionResult.SkippedDeleted"/>; one a row of another source holds wrote
+    /// nothing and the store counted it (<see cref="StateSpanUpsert.HeldByAnotherSource"/>). Each written span takes the owner of
     /// the span it was written from.
     /// </summary>
     /// <param name="service">Performs the update and the upsert.</param>
     /// <param name="result">Receives each written span as created, updated or unchanged, and the count of those skipped.</param>
     /// <param name="owners">The owner of each span by instance; a written span is added under its source span's owner.</param>
+    /// <param name="origin">Whether the write is live or a backfill import.</param>
     /// <param name="ct">Cancels the operation.</param>
     /// <param name="refuse">
-    /// Given, a value the store refuses (<see cref="StoreRefusal"/>) fails only its own span: the write
-    /// that held it is made again one span at a time, once, and each span refused is passed here and
-    /// writes nothing. Not given, the refusal fails the write.
+    /// Given, a span the store refuses is passed here and writes nothing, as
+    /// <see cref="StoreRefusal.WriteEachRefusedAloneAsync{T, TResult}"/> says. Not given, a span the
+    /// writer's history clamp refuses stays as stored, and any other refusal fails the write.
     /// </param>
     public async Task WriteAsync(
         IStateSpanService service, DecompositionResult result, Dictionary<StateSpan, Guid> owners,
+        WriteOrigin origin,
         CancellationToken ct, Action<StateSpan, DbUpdateException>? refuse = null)
     {
         if (Changed.Count > 0)
             await WriteEachRefusedAloneAsync(
-                Changed, spans => service.UpdateStateSpansAsync(spans, ct), FoldUpdated, refuse);
+                Changed, spans => service.UpdateStateSpansAsync(spans, origin, ct), FoldUpdated, refuse);
 
         if (Opened.Count > 0)
             await WriteEachRefusedAloneAsync(
-                Opened, spans => service.UpsertStateSpansAsync(spans, ct), FoldUpserted, refuse);
+                Opened, spans => service.UpsertStateSpansAsync(spans, origin, ct), FoldUpserted, refuse);
 
         void FoldUpdated(IReadOnlyList<StateSpan> spans, IReadOnlyList<StateSpan?> updated)
         {
@@ -90,9 +100,9 @@ internal sealed class SpanState
         {
             foreach (var (span, upsert) in spans.Zip(upserted))
             {
-                if (upsert is null)
+                if (upsert is null or { HeldByAnotherSource: true })
                     continue;
-                var (written, outcome) = upsert;
+                var (written, outcome, _) = upsert;
                 var records = outcome switch
                 {
                     UpsertOutcome.Created => result.CreatedRecords,
@@ -113,44 +123,22 @@ internal sealed class SpanState
     }
 
     /// <summary>
-    /// One write of <paramref name="spans"/>, or, when <paramref name="refuse"/> is given and the store
-    /// refuses a value, one write per span. Each write is folded as it lands, one that threw after its
-    /// commit included, so a failure part way through the spans written one at a time keeps those
-    /// before it.
+    /// <see cref="StoreRefusal.WriteEachRefusedAloneAsync{T, TResult}"/> over <paramref name="spans"/>, each
+    /// write folded as it lands, one that threw after its commit included, so a failure part way through
+    /// the spans written one at a time keeps those before it.
     /// </summary>
-    private static async Task WriteEachRefusedAloneAsync<TWritten>(
+    private static Task WriteEachRefusedAloneAsync<TWritten>(
         List<StateSpan> spans,
         Func<IReadOnlyList<StateSpan>, Task<IReadOnlyList<TWritten>>> write,
         Action<IReadOnlyList<StateSpan>, IReadOnlyList<TWritten?>> fold,
         Action<StateSpan, DbUpdateException>? refuse)
     {
-        try
-        {
-            await AttemptAsync(spans);
-            return;
-        }
-        catch (DbUpdateException ex) when (refuse is not null && StoreRefusal.ReasonFor(ex) is not null)
-        {
-            if (spans.Count == 1)
-            {
-                refuse(spans[0], ex);
-                return;
-            }
-        }
+        return refuse is null
+            ? StoreRefusal.WriteEachRefusedAloneAsync(
+                spans, WriteAndFoldAsync, reject: (_, _) => { }, refuses: ex => ex is HistoryClampRefusalException)
+            : StoreRefusal.WriteEachRefusedAloneAsync(spans, WriteAndFoldAsync, refuse);
 
-        foreach (var span in spans)
-        {
-            try
-            {
-                await AttemptAsync([span]);
-            }
-            catch (DbUpdateException refused) when (StoreRefusal.ReasonFor(refused) is not null)
-            {
-                refuse!(span, refused);
-            }
-        }
-
-        async Task AttemptAsync(List<StateSpan> these)
+        async Task<IReadOnlyList<TWritten>> WriteAndFoldAsync(IReadOnlyList<StateSpan> these)
         {
             IReadOnlyList<TWritten> written;
             try
@@ -164,6 +152,7 @@ internal sealed class SpanState
             }
 
             fold(these, [.. written]);
+            return written;
         }
     }
 }

@@ -1,20 +1,12 @@
-using Nocturne.API.Tests.Services.Identity;
-using FluentAssertions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.Extensions.Caching.Memory;
-using Microsoft.Extensions.Logging.Abstractions;
-using Microsoft.Extensions.Options;
-using Moq;
-using Nocturne.API.Configuration;
 using Nocturne.API.Controllers.V4.Identity;
 using Nocturne.API.Services.Identity;
-using Nocturne.Core.Contracts.Auth;
+using Nocturne.API.Tests.Infrastructure;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.Identity;
 using Nocturne.Tests.Shared.Infrastructure;
-using Xunit;
 
 namespace Nocturne.API.Tests.Controllers.V4.Identity;
 
@@ -30,7 +22,7 @@ public class MemberListRecoveryEmailTests
     private static TenantMemberRecord Member(
         string name, bool confirmed, bool system = false, bool demo = false) => new(
         Id: Guid.CreateVersion7(), TenantId: TenantId, SubjectId: Guid.CreateVersion7(), SubjectName: name,
-        SubjectUsername: null, SubjectIsActive: true, IsSystemSubject: system, IsDemoSubject: demo,
+        SubjectUsername: null, SubjectIsActive: true, IsSystemSubject: system, IsDemoSubject: demo, SubjectKind: Nocturne.Core.Models.Authorization.SubjectKind.Local, HomeServer: null,
         IsPlatformAdmin: false, HasConfirmedEmail: confirmed, Roles: [], DirectPermissions: null, Label: null,
         Username: null, LimitTo24Hours: false, LastUsedAt: null, CreatedFromInviteId: null, SysCreatedAt: DateTime.UtcNow,
         AccessEndsAt: null, Reasons: []);
@@ -47,19 +39,12 @@ public class MemberListRecoveryEmailTests
         var membership = new Mock<ITenantMembershipRepository>();
         membership.Setup(m => m.ListMembersAsync(TenantId, It.IsAny<CancellationToken>())).ReturnsAsync(members);
 
-        return new TenantService(
+        return TestTenantService.Build(
             Mock.Of<Nocturne.Infrastructure.Data.Services.INocturneDbContextFactory>(),
-            tenants.Object,
-            membership.Object,
-            Mock.Of<ISubjectRepository>(),
-            new MemoryCache(new MemoryCacheOptions()),
-            Options.Create(new OperatorConfiguration()),
-            Mock.Of<IHttpClientFactory>(),
-            Mock.Of<ITenantRoleService>(),
-            grantRevocation: null!,
-            TimeProvider.System,
-            NullLogger<TenantService>.Instance,
-            AccountLinkRoutes.Of(deliveryConfigured), InertTeamStaff.Announcer());
+            tenants: tenants.Object,
+            members: membership.Object,
+            subjects: Mock.Of<ISubjectRepository>(),
+            linkRoute: AccountLinkRoutes.Of(deliveryConfigured));
     }
 
     private static async Task<Dictionary<string, bool?>> FlagsAsync(TenantService service) =>
@@ -102,14 +87,13 @@ public class MemberListRecoveryEmailTests
 
     private static MemberInviteController Controller(ITenantService tenantService, params string[] grantedScopes)
     {
-        var accessor = new Mock<ITenantAccessor>();
-        accessor.SetupGet(t => t.TenantId).Returns(TenantId);
+        var accessor = SettableTenantAccessor.Resolved(TenantId);
         var http = new DefaultHttpContext();
         http.Items["GrantedScopes"] = (IReadOnlySet<string>)new HashSet<string>(grantedScopes);
         http.Items["AuthContext"] = new AuthContext { IsAuthenticated = true, SubjectId = Guid.NewGuid(), TenantId = TenantId };
         return new MemberInviteController(
             Mock.Of<IMemberInviteService>(), tenantService, Mock.Of<ITenantRoleService>(),
-            Mock.Of<ITenantMemberService>(), accessor.Object, Mock.Of<ITenantMembershipRepository>())
+            Mock.Of<ITenantMemberService>(), accessor, Mock.Of<ITenantMembershipRepository>())
         {
             ControllerContext = new ControllerContext { HttpContext = http },
         };

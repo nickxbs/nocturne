@@ -2,6 +2,7 @@ using System.Data.Common;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Nocturne.Core.Contracts.Audit;
+using Nocturne.Core.Models.Alerts;
 using Nocturne.Infrastructure.Data.Extensions;
 using Nocturne.Infrastructure.Data.Tests.Interceptors;
 using Nocturne.Tests.Shared.Infrastructure;
@@ -11,8 +12,9 @@ namespace Nocturne.Infrastructure.Data.Tests.Extensions;
 /// <summary>
 /// These helpers append audit rows themselves rather than through
 /// <c>MutationAuditInterceptor</c>, so they carry their own copy of the system/unattributed
-/// skip. A connector's reconcile sweep (<c>SoftDeleteAbsentBySourceAndDateRangeAsync</c>) runs
-/// through here on every sync and was writing one actorless audit row per swept record.
+/// skip of per-row rows. A connector's reconcile sweep (<c>SoftDeleteAbsentBySourceAndDateRangeAsync</c>)
+/// runs through here on every sync and was writing one actorless audit row per swept record; a system
+/// soft delete now writes the one summary row of the call instead.
 /// </summary>
 [Trait("Category", "Unit")]
 public class AuditedBulkDeleteExtensionsTests : IDisposable
@@ -85,17 +87,7 @@ public class AuditedBulkDeleteExtensionsTests : IDisposable
         await context.SaveChangesAsync();
     }
 
-    private sealed class UserAuditContext : IAuditContext
-    {
-        public Guid? SubjectId => Guid.Empty;
-        public string? SubjectName => "tester";
-        public string? AuthType => "SessionCookie";
-        public string? IpAddress => "127.0.0.1";
-        public Guid? TokenId => null;
-        public string? TraceId => null;
-        public string? Endpoint => "DELETE /api/v4/treatments";
-        public bool IsSystem => false;
-    }
+    private static TestAuditActor User() => new() { SubjectName = "tester", AuthType = "SessionCookie" };
 
     private static (int Count, string Scope) ReadSummary(string? changesJson)
     {
@@ -104,8 +96,20 @@ public class AuditedBulkDeleteExtensionsTests : IDisposable
             doc.RootElement.GetProperty("scope").GetString()!);
     }
 
+    /// <summary>The one <c>bulk_delete</c> row a system delete writes: the count and scope, and no actor.</summary>
+    private static async Task<(int Count, string Scope)> SystemSummaryAsync(NocturneDbContext verify)
+    {
+        var log = await verify.Set<MutationAuditLogEntity>().SingleAsync();
+        log.Action.Should().Be("bulk_delete");
+        log.EntityId.Should().BeNull();
+        log.EntityType.Should().Be("TestAuditable");
+        log.ActorSubjectId.Should().BeNull();
+        log.ActorName.Should().BeNull();
+        return ReadSummary(log.ChangesJson);
+    }
+
     [Fact]
-    public async Task AuditedSoftDelete_SystemAuditContext_SoftDeletesWithoutAuditRows()
+    public async Task AuditedSoftDelete_SystemAuditContext_WritesOneSystemSummaryRow()
     {
         var id = await SeedAsync();
 
@@ -121,7 +125,7 @@ public class AuditedBulkDeleteExtensionsTests : IDisposable
         var row = await verify.TestAuditables.IncludingDeleted().SingleAsync(e => e.Id == id);
         row.DeletedAt.Should().NotBeNull();
         verify.Entry(row).Property("DeletedByUser").CurrentValue.Should().Be(false);
-        (await verify.Set<MutationAuditLogEntity>().CountAsync()).Should().Be(0);
+        (await SystemSummaryAsync(verify)).Should().Be((1, Scope));
     }
 
     [Fact]
@@ -141,7 +145,7 @@ public class AuditedBulkDeleteExtensionsTests : IDisposable
     }
 
     [Fact]
-    public async Task AuditedSoftDelete_NullAuditContext_SoftDeletesWithoutAuditRows()
+    public async Task AuditedSoftDelete_NullAuditContext_WritesOneSystemSummaryRow()
     {
         var id = await SeedAsync();
 
@@ -156,7 +160,7 @@ public class AuditedBulkDeleteExtensionsTests : IDisposable
         await using var verify = CreateContext();
         var row = await verify.TestAuditables.IncludingDeleted().SingleAsync(e => e.Id == id);
         row.DeletedAt.Should().NotBeNull();
-        (await verify.Set<MutationAuditLogEntity>().CountAsync()).Should().Be(0);
+        (await SystemSummaryAsync(verify)).Should().Be((1, Scope));
     }
 
     [Fact]
@@ -167,7 +171,7 @@ public class AuditedBulkDeleteExtensionsTests : IDisposable
         await using var context = CreateContext();
         var deleted = await context.AuditedSoftDeleteAsync(
             context.TestAuditables.Where(e => e.Name == "SweepMe"),
-            new UserAuditContext(),
+            User(),
             Scope);
 
         deleted.Should().Be(3);
@@ -191,7 +195,7 @@ public class AuditedBulkDeleteExtensionsTests : IDisposable
         await using var context = CreateContext();
         var deleted = await context.AuditedSoftDeleteAsync(
             context.TestAuditables.Where(e => e.Name == "Absent"),
-            new UserAuditContext(),
+            User(),
             Scope);
 
         deleted.Should().Be(0);
@@ -206,7 +210,7 @@ public class AuditedBulkDeleteExtensionsTests : IDisposable
         await using var context = CreateContext();
         var result = await context.AuditedSoftDeleteWithEntitiesAsync(
             context.TestAuditables.Where(e => e.Name == "SweepMe"),
-            new UserAuditContext(),
+            User(),
             Scope);
 
         result.Count.Should().Be(AuditedBulkDeleteExtensions.BroadcastMaterializationCap);
@@ -220,6 +224,73 @@ public class AuditedBulkDeleteExtensionsTests : IDisposable
     }
 
     [Fact]
+    public async Task AuditedSoftDeleteWithEntities_UnderCap_SystemAuditContext_WritesOneSummaryRowAndNoPerRowRows()
+    {
+        await SeedManyAsync(3);
+
+        await using var context = CreateContext();
+        var result = await context.AuditedSoftDeleteWithEntitiesAsync(
+            context.TestAuditables.Where(e => e.Name == "SweepMe"),
+            SystemAuditContext.ForService("connector:nightscout"),
+            Scope);
+
+        result.Count.Should().Be(3);
+        result.Entities.Should().HaveCount(3, "the caller still broadcasts each record");
+
+        await using var verify = CreateContext();
+        (await SystemSummaryAsync(verify)).Should().Be((3, Scope));
+    }
+
+    [Fact]
+    public async Task AuditedSoftDeleteWithEntities_UnderCap_UserAuditContext_WritesARowPerRecordAndNoSummary()
+    {
+        var ids = new[] { await SeedAsync(), await SeedAsync() };
+
+        await using var context = CreateContext();
+        await context.AuditedSoftDeleteWithEntitiesAsync(
+            context.TestAuditables.Where(e => e.Name == "SweepMe"), User(), Scope);
+
+        await using var verify = CreateContext();
+        var logs = await verify.Set<MutationAuditLogEntity>().ToListAsync();
+        logs.Should().OnlyContain(l => l.Action == "delete" && l.ActorName == "tester");
+        logs.Select(l => l.EntityId).Should().BeEquivalentTo(ids.Cast<Guid?>());
+    }
+
+    private async Task<int> AllowReimportOfAUserTombstoneAsync(IAuditContext actor)
+    {
+        var id = await SeedAsync();
+        await using (var user = CreateContext())
+            await user.AuditedSoftDeleteAsync(user.TestAuditables.Where(e => e.Id == id), User(), Scope);
+        await using (var clear = CreateContext())
+            await clear.Set<MutationAuditLogEntity>().ExecuteDeleteAsync();
+
+        await using var context = CreateContext();
+        return await context.AuditedAllowReimportAsync(
+            context.TestAuditables.IncludingDeleted().Where(e => e.Id == id), actor, Scope);
+    }
+
+    [Fact]
+    public async Task AuditedAllowReimport_SystemAuditContext_WritesNoAuditRow()
+    {
+        (await AllowReimportOfAUserTombstoneAsync(SystemAuditContext.ForService("connector:nightscout"))).Should().Be(1);
+
+        await using var verify = CreateContext();
+        (await verify.Set<MutationAuditLogEntity>().CountAsync()).Should().Be(0, "only a soft delete's summary is written for the system");
+    }
+
+    [Fact]
+    public async Task AuditedAllowReimport_UserAuditContext_WritesOneSummaryRow()
+    {
+        (await AllowReimportOfAUserTombstoneAsync(User())).Should().Be(1);
+
+        await using var verify = CreateContext();
+        var log = await verify.Set<MutationAuditLogEntity>().SingleAsync();
+        log.Action.Should().Be("allow_reimport");
+        log.ActorName.Should().Be("tester");
+        ReadSummary(log.ChangesJson).Should().Be((1, Scope));
+    }
+
+    [Fact]
     public async Task AuditedSoftDeleteWithEntities_OverCap_CollapsesToOneSummaryRow()
     {
         var total = AuditedBulkDeleteExtensions.BroadcastMaterializationCap + 1;
@@ -228,7 +299,7 @@ public class AuditedBulkDeleteExtensionsTests : IDisposable
         await using var context = CreateContext();
         var result = await context.AuditedSoftDeleteWithEntitiesAsync(
             context.TestAuditables.Where(e => e.Name == "SweepMe"),
-            new UserAuditContext(),
+            User(),
             Scope);
 
         result.Count.Should().Be(total);
@@ -284,7 +355,7 @@ public class AuditedBulkDeleteExtensionsTests : IDisposable
         await using var context = CreateContext();
         await context.AuditedExecuteDeleteAsync(
             context.TestAuditables.Where(e => e.Id == id),
-            new UserAuditContext());
+            User());
 
         await using var verify = CreateContext();
         var log = await verify.Set<MutationAuditLogEntity>().SingleAsync();
@@ -304,7 +375,7 @@ public class AuditedBulkDeleteExtensionsTests : IDisposable
         await using var context = CreateContext(recorder);
         var deleted = await context.AuditedExecuteDeleteAsync(
             context.TestAuditables.Where(e => e.Name == "SweepMe"),
-            new UserAuditContext());
+            User());
 
         deleted.Should().Be(total);
         recorder.Count("DELETE").Should().Be(2);
@@ -323,17 +394,71 @@ public class AuditedBulkDeleteExtensionsTests : IDisposable
         var id = await SeedAsync();
         await using (var seed = CreateContext())
         {
-            await seed.AuditedSoftDeleteAsync(seed.TestAuditables.Where(e => e.Id == id), new UserAuditContext(), Scope);
+            await seed.AuditedSoftDeleteAsync(seed.TestAuditables.Where(e => e.Id == id), User(), Scope);
         }
 
         await using var context = CreateContext();
         var deleted = await context.AuditedExecuteDeleteAsync(
             context.TestAuditables.IncludingDeleted().Where(e => e.Id == id),
-            new UserAuditContext());
+            User());
 
         deleted.Should().Be(1);
 
         await using var verify = CreateContext();
         (await verify.TestAuditables.IncludingDeleted().AnyAsync(e => e.Id == id)).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task AuditedSoftDeleteWithEntities_RecordsARedactedPropertyAsRedacted()
+    {
+        await using (var seed = CreateContext())
+        {
+            seed.TestAuditables.Add(new TestAuditableEntity
+            {
+                Id = Guid.CreateVersion7(), TenantId = _tenantId, Name = "SweepMe", SecretField = "top-secret",
+            });
+            await seed.SaveChangesAsync();
+        }
+
+        await using var context = CreateContext();
+        await context.AuditedSoftDeleteWithEntitiesAsync(
+            context.TestAuditables.Where(e => e.Name == "SweepMe"), User(), Scope);
+
+        await using var verify = CreateContext();
+        var snapshot = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
+            (await verify.Set<MutationAuditLogEntity>().SingleAsync(l => l.Action == "delete")).ChangesJson!)!;
+        snapshot["SecretField"].GetString().Should().Be("[redacted]");
+        snapshot["Name"].GetString().Should().Be("SweepMe");
+        snapshot.Should().NotContainKey("SysCreatedAt");
+    }
+
+    [Fact]
+    public async Task AuditedExecuteDelete_RecordsAStoredValueItsConverterCouldNotReadAsUnreadable()
+    {
+        var ruleId = Guid.CreateVersion7();
+        await using (var seed = CreateContext())
+        {
+            seed.AlertRules.Add(new AlertRuleEntity
+            {
+                Id = ruleId,
+                TenantId = _tenantId,
+                Name = "Legacy",
+                ConditionType = AlertConditionType.Threshold,
+                ConditionParams = """{"schema_version":2,"operator":"<","value":70}""",
+                Severity = AlertRuleSeverity.Warning,
+            });
+            await seed.SaveChangesAsync();
+            await seed.Database.ExecuteSqlRawAsync("UPDATE alert_rules SET severity = 'normal'");
+        }
+
+        await using var context = CreateContext();
+        await context.AuditedExecuteDeleteAsync(
+            context.AlertRules.Where(r => r.Id == ruleId), User());
+
+        await using var verify = CreateContext();
+        var snapshot = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
+            (await verify.Set<MutationAuditLogEntity>().SingleAsync(l => l.Action == "delete")).ChangesJson!)!;
+        snapshot["Severity"].GetString().Should().Be("[unreadable]");
+        snapshot["Name"].GetString().Should().Be("Legacy");
     }
 }

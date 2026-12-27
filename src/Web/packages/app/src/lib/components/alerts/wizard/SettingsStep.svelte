@@ -7,23 +7,27 @@
   import { Switch } from "#lib/components/ui/switch/index.js";
   import * as Select from "#lib/components/ui/select/index.js";
   import {
-    bg,
     bgLabel,
     convertFromDisplayUnits,
     convertRateFromDisplayUnits,
     convertRateToDisplayUnits,
+    bg,
   } from "#lib/utils/formatting.js";
+  import { minutesText } from "#lib/utils/count-phrases.svelte.js";
   import { glucoseUnits } from "#lib/stores/appearance-store.svelte.js";
   import AdvancedSection from "../AdvancedSection.svelte";
   import RuleBuilder from "../RuleBuilder.svelte";
-  import type { RuleEditorState } from "../types";
+  import ForecastOffWarning from "../ForecastOffWarning.svelte";
+  import { passesDnd, type RuleEditorState } from "../types";
   import { valueStep } from "../valueStep";
   import NumberField from "./NumberField.svelte";
   import {
     ageDays,
     daysToMinutes,
+    isFallRate,
     lifespanText,
-    minutesText,
+    rateMagnitude,
+    signedRate,
     trackerLeaf,
     type AlertDraft,
   } from "./templates.svelte";
@@ -38,7 +42,12 @@
     trackers?: TrackerDefinitionDto[];
   }
 
-  let { draft = $bindable(), editor = $bindable(), availableRules, trackers = [] }: Props = $props();
+  let {
+    draft = $bindable(),
+    editor = $bindable(),
+    availableRules,
+    trackers = [],
+  }: Props = $props();
 
   const template = $derived(draft.def);
   const leaf = $derived(draft.leaf);
@@ -57,7 +66,7 @@
       ? "Alert when the infusion site is this old, or older"
       : draft.template === "battery_change_due"
         ? "Alert when the battery is this old, or older"
-        : "Alert when the sensor is this old, or older",
+        : "Alert when the sensor is this old, or older"
   );
 
   const endsNextDay = $derived(draft.hours.enabled && draft.hours.to <= draft.hours.from);
@@ -69,16 +78,18 @@
       <p class="text-sm text-muted-foreground">
         Add the conditions for this alert. The alert starts when they are true.
       </p>
-      <RuleBuilder bind:node={draft.custom} {availableRules} />
+      <RuleBuilder bind:node={draft.custom} {availableRules} alertsThroughDnd={passesDnd(editor)} />
     </div>
   {:else if leaf}
     {#if leaf.threshold}
       {@const payload = leaf.threshold}
       <NumberField
         id="alert-level"
-        label={payload.direction === "above"
-          ? "Alert when glucose is above"
-          : "Alert when glucose is below"}
+        label={
+          payload.operator === ">" || payload.operator === ">="
+            ? "Alert when glucose is above"
+            : "Alert when glucose is below"
+        }
         suffix={bgLabel()}
         step={valueStep("threshold")}
         value={payload.value ?? 0}
@@ -90,22 +101,26 @@
       {@const payload = leaf.rate_of_change}
       <NumberField
         id="alert-level"
-        label={payload.direction === "rising"
-          ? "Alert when glucose increases this fast, or faster"
-          : "Alert when glucose decreases this fast, or faster"}
+        label={
+          isFallRate(payload)
+            ? "Alert when glucose decreases faster than this"
+            : "Alert when glucose increases faster than this"
+        }
         suffix={`${bgLabel()} per minute`}
         step={valueStep("rate_of_change")}
-        value={payload.rate ?? 0}
-        toDisplay={(v) => String(convertRateToDisplayUnits(v, glucoseUnits.current))}
-        fromDisplay={fromRate}
-        onChange={(v) => (payload.rate = v)}
+        value={payload.value ?? 0}
+        toDisplay={() =>
+          String(convertRateToDisplayUnits(rateMagnitude(payload), glucoseUnits.current))
+        }
+        fromDisplay={(shown) => signedRate(payload, fromRate(shown))}
+        onChange={(v) => (payload.value = v)}
       />
     {:else if leaf.signal_loss}
       {@const payload = leaf.signal_loss}
       <NumberField
         id="alert-level"
         label="Alert when there are no readings for"
-        suffix="minutes"
+        suffix={/* @wc-include */ "minutes"}
         value={payload.timeout_minutes ?? 0}
         onChange={(v) => (payload.timeout_minutes = v)}
       />
@@ -124,10 +139,11 @@
       <NumberField
         id="alert-within"
         label="In the next"
-        suffix="minutes"
+        suffix={/* @wc-include */ "minutes"}
         value={payload.within_minutes ?? 0}
         onChange={(v) => (payload.within_minutes = v)}
       />
+      <ForecastOffWarning inline />
     {:else if leaf.reservoir}
       {@const payload = leaf.reservoir}
       <NumberField
@@ -184,7 +200,7 @@
         <NumberField
           id="alert-level"
           label={ageLabel}
-          suffix="days"
+          suffix={/* @wc-include */ "days"}
           step={0.5}
           value={payload.minutes ?? 0}
           toDisplay={() => String(ageDays(leaf))}
@@ -200,34 +216,24 @@
           {/if}
         </p>
       {/if}
-    {:else if leaf.site_age}
-      {@const payload = leaf.site_age}
+    {:else if leaf.site_age || leaf.sensor_age}
+      {@const payload = (leaf.site_age ?? leaf.sensor_age)!}
       <NumberField
         id="alert-level"
         label={ageLabel}
-        suffix="days"
+        suffix={/* @wc-include */ "days"}
         step={0.5}
-        value={payload.value ?? 0}
-        toDisplay={(hours) => String(hours / 24)}
-        fromDisplay={(days) => days * 24}
-        onChange={(v) => (payload.value = v)}
-      />
-    {:else if leaf.sensor_age}
-      {@const payload = leaf.sensor_age}
-      <NumberField
-        id="alert-level"
-        label={ageLabel}
-        suffix="days"
-        step={0.5}
-        value={payload.value ?? 0}
-        onChange={(v) => (payload.value = v)}
+        value={payload.minutes ?? 0}
+        toDisplay={() => String(ageDays(leaf))}
+        fromDisplay={daysToMinutes}
+        onChange={(v) => (payload.minutes = v)}
       />
     {:else if leaf.loop_stale}
       {@const payload = leaf.loop_stale}
       <NumberField
         id="alert-level"
         label="Alert when the loop has not run for more than"
-        suffix="minutes"
+        suffix={/* @wc-include */ "minutes"}
         value={payload.minutes ?? 0}
         onChange={(v) => (payload.minutes = v)}
       />
@@ -282,7 +288,7 @@
     {/if}
 
     <div class="space-y-3">
-      <div class="flex min-h-11 items-center justify-between gap-4 @md:min-h-0">
+      <div class="flex pointer-coarse:min-h-11 items-center justify-between gap-4">
         <div class="space-y-0.5">
           <Label for="alert-hours">Only at certain hours</Label>
           <p class="text-sm text-muted-foreground">
@@ -328,5 +334,5 @@
     </div>
   {/if}
 
-  <AdvancedSection bind:editor />
+  <AdvancedSection bind:editor canEdit />
 </div>

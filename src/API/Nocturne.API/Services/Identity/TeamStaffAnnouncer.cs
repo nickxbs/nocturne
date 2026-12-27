@@ -14,11 +14,15 @@ namespace Nocturne.API.Services.Identity;
 /// <para>
 /// One quiet notification per owner in force at the site (<see cref="ITenantMembershipRepository.ListLivePeopleAsync"/>)
 /// and team, so a large team fills no more of the app's limit on active notices of one source than a small
-/// one. Its title is a key the web words, so it never reaches a device
-/// (<see cref="Nocturne.Core.Models.ClientDevices.DeviceNotificationMirror"/>). The waiting and the joined notice
+/// one. It is informational, so it never reaches a device
+/// (<see cref="Nocturne.Core.Models.ClientDevices.DeviceNotificationMirror.Qualifies"/>). The waiting and the joined notice
 /// each have a source of their own, apart from <see cref="TeamRenameAnnouncer"/>'s, so no notice of one kind can
 /// push out a notice of another. Best-effort, as that announcer: a site whose notices cannot be filed is logged
 /// and skipped.
+/// </para>
+/// <para>
+/// A site that trusts the whole team (<see cref="TeamStaffRule.TeamTrusted"/>) is told nothing of its staff: no
+/// staff wait there, no joined notice is filed, and a recount takes back the joined notice with the waiting one.
 /// </para>
 /// <para>
 /// The waiting notice states a count read after the write has committed, under a lock on the team at the site
@@ -35,27 +39,17 @@ public sealed partial class TeamStaffAnnouncer(
     TimeProvider time,
     ILogger<TeamStaffAnnouncer> logger)
 {
-    /// <summary>The type of the notice that staff wait, with the count in its metadata.</summary>
-    public const string WaitingType = "team.staff_waiting";
-
-    /// <summary>The type of the notice that a team's staff newly reach the site.</summary>
-    public const string JoinedType = "team.staff_joined";
-
-    /// <summary>The source of <see cref="WaitingType"/>.</summary>
+    /// <summary>The source of <see cref="InAppNotificationType.TeamStaffWaiting"/>.</summary>
     public const string WaitingSource = "team-staff";
 
-    /// <summary>The source of <see cref="JoinedType"/>.</summary>
+    /// <summary>The source of <see cref="InAppNotificationType.TeamStaffJoined"/>.</summary>
     public const string JoinedSource = "team-staff-joined";
-
-    public const string WaitingTitleKey = "team_staff_waiting";
-
-    public const string JoinedTitleKey = "team_staff_joined";
 
     /// <summary>The team's current name.</summary>
     public const string TeamKey = "team";
 
     /// <summary>The team's id, which the web links to.</summary>
-    public const string TeamIdKey = "teamId";
+    public const string TeamIdKey = NotificationDestinations.TeamIdKey;
 
     /// <summary>How many of the team's staff wait at the site.</summary>
     public const string CountKey = "count";
@@ -116,7 +110,8 @@ public sealed partial class TeamStaffAnnouncer(
     /// with the staff who wait now: taken back at none, filed with the count when there is none, and replaced when
     /// the count differs, so an owner who read the old count is told of the new one. Takes back the waiting notice
     /// of <paramref name="ownerChanged"/> when they no longer own the site, and files the joined notice when
-    /// <paramref name="joined"/>.
+    /// <paramref name="joined"/>. While the site trusts the team, a recount takes back each owner's joined notice
+    /// and none is filed.
     /// </summary>
     private async Task FileAsync(Guid site, Guid team, TeamStaffWaiting? waiting, bool recount, bool joined, Guid? ownerChanged)
     {
@@ -132,9 +127,12 @@ public sealed partial class TeamStaffAnnouncer(
             {
                 if (recount)
                     await FileWaitingAsync(notifications, owner.ToString(), team, waiting?.TeamName, count);
-                if (joined && waiting is not null)
+                if (recount && waiting is { Trusted: true })
+                    await notifications.ArchiveBySourceAsync(
+                        owner.ToString(), InAppNotificationType.TeamStaffJoined, SourceOf(team), NotificationArchiveReason.ConditionMet, CancellationToken.None);
+                if (joined && waiting is { Trusted: false })
                     await notifications.CreateNotificationUnlessActiveAsync(
-                        owner.ToString(), JoinedType, JoinedTitleKey, SourceOf(team),
+                        owner.ToString(), InAppNotificationType.TeamStaffJoined, NotificationLabel.TeamStaffJoined.ToWireString(), SourceOf(team),
                         metadata: new Dictionary<string, object> { [TeamKey] = waiting.TeamName, [TeamIdKey] = team },
                         cancellationToken: CancellationToken.None);
             }
@@ -148,11 +146,11 @@ public sealed partial class TeamStaffAnnouncer(
     {
         var source = SourceOf(team);
         var live = (await notifications.GetActiveNotificationsAsync(user, CancellationToken.None))
-            .FirstOrDefault(n => n.Type == WaitingType && n.SourceId == source);
+            .FirstOrDefault(n => n.Type == InAppNotificationType.TeamStaffWaiting.ToWireString() && n.SourceId == source);
         if (count == 0)
         {
             if (live is not null)
-                await notifications.ArchiveBySourceAsync(user, WaitingType, source, NotificationArchiveReason.ConditionMet, CancellationToken.None);
+                await notifications.ArchiveBySourceAsync(user, InAppNotificationType.TeamStaffWaiting, source, NotificationArchiveReason.ConditionMet, CancellationToken.None);
             return;
         }
 
@@ -161,11 +159,11 @@ public sealed partial class TeamStaffAnnouncer(
             if (int.TryParse(live.Metadata?.GetValueOrDefault(CountKey)?.ToString(), out var standing) && standing == count)
                 return;
 
-            await notifications.ArchiveBySourceAsync(user, WaitingType, source, NotificationArchiveReason.Superseded, CancellationToken.None);
+            await notifications.ArchiveBySourceAsync(user, InAppNotificationType.TeamStaffWaiting, source, NotificationArchiveReason.Superseded, CancellationToken.None);
         }
 
         await notifications.CreateNotificationUnlessActiveAsync(
-            user, WaitingType, WaitingTitleKey, source,
+            user, InAppNotificationType.TeamStaffWaiting, NotificationLabel.TeamStaffWaiting.ToWireString(), source,
             metadata: new Dictionary<string, object>
             {
                 [TeamKey] = teamName ?? string.Empty,

@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Nocturne.Core.Contracts.V4;
 using OpenApi.Remote.Attributes;
 using Nocturne.API.Attributes;
 using Nocturne.API.Controllers.V4.Base;
@@ -45,7 +46,7 @@ public class BodyWeightController(IBodyWeightService bodyWeightService)
         bodyWeightService.GetBodyWeightByIdAsync(id, ct);
 
     protected override Task<IEnumerable<BodyWeight>> WriteManyAsync(IReadOnlyList<BodyWeight> models, CancellationToken ct) =>
-        bodyWeightService.CreateBodyWeightsAsync(models, ct);
+        bodyWeightService.CreateBodyWeightsAsync(models, WriteOrigin.Live, ct);
 
     protected override Task<BodyWeight?> WriteAsync(string id, BodyWeight model, CancellationToken ct) =>
         bodyWeightService.UpdateBodyWeightAsync(id, model, ct);
@@ -79,7 +80,6 @@ public class BodyWeightController(IBodyWeightService bodyWeightService)
     /// <param name="cancellationToken">Cancellation token</param>
     [HttpGet("{id}")]
     [RequireScope(Scope.TherapyRead)]
-    [RemoteQuery]
     [ProducesResponseType(typeof(BodyWeight), 200)]
     [ProducesResponseType(404)]
     [ProducesResponseType(500)]
@@ -105,7 +105,7 @@ public class BodyWeightController(IBodyWeightService bodyWeightService)
     )
     {
         if (bodyWeight == null)
-            return Problem(detail: "Body weight data is required", statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem("Body weight data is required");
 
         var result = await WriteManyAsync([bodyWeight], cancellationToken);
         return StatusCode(StatusCodes.Status201Created, result.First());
@@ -130,7 +130,6 @@ public class BodyWeightController(IBodyWeightService bodyWeightService)
     /// </summary>
     [HttpPut("{id}")]
     [RequireDeclaredWriteScope]
-    [RemoteCommand(Invalidates = ["GetBodyWeights", "GetBodyWeight"])]
     [ProducesResponseType(typeof(BodyWeight), 200)]
     [ProducesResponseType(404)]
     [ProducesResponseType(500)]
@@ -146,7 +145,7 @@ public class BodyWeightController(IBodyWeightService bodyWeightService)
     /// </summary>
     [HttpDelete("{id}")]
     [RequireDeclaredWriteScope]
-    [RemoteCommand(Invalidates = ["GetBodyWeights", "GetBodyWeight"])]
+    [RemoteCommand(Invalidates = ["GetBodyWeights"])]
     [ProducesResponseType(200)]
     [ProducesResponseType(404)]
     [ProducesResponseType(500)]

@@ -8,13 +8,15 @@ using Microsoft.Extensions.Logging;
 using Moq;
 using Nocturne.Connectors.Core.Interfaces;
 using Nocturne.Connectors.Core.Models;
+using Nocturne.Connectors.Core.Services;
 using Nocturne.Connectors.Nightscout.Configurations;
 using Nocturne.Connectors.Nightscout.Services;
 using Nocturne.Connectors.Nightscout.Tests.TestSupport;
 using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Models;
 using Xunit;
-using Nocturne.Tests.Shared.Mocks;
+using Nocturne.Tests.Shared.Infrastructure;
+using Nocturne.Tests.Shared.Logging;
 
 namespace Nocturne.Connectors.Nightscout.Tests.Services;
 
@@ -274,7 +276,7 @@ public class NightscoutPagerBoundaryTests
 
     private sealed class Harness(Source source)
     {
-        private readonly NightscoutLookups _lookups = new();
+        private readonly RecordLookups _lookups = new();
 
         public List<string> Published { get; } = [];
 
@@ -284,7 +286,7 @@ public class NightscoutPagerBoundaryTests
             Logger.Verify(l => l.Log(
                     LogLevel.Warning,
                     It.IsAny<EventId>(),
-                    It.Is<It.IsAnyType>((state, _) => naming.All(n => state!.ToString()!.Contains(n))),
+                    It.Is<It.IsAnyType>((state, _) => naming.All(n => LoggedState.Text(state).Contains(n))),
                     It.IsAny<Exception?>(),
                     It.IsAny<Func<It.IsAnyType, Exception?, string>>()),
                 times);
@@ -350,7 +352,8 @@ public class NightscoutPagerBoundaryTests
                 Mock.Of<IRetryDelayStrategy>(),
                 registration.Object,
                 _lookups,
-                MockTenantAccessor.Create().Object,
+                SettableTenantAccessor.Resolved(),
+                TimeProvider.System,
                 publisher.Object);
         }
 

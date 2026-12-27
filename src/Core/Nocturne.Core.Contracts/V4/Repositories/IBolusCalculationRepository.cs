@@ -1,3 +1,4 @@
+using Nocturne.Core.Models;
 using Nocturne.Core.Models.V4;
 using Nocturne.Core.Contracts.V4;
 
@@ -16,14 +17,7 @@ namespace Nocturne.Core.Contracts.V4.Repositories;
 /// <seealso cref="IV4Repository{T}"/>
 public interface IBolusCalculationRepository : ILegacyKeyedRepository<BolusCalculation>
 {
-    /// <summary>Retrieve a page of <see cref="BolusCalculation"/> records filtered by time range, device, and source.</summary>
-    /// <param name="from">Inclusive start of the time window, or <c>null</c> for no lower bound.</param>
-    /// <param name="to">Inclusive end of the time window, or <c>null</c> for no upper bound.</param>
-    /// <param name="device">Optional device identifier filter.</param>
-    /// <param name="source">Optional data source filter.</param>
-    /// <param name="limit">Maximum number of records to return (default 100).</param>
-    /// <param name="offset">Number of records to skip for pagination (default 0).</param>
-    /// <param name="descending">When <c>true</c>, results are ordered newest-first (default).</param>
+    /// <inheritdoc cref="IV4Repository{T}.GetAsync"/>
     new Task<IEnumerable<BolusCalculation>> GetAsync(
         DateTime? from,
         DateTime? to,
@@ -40,12 +34,28 @@ public interface IBolusCalculationRepository : ILegacyKeyedRepository<BolusCalcu
     /// </summary>
     /// <remarks>Used by connectors to resume per-source sync without re-fetching already-stored data.</remarks>
     /// <param name="source">Optional data source filter. Pass <c>null</c> to search across all sources.</param>
-    Task<DateTime?> GetLatestTimestampAsync(string? source = null, CancellationToken ct = default);
+    /// <param name="notAfter">Records dated later are not read (<see cref="DeviceClockSkew.LatestCredible"/>).</param>
+    /// <param name="ct">Cancels the read.</param>
+    Task<DateTime?> GetLatestTimestampAsync(string? source, DateTime notAfter, CancellationToken ct = default);
 
-    /// <summary>Retrieve all <see cref="BolusCalculation"/> records sharing the same correlation identifier.</summary>
-    /// <param name="correlationId">Correlation ID linking related records (e.g., bolus + wizard).</param>
+    /// <summary>
+    /// Retrieve all <see cref="BolusCalculation"/> records sharing the same correlation identifier, which links
+    /// related records such as a bolus and its wizard calculation.
+    /// </summary>
     Task<IEnumerable<BolusCalculation>> GetByCorrelationIdAsync(
         Guid correlationId,
+        CancellationToken ct = default
+    );
+
+    /// <summary>Retrieve all <see cref="BolusCalculation"/> records sharing any of the correlation identifiers.</summary>
+    Task<IEnumerable<BolusCalculation>> GetByCorrelationIdsAsync(
+        IEnumerable<Guid> correlationIds,
+        CancellationToken ct = default
+    );
+
+    /// <summary><see cref="GetByCorrelationIdsAsync"/>, with whether each record is a hidden copy.</summary>
+    Task<IEnumerable<CorrelatedRecord<BolusCalculation>>> GetCorrelatedAsync(
+        IEnumerable<Guid> correlationIds,
         CancellationToken ct = default
     );
 }

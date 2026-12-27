@@ -62,7 +62,15 @@ public static class BulkInsertExtensions
                 .ToList();
         }
 
-        const int batchSize = 500;
+        if (ArrayInsertScope.IsOpen)
+        {
+            await ctx.InsertByArraysAsync(toInsert, ct);
+            return (toInsert, skippedDeleted);
+        }
+
+        // A save holds every value of its rows as a parameter and the statements as one text, about 2 KB a row, so a
+        // large batch needs a block of memory a small server may not find.
+        const int batchSize = 100;
         foreach (var batch in toInsert.Chunk(batchSize))
         {
             ctx.Set<TEntity>().AddRange(batch);

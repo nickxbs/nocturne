@@ -1,4 +1,5 @@
 using FluentAssertions;
+using Nocturne.Core.Contracts.V4;
 using Moq;
 using Nocturne.Core.Contracts.Repositories;
 using Nocturne.Core.Contracts.Treatments;
@@ -15,8 +16,8 @@ public class FoodSanitizeTests
     private async Task<Food> CreateAsync(Food food, FoodWriteMode mode)
     {
         _repository
-            .Setup(r => r.CreateFoodAsync(It.IsAny<IEnumerable<Food>>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((IEnumerable<Food> foods, CancellationToken _) => _stored = foods.ToList());
+            .Setup(r => r.CreateFoodAsync(It.IsAny<IEnumerable<Food>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IEnumerable<Food> foods, WriteOrigin _, CancellationToken _) => _stored = foods.ToList());
 
         var created = await Controllers.FoodServices.Over(_repository.Object).CreateFoodAsync([food], mode);
         created.Should().ContainSingle();
@@ -87,15 +88,15 @@ public class FoodSanitizeTests
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task Legacy_MarkupOnlyFields_AreStoredAsSent()
+    public async Task Legacy_MarkupOnlyFields_AreSanitizedToNothing()
     {
         var stored = await CreateAsync(
             new Food { Type = "food", Name = "<script>alert(3)</script>", Unit = "<script>alert(4)</script>" },
             FoodWriteMode.Legacy
         );
 
-        stored.Name.Should().Be("<script>alert(3)</script>");
-        stored.Unit.Should().Be("<script>alert(4)</script>");
+        stored.Name.Should().BeEmpty();
+        stored.Unit.Should().BeEmpty();
     }
 
     private async Task<Food> UpdateAsync(Food food, FoodWriteMode mode)
@@ -133,24 +134,11 @@ public class FoodSanitizeTests
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task Legacy_Update_StoresTextAsSent()
-    {
-        var stored = await UpdateAsync(
-            new Food { Type = "food", Name = "<script>alert(3)</script>", Unit = "<script>alert(4)</script>" },
-            FoodWriteMode.Legacy
-        );
-
-        stored.Name.Should().Be("<script>alert(3)</script>");
-        stored.Unit.Should().Be("<script>alert(4)</script>");
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
     public async Task Native_Batch_SkipsAFoodWhoseNameIsMarkupOnlyAndCreatesTheRest()
     {
         _repository
-            .Setup(r => r.CreateFoodAsync(It.IsAny<IEnumerable<Food>>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((IEnumerable<Food> foods, CancellationToken _) => _stored = foods.ToList());
+            .Setup(r => r.CreateFoodAsync(It.IsAny<IEnumerable<Food>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IEnumerable<Food> foods, WriteOrigin _, CancellationToken _) => _stored = foods.ToList());
 
         var created = await Controllers.FoodServices.Over(_repository.Object).CreateFoodAsync(
             [new Food { Name = "Apple" }, new Food { Name = "<script>alert(3)</script>" }, new Food { Name = "Pear" }],
@@ -166,8 +154,8 @@ public class FoodSanitizeTests
     public async Task Native_Batch_OfOnlyRefusedFoods_CreatesNothingAndDoesNotThrow()
     {
         _repository
-            .Setup(r => r.CreateFoodAsync(It.IsAny<IEnumerable<Food>>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((IEnumerable<Food> foods, CancellationToken _) => _stored = foods.ToList());
+            .Setup(r => r.CreateFoodAsync(It.IsAny<IEnumerable<Food>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IEnumerable<Food> foods, WriteOrigin _, CancellationToken _) => _stored = foods.ToList());
 
         var created = await Controllers.FoodServices.Over(_repository.Object).CreateFoodAsync(
             [new Food { Name = "<script>alert(3)</script>" }],
@@ -186,7 +174,7 @@ public class FoodSanitizeTests
         var create = () => service.CreateNativeFoodAsync(new Food { Name = "<script>alert(3)</script>" });
 
         await create.Should().ThrowAsync<FoodNameRequiredException>();
-        _repository.Verify(r => r.CreateFoodAsync(It.IsAny<IEnumerable<Food>>(), It.IsAny<CancellationToken>()), Times.Never);
+        _repository.Verify(r => r.CreateFoodAsync(It.IsAny<IEnumerable<Food>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -194,8 +182,8 @@ public class FoodSanitizeTests
     public async Task CreateNative_StoresTheSanitisedFood()
     {
         _repository
-            .Setup(r => r.CreateFoodAsync(It.IsAny<IEnumerable<Food>>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((IEnumerable<Food> foods, CancellationToken _) => _stored = foods.ToList());
+            .Setup(r => r.CreateFoodAsync(It.IsAny<IEnumerable<Food>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IEnumerable<Food> foods, WriteOrigin _, CancellationToken _) => _stored = foods.ToList());
 
         var created = await Controllers.FoodServices.Over(_repository.Object)
             .CreateNativeFoodAsync(new Food { Name = " Apple <script>alert(1)</script> " });

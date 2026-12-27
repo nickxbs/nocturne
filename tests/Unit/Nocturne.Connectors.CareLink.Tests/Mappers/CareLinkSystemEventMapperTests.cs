@@ -16,10 +16,9 @@ public class CareLinkSystemEventMapperTests
         {
             Type = "PUMP_ALERT", Code = 102, Datetime = "2024-01-15T14:30:00", Flash = true,
         };
-        var serverTimeMs = new DateTimeOffset(2024, 1, 15, 13, 30, 0, TimeSpan.Zero).ToUnixTimeMilliseconds();
         var pumpOffsetMs = TimeSpan.FromHours(1).TotalMilliseconds;
 
-        var result = CareLinkSystemEventMapper.Map(alarm, pumpOffsetMs, serverTimeMs);
+        var result = CareLinkSystemEventMapper.Map(alarm, pumpOffsetMs);
 
         result.Should().NotBeNull();
         result!.EventType.Should().Be(SystemEventType.Alarm);
@@ -31,14 +30,14 @@ public class CareLinkSystemEventMapperTests
     [Fact]
     public void Map_ReturnsNull_WhenAlarmIsNull()
     {
-        CareLinkSystemEventMapper.Map(null, 0, 0).Should().BeNull();
+        CareLinkSystemEventMapper.Map(null, 0).Should().BeNull();
     }
 
     [Fact]
     public void Map_ReturnsNull_WhenDatetimeIsMissing()
     {
         var alarm = new CareLinkAlarm { Type = "ALERT", Code = 1 };
-        CareLinkSystemEventMapper.Map(alarm, 0, 0).Should().BeNull();
+        CareLinkSystemEventMapper.Map(alarm, 0).Should().BeNull();
     }
 
     [Fact]
@@ -114,8 +113,42 @@ public class CareLinkSystemEventMapperTests
     }
 
     [Fact]
+    public void MapNotifications_LeavesOutOnlyTheNotification_WithoutATime()
+    {
+        var history = new CareLinkNotificationHistory
+        {
+            ActiveNotifications =
+            [
+                new CareLinkNotification { ReferenceGUID = "a", Type = "ALERT" },
+                new CareLinkNotification { ReferenceGUID = "b", Type = "ALERT", TriggeredDateTime = "2026-06-10T11:00:00" },
+            ],
+        };
+
+        CareLinkSystemEventMapper.MapNotifications(history, 0)
+            .Should().ContainSingle().Which.OriginalId.Should().Be("carelink_notification_b");
+    }
+
+    [Fact]
     public void MapNotifications_ReturnsEmpty_WhenHistoryIsNull()
     {
         CareLinkSystemEventMapper.MapNotifications(null, 0).Should().BeEmpty();
+    }
+
+    [Fact]
+    public void MapNotifications_DatesAClearedNotification_WhenItWasTriggered()
+    {
+        var history = new CareLinkNotificationHistory
+        {
+            ClearedNotifications =
+            [
+                new CareLinkNotification
+                {
+                    ReferenceGUID = "a", Type = "ALERT", TriggeredDateTime = "2026-06-10T11:00:00", DateTime = "2026-06-10T11:45:00",
+                },
+            ],
+        };
+
+        CareLinkSystemEventMapper.MapNotifications(history, 0).Should().ContainSingle()
+            .Which.Mills.Should().Be(new DateTimeOffset(2026, 6, 10, 11, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds());
     }
 }

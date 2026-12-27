@@ -15,7 +15,7 @@ const EXCURSION = "33333333-3333-3333-3333-333333333333";
 
 function adapterOver(
   outcome: AlertAcknowledgementOutcome | undefined,
-  extra: { acknowledgedBy?: string; alreadyAcknowledged?: boolean } = {},
+  extra: { acknowledgedBy?: string; alreadyAcknowledged?: boolean } = {}
 ) {
   const acknowledgeAsLinkedMember = vi.fn().mockResolvedValue({ outcome, ...extra });
   const acknowledge = vi.fn();
@@ -39,22 +39,42 @@ const request = (excursionId: string | undefined) => ({
   acknowledgedBy: "Sam Tester",
 });
 
+describe("buildBotApiClient getLinkDisplay", () => {
+  it("asks for the display of the chat account's link", async () => {
+    const display = { glucoseUnits: "Mmol", timeZone: "America/New_York" };
+    const getLinkDisplay = vi.fn().mockResolvedValue(display);
+    const bot = buildBotApiClient({
+      chatIdentityDirectory: { getLinkDisplay },
+    } as unknown as ApiClient);
+
+    await expect(bot.directory.getLinkDisplay(LINK, "discord", "chat-user-1", true)).resolves.toBe(
+      display
+    );
+    expect(getLinkDisplay).toHaveBeenCalledExactlyOnceWith(
+      LINK,
+      "discord",
+      "chat-user-1",
+      true,
+      undefined
+    );
+  });
+});
+
 describe("buildBotApiClient acknowledgeAsLinkedMember", () => {
   it.each([
     [AlertAcknowledgementOutcome.Muted, "muted"],
     [AlertAcknowledgementOutcome.Closed, "closed"],
   ])("acknowledges through the linked member and reports %s", async (wire, expected) => {
-    const { bot, acknowledgeAsLinkedMember, acknowledge, acknowledgeExcursion } =
-      adapterOver(wire);
+    const { bot, acknowledgeAsLinkedMember, acknowledge, acknowledgeExcursion } = adapterOver(wire);
 
-    await expect(
-      bot.alerts.acknowledgeAsLinkedMember(LINK, request(EXCURSION)),
-    ).resolves.toEqual({ outcome: expected });
+    await expect(bot.alerts.acknowledgeAsLinkedMember(LINK, request(EXCURSION))).resolves.toEqual({
+      outcome: expected,
+    });
 
     expect(acknowledgeAsLinkedMember).toHaveBeenCalledExactlyOnceWith(
       LINK,
       request(EXCURSION),
-      undefined,
+      undefined
     );
     expect(acknowledge).not.toHaveBeenCalled();
     expect(acknowledgeExcursion).not.toHaveBeenCalled();
@@ -66,9 +86,7 @@ describe("buildBotApiClient acknowledgeAsLinkedMember", () => {
       alreadyAcknowledged: true,
     });
 
-    await expect(
-      bot.alerts.acknowledgeAsLinkedMember(LINK, request(EXCURSION)),
-    ).resolves.toEqual({
+    await expect(bot.alerts.acknowledgeAsLinkedMember(LINK, request(EXCURSION))).resolves.toEqual({
       outcome: "acknowledged",
       acknowledgedBy: "Alex Owner",
       alreadyAcknowledged: true,
@@ -76,24 +94,34 @@ describe("buildBotApiClient acknowledgeAsLinkedMember", () => {
   });
 
   it("sends no excursion for a request addressing the whole tenant", async () => {
-    const { bot, acknowledgeAsLinkedMember } = adapterOver(
-      AlertAcknowledgementOutcome.Muted,
-    );
+    const { bot, acknowledgeAsLinkedMember } = adapterOver(AlertAcknowledgementOutcome.Muted);
 
     await bot.alerts.acknowledgeAsLinkedMember(LINK, request(undefined));
 
     expect(acknowledgeAsLinkedMember).toHaveBeenCalledExactlyOnceWith(
       LINK,
       request(undefined),
-      undefined,
+      undefined
     );
   });
 
   it("fails rather than guess when the response carries no outcome", async () => {
     const { bot } = adapterOver(undefined);
 
-    await expect(
-      bot.alerts.acknowledgeAsLinkedMember(LINK, request(EXCURSION)),
-    ).rejects.toThrow("Acknowledge response carried no outcome");
+    await expect(bot.alerts.acknowledgeAsLinkedMember(LINK, request(EXCURSION))).rejects.toThrow(
+      "Acknowledge response carried no outcome"
+    );
+  });
+});
+
+describe("buildBotApiClient getSummary", () => {
+  it("returns the summary of the site as it came", async () => {
+    const summary = { current: { sgv: 112, mills: 1 } };
+    const getSummary = vi.fn().mockResolvedValue(summary);
+    const bot = buildBotApiClient({ summary: { getSummary } } as unknown as ApiClient);
+    const { signal } = new AbortController();
+
+    expect(await bot.summary.getSummary(3, true, signal)).toBe(summary);
+    expect(getSummary).toHaveBeenCalledExactlyOnceWith(3, true, signal);
   });
 });

@@ -1,8 +1,12 @@
 using System.Collections.Concurrent;
 using System.ComponentModel.DataAnnotations;
 using System.Reflection;
+using System.Text.Json.Serialization;
 using Nocturne.Connectors.Core.Extensions;
 using Nocturne.Connectors.Core.Interfaces;
+using Nocturne.Connectors.Core.Utilities;
+using Nocturne.Core.Models.Connectors;
+using Nocturne.Core.Models.Services;
 using Nocturne.Core.Models.V4;
 
 namespace Nocturne.Connectors.Core.Models;
@@ -85,8 +89,16 @@ public abstract class BaseConnectorConfiguration : IConnectorConfiguration
     [ConnectorProperty(ConnectorPropertyKey.SyncActivity, DefaultValue = "true")]
     public bool SyncActivity { get; set; } = true;
 
-    [ConnectorProperty(ConnectorPropertyKey.SyncFood, DefaultValue = "true")]
+    /// <remarks>
+    /// No attribute default: binding a configuration section would apply it over a connector's own,
+    /// and a connector that starts with meals off must keep them off until a person selects them.
+    /// </remarks>
+    [ConnectorProperty(ConnectorPropertyKey.SyncFood)]
     public bool SyncFood { get; set; } = true;
+
+    /// <remarks>No attribute default, as <see cref="SyncFood"/>.</remarks>
+    [ConnectorProperty(ConnectorPropertyKey.SyncHydration)]
+    public bool SyncHydration { get; set; } = true;
 
     /// <summary>
     ///     Override for active threshold (minutes). 0 = use connector default.
@@ -99,6 +111,41 @@ public abstract class BaseConnectorConfiguration : IConnectorConfiguration
     /// </summary>
     [ConnectorProperty(ConnectorPropertyKey.StaleThresholdMinutes)]
     public int StaleThresholdMinutes { get; set; } = 0;
+
+    private ConnectorSyncReason? _notSyncingReason;
+    private string? _notSyncingDetail;
+    private IReadOnlyList<string> _unreadableAddresses = [];
+
+    /// <summary>
+    ///     Why the loader set <see cref="Enabled"/> to false, or null when the person turned the connector
+    ///     off (<see cref="ConnectorSyncReason.TurnedOff"/>). Set when the tenant's configuration is
+    ///     loaded, never bound or stored.
+    /// </summary>
+    [JsonIgnore]
+    public ConnectorSyncReason? NotSyncingReason => _notSyncingReason;
+
+    /// <summary>What <see cref="StopSyncing"/> was told beside the reason, for the log and the stored health.</summary>
+    [JsonIgnore]
+    public string? NotSyncingDetail => _notSyncingDetail;
+
+    /// <summary>Stops the connector syncing, for <paramref name="reason"/> (<see cref="NotSyncingReason"/>).</summary>
+    public void StopSyncing(ConnectorSyncReason reason, string? detail = null)
+    {
+        Enabled = false;
+        _notSyncingReason = reason;
+        _notSyncingDetail = detail;
+    }
+
+    /// <summary>
+    ///     The keys of the stored addresses that do not decrypt under the current instance key and
+    ///     that the connector cannot read as blank
+    ///     (<see cref="ConnectorPropertyAttribute.BlankFallsBackToTenantAddress"/>). Set when the
+    ///     tenant's configuration is read, never bound or stored. A connector holding one does not run.
+    /// </summary>
+    [JsonIgnore]
+    public IReadOnlyList<string> UnreadableAddresses => _unreadableAddresses;
+
+    internal void HoldUnreadableAddresses(IReadOnlyList<string> keys) => _unreadableAddresses = keys;
 
     /// <summary>
     ///     Whether this configuration has <paramref name="type"/> switched on. A data type with no
@@ -143,6 +190,22 @@ public abstract class BaseConnectorConfiguration : IConnectorConfiguration
     public bool HasRequiredConfiguration() => MissingRequiredProperties().Count == 0;
 
     /// <summary>
+    ///     How far back the source serves records under this configuration: the registration's
+    ///     <see cref="ConnectorRegistrationAttribute.HistoryReach"/>, unless a setting changes the
+    ///     protocol the connector reads the source with. A range naming no lower bound starts at it
+    ///     and the connector dialogs show it.
+    /// </summary>
+    public virtual ConnectorHistoryReach HistoryReach() =>
+        ConnectorRegistrationAttribute.Find(GetType())?.HistoryReach ?? ConnectorHistoryReach.Whole;
+
+    /// <summary>
+    ///     Where a re-correction of already-imported data starts when this configuration has the
+    ///     connector read local clock time through the tenant's time zone history, or null when it does
+    ///     not. A connector that reads the history overrides it.
+    /// </summary>
+    public virtual DateTime? TimelineReadFrom(DateTime now) => null;
+
+    /// <summary>
     ///     The display names of the required properties that have no value, so a caller can say which
     ///     ones are missing rather than only that something is.
     /// </summary>
@@ -157,6 +220,21 @@ public abstract class BaseConnectorConfiguration : IConnectorConfiguration
 
         return missing;
     }
+
+    /// <summary>
+    ///     The key names (<see cref="ConnectorPropertyAttribute.GetKeyName"/>) of the
+    ///     <see cref="ConnectorPropertyAttribute.SentInHeader"/> properties whose value is outside
+    ///     <see cref="ConnectorHeaderValue"/>.
+    /// </summary>
+    public IReadOnlyList<string> PropertiesNoHeaderCarries() =>
+    [
+        .. GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Select(property => (Property: property, Attribute: property.GetCustomAttribute<ConnectorPropertyAttribute>()))
+            .Where(p => p.Attribute is { SentInHeader: true }
+                && p.Property.GetValue(this) is string value
+                && !ConnectorHeaderValue.Carries(value))
+            .Select(p => p.Attribute!.GetKeyName()),
+    ];
 
     /// <summary>
     ///     Enumerates the properties required via [Required] or [ConnectorProperty(Required = true)],

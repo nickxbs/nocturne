@@ -1,3 +1,4 @@
+using Nocturne.Core.Models;
 using Nocturne.API.Tests.Infrastructure;
 using FluentAssertions;
 using Microsoft.AspNetCore.Http;
@@ -8,6 +9,7 @@ using Nocturne.API.Controllers.V4.Health;
 using Nocturne.API.Extensions;
 using Nocturne.API.Services.Caching;
 using Nocturne.API.Services.Devices;
+using Nocturne.API.Services.Glucose;
 using Nocturne.Core.Contracts.Devices;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Contracts.V4.Repositories;
@@ -16,6 +18,7 @@ using Nocturne.Core.Models.Projections;
 using Nocturne.Core.Models.V4;
 using Xunit;
 using Nocturne.Core.Contracts.V4;
+using Nocturne.Tests.Shared.Infrastructure;
 
 namespace Nocturne.API.Tests.Controllers.V4;
 
@@ -29,12 +32,13 @@ public class PatientRecordControllerTests
     private readonly Mock<IDeviceReattributionService> _reattribution;
     private readonly Mock<ISensorSessionInferenceRunner> _sessionInference = new();
     private readonly Mock<ISensorSessionInferenceService> _inference = new();
-    private readonly Mock<ITenantAccessor> _tenantAccessor = new();
     private readonly Mock<ITenantCache> _tenantCache = new();
+    private readonly Mock<IPrimaryCgm> _primaryCgm = new();
     private readonly Mock<IDeviceTrackerProvisioner> _trackerProvisioner = new();
     private readonly PatientRecordController _controller;
 
     private static readonly TenantContext Tenant = new(Guid.NewGuid(), "sleepy", "Sleepy", true, IsDemo: false);
+    private readonly SettableTenantAccessor _tenantAccessor = new(Tenant);
 
     public PatientRecordControllerTests()
     {
@@ -48,21 +52,18 @@ public class PatientRecordControllerTests
         _controller = new PatientRecordController(
             _recordRepo.Object,
             _deviceRepo.Object,
+            _primaryCgm.Object,
             _insulinRepo.Object,
-            _deviceService.Object,
             _sensorGlucoseRepo.Object,
-            _reattribution.Object,
-            _sessionInference.Object,
+            new PatientDeviceHistory(
+                _deviceService.Object, _reattribution.Object, _sessionInference.Object, _tenantAccessor,
+                NullLogger<PatientDeviceHistory>.Instance),
             _trackerProvisioner.Object,
-            _tenantAccessor.Object,
-            _tenantCache.Object,
-            TempBasalTestDeps.NoReresolution(),
-            NullLogger<PatientRecordController>.Instance)
+            _tenantCache.Object)
         {
             ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() },
         };
 
-        _tenantAccessor.Setup(t => t.Context).Returns(Tenant);
         _sessionInference
             .Setup(r => r.RunAsync(
                 It.IsAny<TenantContext>(), It.IsAny<Func<ISensorSessionInferenceService, CancellationToken, Task>>(),
@@ -85,6 +86,94 @@ public class PatientRecordControllerTests
     };
 
     [Fact]
+    public async Task GetCarbAbsorptionRate_ReadsTheTenantsOwnRate()
+    {
+        _recordRepo.Setup(r => r.GetCarbAbsorptionRateAsync(It.IsAny<CancellationToken>())).ReturnsAsync(25);
+
+        var result = await _controller.GetCarbAbsorptionRate(CancellationToken.None);
+
+        result.Result.Should().BeOfType<OkObjectResult>().Which.Value.Should()
+            .Be(new CarbAbsorptionRateSetting { GramsPerHour = 25 });
+    }
+
+    [Fact]
+    public async Task SetCarbAbsorptionRate_StoresIt()
+    {
+        var result = await _controller.SetCarbAbsorptionRate(new CarbAbsorptionRateSetting { GramsPerHour = 25 }, CancellationToken.None);
+
+        result.Result.Should().BeOfType<OkObjectResult>();
+        _recordRepo.Verify(r => r.SetCarbAbsorptionRateAsync(25, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task GetTargetGroup_ReadsTheGroupThePersonIsJudgedAgainst()
+    {
+        _recordRepo.Setup(r => r.GetTargetPopulationAsync(It.IsAny<CancellationToken>())).ReturnsAsync(DiabetesPopulation.Elderly);
+
+        var result = await _controller.GetTargetGroup(CancellationToken.None);
+
+        var state = result.Result.Should().BeOfType<OkObjectResult>().Which.Value.Should().BeOfType<TargetGroupState>().Subject;
+        state.Group.Should().Be(DiabetesPopulation.Elderly);
+        state.Default.Should().Be(TargetGroups.Default);
+        state.Choices.Select(c => c.Group).Should().Equal(TargetGroups.Choices);
+        state.Choices.Should().OnlyContain(c => c.Targets.TargetLow == ClinicalTargets.ForPopulation(c.Group).TargetLow
+            && c.Targets.TargetHigh == ClinicalTargets.ForPopulation(c.Group).TargetHigh
+            && c.Targets.TargetTIR == ClinicalTargets.ForPopulation(c.Group).TargetTIR);
+    }
+
+    [Fact]
+    public async Task SetTargetGroup_StoresItAndClearsTheStatisticsCache()
+    {
+        _recordRepo.Setup(r => r.GetTargetPopulationAsync(It.IsAny<CancellationToken>())).ReturnsAsync(DiabetesPopulation.Pregnancy);
+
+        var result = await _controller.SetTargetGroup(new TargetGroupSetting { Group = DiabetesPopulation.Pregnancy }, CancellationToken.None);
+
+        result.Result.Should().BeOfType<OkObjectResult>().Which.Value.Should().BeOfType<TargetGroupState>()
+            .Which.Group.Should().Be(DiabetesPopulation.Pregnancy);
+        _recordRepo.Verify(r => r.SetTargetGroupAsync(DiabetesPopulation.Pregnancy, It.IsAny<CancellationToken>()), Times.Once);
+        _tenantCache.Verify(c => c.RemoveFamilyAsync(TenantCacheFamily.Statistics, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task SetTargetGroup_ClearingItReadsAsTheDefault()
+    {
+        _recordRepo.Setup(r => r.GetTargetPopulationAsync(It.IsAny<CancellationToken>())).ReturnsAsync(TargetGroups.Default);
+
+        var result = await _controller.SetTargetGroup(new TargetGroupSetting { Group = null }, CancellationToken.None);
+
+        result.Result.Should().BeOfType<OkObjectResult>().Which.Value.Should().BeOfType<TargetGroupState>()
+            .Which.Group.Should().Be(TargetGroups.Default);
+        _recordRepo.Verify(r => r.SetTargetGroupAsync(null, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task SetTargetGroup_ARefusedGroup_ReachesTheRefusalFilterAndKeepsTheCache()
+    {
+        _recordRepo.Setup(r => r.SetTargetGroupAsync((DiabetesPopulation)2, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new InputRefusedException("not a choice"));
+
+        var act = () => _controller.SetTargetGroup(new TargetGroupSetting { Group = (DiabetesPopulation)2 }, CancellationToken.None);
+
+        await act.Should().ThrowAsync<InputRefusedException>();
+        _tenantCache.Verify(c => c.RemoveFamilyAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task SetCarbAbsorptionRate_AndSetTargetGroup_LetADefectReachTheErrorHandler()
+    {
+        _recordRepo.Setup(r => r.SetCarbAbsorptionRateAsync(It.IsAny<int?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new ArgumentException("a defect"));
+        _recordRepo.Setup(r => r.SetTargetGroupAsync(It.IsAny<DiabetesPopulation?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new ArgumentException("a defect"));
+
+        var rate = () => _controller.SetCarbAbsorptionRate(new CarbAbsorptionRateSetting { GramsPerHour = 30 }, CancellationToken.None);
+        var group = () => _controller.SetTargetGroup(new TargetGroupSetting { Group = null }, CancellationToken.None);
+
+        await rate.Should().ThrowAsync<ArgumentException>();
+        await group.Should().ThrowAsync<ArgumentException>();
+    }
+
+    [Fact]
     public async Task CreateDevice_ForACgm_InfersItsSensorSessionHistoryForTheTenant()
     {
         GivenCreateEchoes();
@@ -95,42 +184,6 @@ public class PatientRecordControllerTests
         _sessionInference.Verify(r => r.RunAsync(
             Tenant, It.IsAny<Func<ISensorSessionInferenceService, CancellationToken, Task>>(), It.IsAny<CancellationToken>()), Times.Once);
         _inference.Verify(i => i.InferHistoryAsync(device, It.IsAny<CancellationToken>()), Times.Once);
-    }
-
-    private void GivenStoredRecord(string? timezone) =>
-        _recordRepo.Setup(x => x.GetAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new PatientRecord { Timezone = timezone });
-
-    private void GivenUpdateEchoes() =>
-        _recordRepo
-            .Setup(x => x.UpdateAsync(It.IsAny<PatientRecord>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((PatientRecord m, WriteOrigin _, CancellationToken _) => m);
-
-    [Theory]
-    [InlineData("Australia/Sydney", "Europe/London")]
-    [InlineData(null, "Europe/London")]
-    [InlineData("Australia/Sydney", null)]
-    public async Task UpdatePatientRecord_ChangingTheTimezone_ClearsTheWholeEHbA1cFamily(string? stored, string? edited)
-    {
-        GivenStoredRecord(stored);
-        GivenUpdateEchoes();
-
-        await _controller.UpdatePatientRecord(new PatientRecord { Timezone = edited });
-
-        _tenantCache.Verify(c => c.RemoveFamilyAsync(TenantCacheFamily.EHbA1c, It.IsAny<CancellationToken>()), Times.Once);
-        _tenantCache.VerifyNoOtherCalls();
-    }
-
-    [Theory]
-    [InlineData("Australia/Sydney")]
-    [InlineData(null)]
-    public async Task UpdatePatientRecord_KeepingTheTimezone_ClearsNothing(string? timezone)
-    {
-        GivenStoredRecord(timezone);
-        GivenUpdateEchoes();
-
-        await _controller.UpdatePatientRecord(new PatientRecord { Timezone = timezone });
-
-        _tenantCache.VerifyNoOtherCalls();
     }
 
     private void GivenStored(PatientDevice device) =>
@@ -453,5 +506,71 @@ public class PatientRecordControllerTests
         captured.Should().NotBeNull();
         captured.Should().Contain((a, 0));
         captured.Should().Contain((b, 1));
+    }
+
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, true)]
+    public async Task CreateInsulin_IsPrimaryWhenNoCurrentPrimarySharesItsRoleOrWhenAsked(
+        bool primaryRecorded, bool askedPrimary, bool expectedPrimary)
+    {
+        var basal = new PatientInsulin { Id = Guid.NewGuid(), Role = InsulinRole.Basal, IsCurrent = true, IsPrimary = true, Dia = 24 };
+        var bolus = new PatientInsulin { Id = Guid.NewGuid(), Role = InsulinRole.Bolus, IsCurrent = true, IsPrimary = primaryRecorded, Dia = 4 };
+        _insulinRepo.Setup(r => r.GetCurrentAsync(It.IsAny<CancellationToken>())).ReturnsAsync([basal, bolus]);
+        PatientInsulin? sent = null;
+        _insulinRepo
+            .Setup(r => r.CreateAsync(It.IsAny<PatientInsulin>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .Callback<PatientInsulin, WriteOrigin, CancellationToken>((m, _, _) => sent = m)
+            .ReturnsAsync((PatientInsulin m, WriteOrigin _, CancellationToken _) => m);
+
+        await _controller.CreateInsulin(new PatientInsulin
+        {
+            Id = Guid.NewGuid(), Name = "Humalog", Role = InsulinRole.Bolus, IsCurrent = true, Dia = 4, IsPrimary = askedPrimary,
+        });
+
+        sent!.IsPrimary.Should().Be(expectedPrimary);
+        _insulinRepo.Verify(r => r.SetPrimaryAsync(sent.Id, It.IsAny<CancellationToken>()), expectedPrimary ? Times.Once() : Times.Never());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SetPrimaryCgm_RefusesADeviceThatIsNotInUse(bool named)
+    {
+        var id = Guid.NewGuid();
+        _primaryCgm.Setup(p => p.NameAsync(id, WriteOrigin.Live, It.IsAny<CancellationToken>())).ReturnsAsync(named);
+
+        var result = await _controller.SetPrimaryCgm(new SetPrimaryCgmRequest(id));
+
+        ((Microsoft.AspNetCore.Mvc.Infrastructure.IStatusCodeActionResult)result).StatusCode.Should().Be(named ? 204 : 400);
+    }
+
+    [Fact]
+    public async Task ReorderDevices_KeepsThePrimaryFirst_AndReturnsWhereItEndedUp()
+    {
+        var (primary, other) = (Cgm(), Cgm());
+        primary.Rank = 1;
+        other.Rank = 0;
+        var moved = new PatientDevice { Id = primary.Id, DeviceCategory = DeviceCategory.CGM, Rank = -1 };
+        _deviceRepo.Setup(r => r.ReorderAsync(It.IsAny<IReadOnlyList<(Guid, int)>>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([other, primary]);
+        _primaryCgm.Setup(p => p.KeepFirstAsync(WriteOrigin.Live, It.IsAny<CancellationToken>())).ReturnsAsync(moved);
+
+        var result = await _controller.ReorderDevices([new DeviceRankAssignment(other.Id, 0), new DeviceRankAssignment(primary.Id, 1)]);
+
+        result.Result.Should().BeOfType<OkObjectResult>().Which.Value.Should().BeAssignableTo<IEnumerable<PatientDevice>>()
+            .Which.Should().Equal(other, moved);
+    }
+
+    [Fact]
+    public async Task AWriteOfADevice_KeepsThePrimaryFirst()
+    {
+        GivenCreateEchoes();
+        await _controller.CreateDevice(Cgm());
+        var device = Cgm();
+        await _controller.UpdateDevice(device.Id, device);
+
+        _primaryCgm.Verify(p => p.KeepFirstAsync(WriteOrigin.Live, It.IsAny<CancellationToken>()), Times.Exactly(2));
     }
 }

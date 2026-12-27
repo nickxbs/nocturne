@@ -15,6 +15,7 @@ using DirectGrantLookup = Nocturne.Core.Models.Authorization.DirectGrantLookup;
 using OAuthGrantEdit = Nocturne.Core.Models.Authorization.OAuthGrantEdit;
 using OAuthGrantRecord = Nocturne.Core.Models.Authorization.OAuthGrantRecord;
 using OAuthGrantTypes = Nocturne.Core.Models.Authorization.OAuthGrantTypes;
+using InputRefusedException = Nocturne.Core.Models.InputRefusedException;
 using Scope = Nocturne.Core.Models.Authorization.Scope;
 using ScopeTranslator = Nocturne.Core.Models.Authorization.ScopeTranslator;
 
@@ -92,7 +93,10 @@ public class AuthorizationService : IAuthorizationService, IDisposable
     public async Task<AuthorizationResponse?> GenerateJwtFromAccessTokenAsync(string accessToken)
     {
         _logger.LogDebug("Generating JWT for access token");
-        return await GenerateJwtFromDirectGrantAsync(accessToken);
+        // Nightguard sends the whole "token=..." of a token link as the path segment.
+        const string linkPrefix = "token=";
+        return await GenerateJwtFromDirectGrantAsync(
+            accessToken.StartsWith(linkPrefix, StringComparison.Ordinal) ? accessToken[linkPrefix.Length..] : accessToken);
     }
 
     /// <summary>
@@ -371,7 +375,6 @@ public class AuthorizationService : IAuthorizationService, IDisposable
         try
         {
             var label = subject.Name ?? "Unknown";
-            _logger.LogDebug("Creating new subject: {Name}", label);
 
             var deviceSubjectId = await _subjects.EnsureDeviceSubjectAsync(CancellationToken.None);
             var scopes = await ResolveScopesAsync(subject.Roles);
@@ -381,9 +384,8 @@ public class AuthorizationService : IAuthorizationService, IDisposable
             // request. Also catches a roles list Nocturne has no translation for.
             if (scopes.Count == 0)
             {
-                throw new ArgumentException(
-                    "A subject needs at least one role that maps to a Nocturne permission.",
-                    nameof(subject));
+                throw new InputRefusedException(
+                    "A subject needs at least one role that maps to a Nocturne permission.");
             }
 
             var result = await _directGrantService.CreateAsync(
@@ -391,21 +393,20 @@ public class AuthorizationService : IAuthorizationService, IDisposable
                 deviceSubjectId,
                 label,
                 [.. scopes],
-                expiresAt: maker?.AccessEndsAt,
+                expiresAt: null,
                 // A clamped caller may not mint a token wider than itself; see
                 // HttpContextExtensions.IsCallerHistoryClamped.
                 limitTo24Hours: _categoryReadContext.IsHistoryClamped,
                 ipAddress: null,
                 userAgent: null,
-                createdBySubjectId: maker?.SubjectId);
+                maker: maker);
 
             if (result.Response is not { } created)
             {
-                throw new ArgumentException(
-                    result.Error ?? "The subject could not be created.", nameof(subject));
+                throw new InputRefusedException(result.Error ?? "The subject could not be created.");
             }
 
-            _logger.LogDebug("Successfully created subject: {Name} with ID: {Id}", label, created.Id);
+            _logger.LogDebug("Successfully created subject: {Id}", created.Id);
 
             return new Subject
             {
@@ -418,9 +419,9 @@ public class AuthorizationService : IAuthorizationService, IDisposable
                 AccessToken = created.Token,
             };
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not MemberAccessChangedException)
         {
-            _logger.LogError(ex, "Error creating subject: {Name}", subject.Name);
+            _logger.LogError(ex, "Error creating subject");
             throw;
         }
     }
@@ -467,9 +468,8 @@ public class AuthorizationService : IAuthorizationService, IDisposable
                 // nothing said about why.
                 if (scopes.Count == 0)
                 {
-                    throw new ArgumentException(
-                        "A subject needs at least one role that maps to a Nocturne permission.",
-                        nameof(subject));
+                    throw new InputRefusedException(
+                        "A subject needs at least one role that maps to a Nocturne permission.");
                 }
 
                 edit = edit with { Scopes = Scope.NormalizeForStorage(scopes) };
@@ -714,15 +714,6 @@ public class AuthorizationService : IAuthorizationService, IDisposable
             _logger.LogError(ex, "Error deleting role: {Id}", id);
             throw;
         }
-    }
-
-    /// <summary>
-    /// Generate a secure access token
-    /// </summary>
-    /// <returns>Access token string</returns>
-    private static string GenerateAccessToken()
-    {
-        return Guid.CreateVersion7().ToString("N") + "-" + Guid.CreateVersion7().ToString("N");
     }
 
     /// <summary>

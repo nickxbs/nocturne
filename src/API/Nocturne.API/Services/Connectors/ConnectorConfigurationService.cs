@@ -1,8 +1,6 @@
 using System.Reflection;
 using System.Text.Json;
-using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.Hosting;
-using Microsoft.Extensions.Logging;
+using System.Text.Json.Nodes;
 using Nocturne.API.Hubs;
 using Nocturne.Connectors.Core.Extensions;
 using Nocturne.Connectors.Core.Interfaces;
@@ -10,22 +8,22 @@ using Nocturne.Connectors.Core.Models;
 using Nocturne.Connectors.Core.Services;
 using Nocturne.Connectors.Core.Utilities;
 using Nocturne.Core.Contracts.Audit;
-using Nocturne.Core.Contracts.Auth;
 using Nocturne.Core.Contracts.Connectors;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.Configuration;
 using Nocturne.Core.Models.Connectors;
+using Nocturne.Core.Models.Services;
 using Nocturne.API.Services.Realtime;
 
 namespace Nocturne.API.Services.Connectors;
 
 /// <summary>
 /// Domain service for connector configuration management. Stores and retrieves per-tenant connector
-/// configuration in the database, merging database-stored JSON with environment-variable secrets at
-/// read time so that sensitive credentials never persist in the database.
+/// configuration in the database. Secrets and full addresses are stored encrypted through
+/// <see cref="ISecretEncryptionService"/>, apart from the runtime configuration.
 /// </summary>
 /// <seealso cref="IConnectorConfigurationService"/>
-public class ConnectorConfigurationService : IConnectorConfigurationService
+public class ConnectorConfigurationService : IConnectorConfigurationService, IConnectorConfigurationGuard
 {
     private readonly IConnectorConfigurationRepository _configurations;
     private readonly ISubjectRepository _subjects;
@@ -47,7 +45,7 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
     /// <param name="configurations">The tenant's stored connector configurations, secrets and health.</param>
     /// <param name="subjects">Tells whether the caller is the demo account, and gives the device subject an adopted secret belongs to.</param>
     /// <param name="grants">The stored grants, which a saved Nightscout secret is adopted into.</param>
-    /// <param name="encryptionService">Encrypts connector secrets on save and decrypts them on read.</param>
+    /// <param name="encryptionService">Encrypts connector secrets and addresses on save and decrypts them on read.</param>
     /// <param name="broadcastService">Broadcasts each configuration change to connected clients.</param>
     /// <param name="auditContext">Gives the calling subject, which a demo account's write and a secret's adoption are decided on.</param>
     /// <param name="configuration">The application configuration a connector's effective configuration is bound from.</param>
@@ -84,6 +82,12 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
     /// <inheritdoc />
     public async Task<ConnectorConfigurationResponse?> GetConfigurationAsync(
         string connectorName,
+        CancellationToken ct = default) =>
+        (await GetStoredAsync(connectorName, ct))?.Response;
+
+    /// <inheritdoc />
+    public async Task<StoredConnectorConfiguration?> GetStoredAsync(
+        string connectorName,
         CancellationToken ct = default)
     {
         var entity = await _configurations.FindAsync(connectorName, ct);
@@ -94,23 +98,41 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
             return null;
         }
 
-        var response = new ConnectorConfigurationResponse
-        {
-            ConnectorName = entity.ConnectorName,
-            Configuration = JsonDocument.Parse(entity.ConfigurationJson),
-            SchemaVersion = entity.SchemaVersion,
-            IsActive = ConnectorEnabledKey.IsEnabled(entity.ConfigurationJson),
-            LastModified = entity.LastModified,
-            ModifiedBy = entity.ModifiedBy,
-            LastSyncAttempt = entity.LastSyncAttempt,
-            LastSuccessfulSync = entity.LastSuccessfulSync,
-            LastErrorMessage = entity.LastErrorMessage,
-            LastErrorAt = entity.LastErrorAt,
-            IsHealthy = entity.IsHealthy
-        };
-
-        return response;
+        return StoredOf(entity);
     }
+
+    private StoredConnectorConfiguration StoredOf(ConnectorConfigurationRecord entity)
+    {
+        var response = ResponseOf(entity);
+        var ciphertexts = response.UnreadableAddresses.Count == 0
+            ? new Dictionary<string, string>()
+            : SecretMap.Parse(entity.EncryptedAddressesJson);
+        return new StoredConnectorConfiguration(
+            response,
+            response.UnreadableAddresses.Where(ciphertexts.ContainsKey)
+                .Select(key => new UnreadableAddress(key, ciphertexts[key])).ToList(),
+            entity.HoldsSecrets);
+    }
+
+    private ConnectorConfigurationResponse ResponseOf(ConnectorConfigurationRecord entity) => new()
+    {
+        ConnectorName = entity.ConnectorName,
+        Configuration = ConnectorAddressStore.Reveal(
+            _encryptionService, ConnectorAddresses.Of(entity.ConnectorName),
+            entity.ConfigurationJson, entity.EncryptedAddressesJson, out var unreadable),
+        UnreadableAddresses = unreadable,
+        SchemaVersion = entity.SchemaVersion,
+        IsActive = ConnectorEnabledKey.IsEnabled(entity.ConfigurationJson),
+        LastModified = entity.LastModified,
+        ModifiedBy = entity.ModifiedBy,
+        LastSyncAttempt = entity.LastSyncAttempt,
+        LastSuccessfulSync = entity.LastSuccessfulSync,
+        LastErrorMessage = entity.LastErrorMessage,
+        LastErrorReason = entity.LastErrorReason,
+        LastErrorRead = entity.LastErrorRead,
+        LastErrorAt = entity.LastErrorAt,
+        IsHealthy = entity.IsHealthy
+    };
 
     /// <summary>
     /// Refuses a write from a demo tenant's shared visitor account.
@@ -152,22 +174,25 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
     }
 
     /// <inheritdoc />
-    public async Task<ConnectorConfigurationResponse> SaveConfigurationAsync(
+    public async Task<StoredConnectorConfiguration> SaveConfigurationAsync(
         string connectorName,
         JsonDocument configuration,
         string? modifiedBy = null,
+        IReadOnlyCollection<UnreadableAddress>? carried = null,
         CancellationToken ct = default)
     {
         await EnsureNotDemoSubjectAsync(connectorName, ct);
 
         var canonicalName = ConnectorNames.Canonical(connectorName);
-        var configJson = configuration.RootElement.GetRawText();
+        var (configJson, encryptedAddressesJson) =
+            ConnectorAddressStore.Seal(_encryptionService, ConnectorAddresses.Of(canonicalName), configuration, carried);
 
-        var entity = await _configurations.SaveConfigurationAsync(canonicalName, configJson, modifiedBy, ct);
+        var entity = await _configurations.SaveConfigurationAsync(
+            canonicalName, configJson, encryptedAddressesJson, modifiedBy, ct);
         _logger.LogInformation("Saved configuration for connector {ConnectorName}", connectorName);
+        await EndSignInHoldAsync(entity, ct);
         InvalidateCaches(entity);
 
-        // Broadcast configuration change
         await _broadcastService.BroadcastConfigChangeAsync(new ConfigurationChangeEvent
         {
             ConnectorName = canonicalName,
@@ -175,58 +200,44 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
             ModifiedBy = modifiedBy
         });
 
-        return new ConnectorConfigurationResponse
-        {
-            ConnectorName = entity.ConnectorName,
-            Configuration = JsonDocument.Parse(entity.ConfigurationJson),
-            SchemaVersion = entity.SchemaVersion,
-            IsActive = ConnectorEnabledKey.IsEnabled(entity.ConfigurationJson),
-            LastModified = entity.LastModified,
-            ModifiedBy = entity.ModifiedBy
-        };
+        return StoredOf(entity);
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<string>> GetGuardedRefusalsAsync(
+    public IReadOnlyList<string> GetGuardedRefusals(
         string connectorName,
         JsonDocument configuration,
-        CancellationToken ct = default)
+        StoredConnectorConfiguration? stored)
     {
-        if (await GuardStateAsync(connectorName, ct) is not var (baseline, stored, holdsStoredSecret))
+        if (GuardBaseline(connectorName) is not { } baseline)
             return [DelegatedConfigurationGuard.WholeConfiguration];
 
-        return DelegatedConfigurationGuard.RefusedKeys(baseline, stored, configuration, holdsStoredSecret);
+        return DelegatedConfigurationGuard.RefusedKeys(
+            baseline, stored?.Response.Configuration, configuration, stored?.HoldsStoredSecret ?? false);
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<string>> GetGuardedKeysAsync(string connectorName, CancellationToken ct = default)
+    public IReadOnlyList<string> GetGuardedKeys(string connectorName, StoredConnectorConfiguration stored)
     {
-        if (await GuardStateAsync(connectorName, ct) is not var (baseline, stored, holdsStoredSecret))
+        if (GuardBaseline(connectorName) is not { } baseline)
             return [];
 
-        return DelegatedConfigurationGuard.LockedKeys(baseline, stored, holdsStoredSecret);
+        return DelegatedConfigurationGuard.LockedKeys(baseline, stored.Response.Configuration, stored.HoldsStoredSecret);
     }
+
+    /// <inheritdoc />
+    public bool IsGuardedByTheInstance(string connectorName) =>
+        GuardBaseline(connectorName) is { } baseline && DelegatedConfigurationGuard.Carries(baseline);
 
     /// <summary>
     /// What <see cref="DelegatedConfigurationGuard"/> judges a save against, or null for an unknown
-    /// connector. The documents are bound over the instance's own settings (<c>CONNECT_{NAME}_*</c>),
+    /// connector. The document is bound over the instance's own settings (<c>CONNECT_{NAME}_*</c>),
     /// as every tenant's connector is, so a secret or a record sink the instance turns on counts.
     /// </summary>
-    private async Task<(BaseConnectorConfiguration Baseline, JsonDocument? Stored, bool HoldsStoredSecret)?> GuardStateAsync(
-        string connectorName, CancellationToken ct)
-    {
-        var configType = FindConfigurationType(connectorName, _logger);
-        if (configType is null || Activator.CreateInstance(configType) is not BaseConnectorConfiguration baseline)
-            return null;
-
-        var bindingName = configType.GetCustomAttribute<ConnectorRegistrationAttribute>()?.ConnectorName ?? connectorName;
-        _configuration.BindConnectorConfiguration(baseline, bindingName);
-
-        var entity = await _configurations.FindAsync(connectorName, ct);
-        var stored = entity is null ? null : JsonDocument.Parse(entity.ConfigurationJson);
-        var holdsStoredSecret = entity is not null && !string.IsNullOrEmpty(entity.SecretsJson) && entity.SecretsJson != "{}";
-        return (baseline, stored, holdsStoredSecret);
-    }
+    private BaseConnectorConfiguration? GuardBaseline(string connectorName) =>
+        ConnectorMetadataService.GetConfigurationTypeByConnectorId(connectorName) is { } configType
+            ? InstanceBaseline(configType, connectorName)
+            : null;
 
     /// <inheritdoc />
     public async Task<ConnectorSecretsSaveResult> SaveSecretsAsync(
@@ -237,6 +248,7 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
         CancellationToken ct = default)
     {
         var entity = await StoreSecretsAsync(connectorName, secrets, modifiedBy, ct);
+        await EndSignInHoldAsync(entity, ct);
         InvalidateCaches(entity);
 
         var result = await TryCreateLegacyGrantAsync(connectorName, secrets, saver, ct);
@@ -270,8 +282,7 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
 
         if (!_encryptionService.IsConfigured)
         {
-            throw new InvalidOperationException(
-                "Secret encryption is not configured. Ensure api-secret is set in configuration.");
+            throw new SecretEncryptionNotConfiguredException();
         }
 
         var encryptedSecrets = _encryptionService.EncryptSecrets(secrets);
@@ -310,7 +321,8 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
     /// credential of the saver's maker, and stops when their access ends. A secret a live
     /// credential already holds is not adopted again: that credential governs, and the result says
     /// when it stops. One that has stopped or been revoked no longer holds the secret. A saver who
-    /// may not adopt (<see cref="ConnectorSecretSaver.MayAdopt"/>) touches no credential at all.
+    /// may not adopt (<see cref="ConnectorSecretSaver.MayAdopt"/>), or who was removed before the
+    /// credential was stored (<see cref="MemberAccessChangedException"/>), touches no credential at all.
     /// </summary>
     private async Task<ConnectorSecretsSaveResult> TryCreateLegacyGrantAsync(
         string connectorName,
@@ -329,10 +341,8 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
             return new ConnectorSecretsSaveResult();
         }
 
-        if (!saver.MayAdopt)
+        if (saver is not { MayAdopt: true, Maker: { } maker })
             return new ConnectorSecretsSaveResult { NotAdopted = true };
-
-        var maker = saver.Maker;
 
         // SHA-1 is required here: the Nightscout `api-secret` protocol hashes the secret
         // with SHA-1, so legacy clients (xDrip, etc.) send that hash and we must match it.
@@ -345,15 +355,22 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
         }
 
         // A site's secret, not the saver's: see ISubjectRepository.FindDeviceSubjectAsync.
-        var grantId = await _grants.AdoptLegacyCredentialAsync(
-            new AdoptedLegacyCredential(
-                await _subjects.EnsureDeviceSubjectAsync(ct),
-                "Nightscout (migrated)",
-                [Scope.HealthReadWrite],
-                LegacySecretHash: sha1Hash,
-                CreatedBySubjectId: maker.SubjectId,
-                ExpiresAt: maker.AccessEndsAt),
-            ct);
+        Guid grantId;
+        try
+        {
+            grantId = await _grants.AdoptMadeCredentialAsync(
+                new AdoptedLegacyCredential(
+                    await _subjects.EnsureDeviceSubjectAsync(ct),
+                    "Nightscout (migrated)",
+                    [Scope.HealthReadWrite],
+                    LegacySecretHash: sha1Hash),
+                maker,
+                ct);
+        }
+        catch (MemberAccessChangedException)
+        {
+            return new ConnectorSecretsSaveResult { NotAdopted = true };
+        }
 
         _logger.LogInformation("Created legacy DirectGrant {GrantId} for Nightscout migration", grantId);
         return new ConnectorSecretsSaveResult();
@@ -372,15 +389,12 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
 
         var entity = await _configurations.FindAsync(connectorName, ct);
 
-        if (entity == null || string.IsNullOrEmpty(entity.SecretsJson) || entity.SecretsJson == "{}")
+        if (entity is not { HoldsSecrets: true })
         {
             return new Dictionary<string, string>();
         }
 
-        var encryptedSecrets = JsonSerializer.Deserialize<Dictionary<string, string>>(
-            entity.SecretsJson, _jsonOptions) ?? new Dictionary<string, string>();
-
-        return _encryptionService.DecryptSecrets(encryptedSecrets);
+        return _encryptionService.DecryptSecrets(SecretMap.Parse(entity.SecretsJson));
     }
 
     /// <inheritdoc />
@@ -394,7 +408,7 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
         }
 
         // Find the configuration class type
-        var configType = FindConfigurationType(connectorName, _logger);
+        var configType = ConnectorMetadataService.GetConfigurationTypeByConnectorId(connectorName);
         if (configType == null)
         {
             _logger.LogWarning("Could not find configuration type for connector {ConnectorName}", connectorName);
@@ -408,9 +422,16 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
     /// <inheritdoc />
     public Task<IReadOnlyDictionary<string, Type>?> GetBoundKeysAsync(string connectorName, CancellationToken ct = default)
     {
-        var configType = FindConfigurationType(connectorName, _logger);
+        var configType = ConnectorMetadataService.GetConfigurationTypeByConnectorId(connectorName);
         return Task.FromResult<IReadOnlyDictionary<string, Type>?>(configType is null ? null : ConnectorConfigurationBinder.BoundKeyTypes(configType));
     }
+
+    private static string[] StoredSecretNames(string? secretsJson) =>
+        SecretMap
+            .Parse(secretsJson)
+            .Where(secret => !string.IsNullOrEmpty(secret.Value))
+            .Select(secret => secret.Key)
+            .ToArray();
 
     /// <inheritdoc />
     public async Task<IReadOnlyList<ConnectorStatusInfo>> GetAllConnectorStatusAsync(CancellationToken ct = default)
@@ -434,7 +455,8 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
                 ConnectorName = connector.ConnectorName.ToLowerInvariant(),
                 IsEnabled = isEnabled,
                 HasDatabaseConfig = hasDbConfig,
-                HasSecrets = hasDbConfig && !string.IsNullOrEmpty(dbConfig!.SecretsJson) && dbConfig.SecretsJson != "{}",
+                HasSecrets = hasDbConfig && dbConfig!.HoldsSecrets,
+                StoredSecrets = hasDbConfig ? StoredSecretNames(dbConfig!.SecretsJson) : [],
                 LastModified = hasDbConfig ? dbConfig!.LastModified : null
             };
 
@@ -455,6 +477,7 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
 
         var canonicalName = ConnectorNames.Canonical(connectorName);
         var entity = await _configurations.SetActiveAsync(canonicalName, isActive, modifiedBy, ct);
+        await EndSignInHoldAsync(entity, ct);
         InvalidateCaches(entity);
         _logger.LogInformation("Set connector {ConnectorName} active={IsActive}", connectorName, isActive);
 
@@ -465,6 +488,16 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
             ChangeType = isActive ? "enabled" : "disabled",
             ModifiedBy = modifiedBy
         });
+    }
+
+    /// <summary>
+    /// Ends the <see cref="ConnectorSignInHold"/> a person's write answers. A connector's own write
+    /// during a run (<see cref="SaveRuntimeSecretsAsync"/>) does not come here.
+    /// </summary>
+    private async Task EndSignInHoldAsync(ConnectorConfigurationRecord written, CancellationToken ct)
+    {
+        if (written.VendorStateJson?.Contains(ConnectorVendorStateKeys.SignInHold, StringComparison.Ordinal) == true)
+            await _configurations.RemoveVendorStateAsync(written.ConnectorName, ConnectorVendorStateKeys.SignInHold, ct);
     }
 
     /// <summary>
@@ -509,52 +542,95 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
         string connectorName,
         CancellationToken ct = default)
     {
-        var configType = FindConfigurationType(connectorName, _logger);
+        var configType = ConnectorMetadataService.GetConfigurationTypeByConnectorId(connectorName);
         if (configType == null)
         {
             _logger.LogWarning("Unknown connector {ConnectorName} for effective config", connectorName);
             return null;
         }
 
-        if (Activator.CreateInstance(configType) is not BaseConnectorConfiguration config)
+        if (InstanceBaseline(configType, connectorName) is not { } config)
         {
             _logger.LogWarning("Could not create configuration for connector {ConnectorName}", connectorName);
             return null;
         }
 
-        var registration = configType.GetCustomAttribute<ConnectorRegistrationAttribute>();
-        var bindingName = registration?.ConnectorName ?? connectorName;
-
-        _configuration.BindConnectorConfiguration(
-            config,
-            bindingName
-        );
-
         return GetEffectiveConfiguration(config);
     }
 
-    /// <summary>
-    /// Finds the configuration class Type for a given connector name.
-    /// </summary>
-    private static Type? FindConfigurationType(string connectorName, ILogger logger)
-    {
-        var assemblies = AppDomain.CurrentDomain.GetAssemblies()
-            .Where(a => a.FullName?.Contains("Nocturne.Connectors") == true)
-            .ToList();
+    /// <inheritdoc />
+    public async Task<ConnectorHistoryReach?> GetHistoryReachAsync(string connectorName, CancellationToken ct = default) =>
+        (await StoredConfigurationAsync(connectorName, ct))?.HistoryReach();
 
-        foreach (var assembly in assemblies)
+    /// <inheritdoc />
+    public async Task<bool> NoProfileCameAsync(string connectorName, CancellationToken ct = default) =>
+        await _configurations.GetVendorStateAsync(connectorName, ConnectorVendorStateKeys.ProfileCame, ct) is JsonValue stored
+        && stored.TryGetValue<bool>(out var came)
+        && !came
+        && (await StoredConfigurationAsync(connectorName, ct))?.IsDataTypeEnabled(SyncDataType.Profiles) == true;
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<ConnectorTimelineReader>> GetTimelineReadersAsync(DateTime now, CancellationToken ct = default)
+    {
+        var readers = new List<ConnectorTimelineReader>();
+        foreach (var entity in await _configurations.ListAsync(ct))
         {
-            foreach (var type in assembly.LoadableTypes(logger))
-            {
-                var attr = type.GetCustomAttribute<ConnectorRegistrationAttribute>();
-                if (attr != null && ConnectorNames.Canonical(attr.ConnectorName) == ConnectorNames.Canonical(connectorName))
-                {
-                    return type;
-                }
-            }
+            if (ConnectorMetadataService.GetConfigurationTypeByConnectorId(entity.ConnectorName) is not { } configType
+                || ConnectorMetadataService.GetRegistrationByConnectorId(entity.ConnectorName) is not { } registration
+                || BindStored(entity, configType, entity.ConnectorName) is not { Enabled: true } config
+                || !registration.SupportedDataTypes.Any(config.IsDataTypeEnabled)
+                || config.TimelineReadFrom(now) is not { } from)
+                continue;
+
+            readers.Add(new ConnectorTimelineReader(registration.ConnectorId, registration.DisplayName, from));
         }
 
-        return null;
+        return readers;
+    }
+
+    /// <summary>
+    /// The tenant's stored configuration bound over the instance's settings as a run binds it, with no
+    /// secret or address read; null when the tenant stores none or the connector is unknown. A stored
+    /// document that is not a JSON object reads as a disabled connector, as the loader stops syncing it.
+    /// </summary>
+    private async Task<BaseConnectorConfiguration?> StoredConfigurationAsync(string connectorName, CancellationToken ct)
+    {
+        var configType = ConnectorMetadataService.GetConfigurationTypeByConnectorId(connectorName);
+        if (configType is null)
+            return null;
+
+        var entity = await _configurations.FindAsync(connectorName, ct);
+        return entity is null ? null : BindStored(entity, configType, connectorName);
+    }
+
+    private BaseConnectorConfiguration? BindStored(ConnectorConfigurationRecord entity, Type configType, string connectorName)
+    {
+        if (InstanceBaseline(configType, connectorName) is not { } config)
+            return null;
+
+        using var stored = JsonDocument.Parse(entity.ConfigurationJson);
+        if (stored.RootElement.ValueKind == JsonValueKind.Object)
+            ConnectorConfigurationBinder.ApplyJsonToConfig(stored, config);
+        else
+            config.Enabled = false;
+
+        return config;
+    }
+
+    /// <summary>
+    /// A new <paramref name="configType"/> bound over the instance's own settings
+    /// (<c>CONNECT_{NAME}_*</c>), which every tenant's connector starts from; null when the type
+    /// cannot be created.
+    /// </summary>
+    private BaseConnectorConfiguration? InstanceBaseline(Type configType, string connectorName)
+    {
+        if (Activator.CreateInstance(configType) is not BaseConnectorConfiguration baseline)
+            return null;
+
+        var bindingName = configType.GetCustomAttribute<ConnectorRegistrationAttribute>()?.ConnectorName ?? connectorName;
+        // The settings it cannot read were logged when the connector was installed at startup.
+        _ = _configuration.BindConnectorConfiguration(baseline, bindingName);
+        return baseline;
     }
 
     /// <summary>
@@ -722,6 +798,10 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
             {
                 value = value.ToString();
             }
+            else if (value is string address && DelegatedConfigurationGuard.ChoosesDestination(property))
+            {
+                value = ConnectorAddresses.ShownForm(address);
+            }
 
             result[ToCamelCase(connectorPropAttr.GetKeyName())] = value;
         }
@@ -821,6 +901,11 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
             schema["x-hidden"] = true;
         }
 
+        if (!string.IsNullOrEmpty(connectorAttr.NeedsSecret))
+        {
+            schema["x-needsSecret"] = ToCamelCase(connectorAttr.NeedsSecret);
+        }
+
         return schema;
     }
 
@@ -870,6 +955,8 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
             LastSyncAttempt = config.LastSyncAttempt,
             LastSuccessfulSync = config.LastSuccessfulSync,
             LastErrorMessage = config.LastErrorMessage,
+            LastErrorReason = config.LastErrorReason,
+            LastErrorRead = config.LastErrorRead,
             LastErrorAt = config.LastErrorAt,
             IsHealthy = config.IsHealthy
         };
@@ -878,7 +965,8 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
     /// <inheritdoc />
     /// <remarks>
     /// To clear error fields, pass special values:
-    /// - Pass string.Empty for lastErrorMessage to clear the error message
+    /// - Pass string.Empty for lastErrorMessage to clear the error message, and the reason when none is passed
+    /// - A healthy write that passes neither a message nor a reason clears both
     /// - Pass DateTime.MinValue for lastErrorAt to clear the error timestamp
     /// </remarks>
     public async Task UpdateHealthStateAsync(
@@ -886,18 +974,24 @@ public class ConnectorConfigurationService : IConnectorConfigurationService
         DateTime? lastSyncAttempt = null,
         DateTime? lastSuccessfulSync = null,
         string? lastErrorMessage = null,
+        ConnectorSyncReason? lastErrorReason = null,
+        ConnectorFailedRead? lastErrorRead = null,
         DateTime? lastErrorAt = null,
         bool? isHealthy = null,
         CancellationToken ct = default
     )
     {
+        var clearsError = lastErrorReason is null && isHealthy == true && lastErrorMessage is null;
         var config = await _configurations.RecordHealthAsync(
             connectorName,
             new ConnectorHealthUpdate(
                 LastSyncAttempt: lastSyncAttempt,
                 LastSuccessfulSync: lastSuccessfulSync,
                 LastErrorMessage: lastErrorMessage,
-                ClearLastErrorMessage: lastErrorMessage == string.Empty,
+                ClearLastErrorMessage: clearsError || lastErrorMessage == string.Empty,
+                LastErrorReason: lastErrorReason,
+                LastErrorRead: lastErrorRead,
+                ClearLastErrorReason: clearsError || (lastErrorReason is null && lastErrorMessage == string.Empty),
                 LastErrorAt: lastErrorAt,
                 ClearLastErrorAt: lastErrorAt == DateTime.MinValue,
                 IsHealthy: isHealthy),

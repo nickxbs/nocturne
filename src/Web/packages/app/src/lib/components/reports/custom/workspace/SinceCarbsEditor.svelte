@@ -7,7 +7,7 @@
   import * as ToggleGroup from "#lib/components/ui/toggle-group/index.js";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import MealSizeEditor from "./MealSizeEditor.svelte";
-  import { sinceMealText, upperFirst, type Bounds } from "./workspace.svelte.js";
+  import { sinceMealHeading, type Bounds } from "./workspace.svelte.js";
 
   interface Props {
     id: string;
@@ -49,7 +49,7 @@
   >
     {#each CHOICES as c (key(c))}
       <ToggleGroup.Item value={key(c)}>
-        {upperFirst(sinceMealText(c) ?? "")}
+        {sinceMealHeading(c) ?? ""}
       </ToggleGroup.Item>
     {/each}
   </ToggleGroup.Root>
@@ -66,14 +66,12 @@
       {/snippet}
     </Collapsible.Trigger>
     <Collapsible.Content class="pt-2">
-      <p class="mb-2 text-xs text-muted-foreground">
-        Minutes from the last carbs to the event
-      </p>
+      <p class="mb-2 text-xs text-muted-foreground">Minutes from the last carbs to the event</p>
       <MealSizeEditor
         {id}
         min={value.min}
         max={value.max}
-        unit="min"
+        unit={/* @wc-include */ "min"}
         lowest={1}
         {highest}
         {onchange}

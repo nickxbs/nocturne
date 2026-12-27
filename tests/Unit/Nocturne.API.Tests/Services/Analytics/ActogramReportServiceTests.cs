@@ -39,7 +39,6 @@ public class ActogramReportServiceTests
             _sleep.Object,
             _steps.Object,
             _heartRates.Object,
-            _therapy.Object,
             _targetRange.Object,
             new TenantClockResolver(_therapy.Object, _readContext, new ShareClockDouble(_therapy.Object), NullLogger<TenantClockResolver>.Instance),
             NullLogger<ActogramReportService>.Instance
@@ -66,7 +65,7 @@ public class ActogramReportServiceTests
         result.Thresholds.VeryHigh.Should().Be(250);
         result.Thresholds.TargetLow.Should().BeNull();
         result.Thresholds.TargetHigh.Should().BeNull();
-        result.Thresholds.GlucoseYMax.Should().Be(300);
+        result.GlucoseMax.Should().BeNull();
     }
 
     [Fact]
@@ -75,11 +74,8 @@ public class ActogramReportServiceTests
         SetupEmpty();
         _therapy.Setup(t => t.HasDataAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
         _targetRange
-            .Setup(t => t.GetLowBGTargetAsync(EndMills, null, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(95.0);
-        _targetRange
-            .Setup(t => t.GetHighBGTargetAsync(EndMills, null, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(115.0);
+            .Setup(t => t.FindBGTargetRangeAsync(EndMills, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync((95.0, 115.0));
 
         var result = await CreateService().GetAsync(StartMills, EndMills);
 
@@ -89,6 +85,36 @@ public class ActogramReportServiceTests
         result.Thresholds.VeryHigh.Should().Be(250);
         result.Thresholds.TargetLow.Should().Be(95.0);
         result.Thresholds.TargetHigh.Should().Be(115.0);
+    }
+
+    [Fact]
+    public async Task GetAsync_WithATargetScheduleAndNoTherapySettings_CarriesTheTarget()
+    {
+        SetupEmpty();
+        _therapy.Setup(t => t.HasDataAsync(It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        _targetRange
+            .Setup(t => t.FindBGTargetRangeAsync(EndMills, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync((95.0, 115.0));
+
+        var result = await CreateService().GetAsync(StartMills, EndMills);
+
+        result.Thresholds.TargetLow.Should().Be(95.0);
+        result.Thresholds.TargetHigh.Should().Be(115.0);
+    }
+
+    [Fact]
+    public async Task GetAsync_WithProfileButNoTargetSchedule_CarriesNoTarget()
+    {
+        SetupEmpty();
+        _therapy.Setup(t => t.HasDataAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        _targetRange
+            .Setup(t => t.FindBGTargetRangeAsync(EndMills, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(((double Low, double High)?)null);
+
+        var result = await CreateService().GetAsync(StartMills, EndMills);
+
+        result.Thresholds.TargetLow.Should().BeNull();
+        result.Thresholds.TargetHigh.Should().BeNull();
     }
 
     [Fact]
@@ -149,6 +175,7 @@ public class ActogramReportServiceTests
         var result = await CreateService().GetAsync(StartMills, EndMills);
 
         result.Glucose.Should().ContainSingle().Which.Sgv.Should().Be(142);
+        result.GlucoseMax.Should().Be(142);
         result.HeartRates.Should().ContainSingle().Which.Bpm.Should().Be(72);
         result.StepCounts.Should().ContainSingle().Which.Steps.Should().Be(250);
         result.StepDayTotals["2023-11-14"].Should().Be(250);
@@ -156,6 +183,35 @@ public class ActogramReportServiceTests
         result.SleepSpans[0].State.Should().Be("deep");
         result.SleepSpans[0].StartMills.Should().Be(StartMills + 300_000);
         result.SleepSpans[0].EndMills.Should().Be(StartMills + 600_000);
+    }
+
+    [Fact]
+    public async Task GetAsync_MarksARunOnlyWhereNoStreamHasAReading()
+    {
+        SetupEmpty();
+        SetupZone("UTC");
+        SensorGlucose At(double minutes, string source) => new()
+        {
+            Timestamp = DateTimeOffset.FromUnixTimeMilliseconds(StartMills + (long)(minutes * 60_000)).UtcDateTime,
+            Mgdl = 100,
+            DataSource = source,
+        };
+        // "a" stops at 30 while "b" goes on to 60; both are silent until "a" is back at 120.
+        SensorGlucose[] readings =
+        [
+            .. Enumerable.Range(0, 7).Select(i => At(i * 5, "a")),
+            .. Enumerable.Range(0, 12).Select(i => At(2 + i * 5, "b")),
+            .. Enumerable.Range(0, 6).Select(i => At(120 + i * 5, "a")),
+        ];
+        _glucose
+            .Setup(g => g.GetForAnalyticsAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), null, null,
+                It.IsAny<int>(), 0, false, It.IsAny<DateTime?>(), It.IsAny<Guid?>(), It.IsAny<CancellationToken>(), null, It.IsAny<GlucoseStreams>()))
+            .ReturnsAsync(readings);
+
+        var result = await CreateService().GetAsync(StartMills, EndMills);
+
+        result.Glucose.Should().HaveCount(readings.Length);
+        result.Glucose.Where(g => g.StartsRun).Select(g => (g.Time - StartMills) / 60_000).Should().Equal(120);
     }
 
     [Fact]
@@ -389,6 +445,32 @@ public class ActogramReportServiceTests
     }
 
     [Fact]
+    public async Task GetAsync_ADayTotalAtLocalMidnight_CountsButHasNoBar()
+    {
+        SetupEmpty();
+        SetupZone("Europe/Berlin");
+        _therapy.Setup(t => t.HasDataAsync(It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        // 2023-11-15T00:00 in Berlin, then the same source hourly on the day after, from its midnight on.
+        const long midnight = 1700002800000L;
+        const long hour = 3_600_000L;
+        SetupSteps(
+            (midnight, 9_000),
+            (midnight + 24 * hour, 40),
+            (midnight + 33 * hour, 700),
+            (midnight + 48 * hour, 0));
+
+        var result = await CreateService().GetAsync(StartMills, EndMills, midnight, midnight + 72 * hour);
+
+        result.StepCounts.Select(s => (s.Time, s.Steps)).Should().Equal(
+            (midnight + 24 * hour, 40), (midnight + 33 * hour, 700));
+        result.StepDayTotals["2023-11-15"].Should().Be(9_000);
+        result.StepDayTotals["2023-11-16"].Should().Be(740);
+        result.DaysWithUntimedSteps.Should().Equal("2023-11-15");
+        result.StepSummary!.TotalSteps.Should().Be(9_740);
+        result.StepSummary.DailyAverage.Should().Be(3_247);
+    }
+
+    [Fact]
     public async Task GetAsync_DoesNotInvokeBasalRateResolver()
     {
         // Guard rail: the actogram must not pull anything from the IOB/COB/basal pipeline.
@@ -397,8 +479,7 @@ public class ActogramReportServiceTests
         SetupEmpty();
         SetupZone("UTC");
         _therapy.Setup(t => t.HasDataAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
-        _targetRange.Setup(t => t.GetLowBGTargetAsync(It.IsAny<long>(), null, It.IsAny<CancellationToken>())).ReturnsAsync(80);
-        _targetRange.Setup(t => t.GetHighBGTargetAsync(It.IsAny<long>(), null, It.IsAny<CancellationToken>())).ReturnsAsync(160);
+        _targetRange.Setup(t => t.FindBGTargetRangeAsync(It.IsAny<long>(), null, It.IsAny<CancellationToken>())).ReturnsAsync((80.0, 160.0));
 
         var act = async () => await CreateService().GetAsync(StartMills, EndMills);
 
@@ -614,6 +695,7 @@ public class ActogramReportServiceTests
                     Timestamp = DateTimeOffset.FromUnixTimeMilliseconds(s.Mills).UtcDateTime,
                     Metric = s.Metric,
                     Source = s.Source,
+                    Type = (s.Source & StepCount.PossibleRunningTotalFlag) != 0 ? StepCount.XDripStepsTotalType : null,
                 })
                 .ToArray());
 

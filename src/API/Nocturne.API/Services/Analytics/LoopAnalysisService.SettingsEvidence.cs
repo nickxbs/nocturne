@@ -2,6 +2,7 @@ using Nocturne.Core.Clinical.LoopAnalysis;
 using Nocturne.Core.Clinical.Treatments;
 using Nocturne.Core.Contracts.Profiles.Resolvers;
 using Nocturne.Core.Models.LoopAnalysis;
+using Nocturne.Core.Models.V4;
 
 namespace Nocturne.API.Services.Analytics;
 
@@ -32,9 +33,22 @@ internal sealed partial class LoopAnalysisService
         var (primary, comparison, names) = await ForRangesAsync(
             filter,
             range => LoadSettingsEvidenceAsync(range, zone, filter, ct),
-            (loaded, range, isPrimary) => SettingsEvidenceCalculator.Calculate(
-                loaded.Inputs, Mask(filter, range, zone, loaded.Sources), range.From, range.To, listEpisodes: isPrimary));
-        return new SettingsEvidenceReport { Primary = primary, Comparison = comparison, ProfileNames = names };
+            (loaded, range, isPrimary) =>
+            {
+                var mask = Mask(filter, range, zone, loaded.Sources);
+                var evidence = SettingsEvidenceCalculator.Calculate(loaded.Inputs, mask, range.From, range.To, listEpisodes: isPrimary);
+                evidence.MealAnnouncement = MealAnnouncementOf(
+                    loaded.Inputs.Series, loaded.Sources, mask, range, filter, requireCorroboration: false);
+                evidence.CgmActivePercent = CgmActivePercentOf(loaded.Common, range);
+                evidence.InsulinAction = InsulinActionOf(loaded.Common, loaded.Inputs, range, zone);
+                return evidence;
+            });
+        return new SettingsEvidenceReport
+        {
+            Primary = primary,
+            Comparison = comparison,
+            ProfileNames = names,
+        };
     }
 
     public async Task<List<string>> GetProfileNamesAsync(LoopAnalysisFilter filter, CancellationToken ct = default)
@@ -45,10 +59,10 @@ internal sealed partial class LoopAnalysisService
         var spans = new List<ProfileSpan>();
         foreach (var window in windows)
             spans.AddRange(await activeProfileResolver.GetProfileSpansForRangeAsync(window.From, window.To, ct));
-        return [.. spans.OrderBy(p => p.StartMills).Select(p => p.ProfileName).Distinct(StringComparer.Ordinal)];
+        return [.. spans.OrderBy(p => p.StartMills).Select(p => ProfileDisplayName.Of(p.ProfileName)).Distinct(StringComparer.Ordinal)];
     }
 
-    private sealed record SettingsEvidenceLoaded(SettingsEvidenceInputs Inputs) : ILoaded
+    private sealed record SettingsEvidenceLoaded(SettingsEvidenceInputs Inputs, Common Common) : ILoaded
     {
         public LoopAnalysisMaskSources Sources => Inputs.Sources;
     }
@@ -68,6 +82,6 @@ internal sealed partial class LoopAnalysisService
             Series = loaded.Inputs,
             Sources = loaded.Sources,
             Therapy = loaded.Timeline,
-        });
+        }, loaded.Common);
     }
 }

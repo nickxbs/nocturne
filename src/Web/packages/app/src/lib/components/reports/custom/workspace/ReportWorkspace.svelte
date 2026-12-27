@@ -6,6 +6,7 @@
   report is at a limit.
 -->
 <script lang="ts">
+  import { formatList } from "#lib/utils/formatting.js";
   import { onDestroy, type Snippet } from "svelte";
   import { runCustomReport } from "#lib/api/generated/customReports.generated.remote.js";
   import { Button } from "#lib/components/ui/button/index.js";
@@ -52,21 +53,26 @@
   /** One preview runner for each block, made the first time the block draws. */
   const runners: Record<number, PreviewRunner> = {};
   function runnerOf(key: number): PreviewRunner {
-    return (runners[key] ??= new PreviewRunner((spec) =>
-      runCustomReport({ spec, preview: true })
-    ));
+    return (runners[key] ??= new PreviewRunner((spec) => runCustomReport({ spec, preview: true })));
   }
   onDestroy(() => {
     for (const r of Object.values(runners)) r.dispose();
     dismissUndos();
   });
 
-  /** Why the report cannot be saved as its previews stand: a block whose current settings the engine refused, named by its title. */
+  /**
+   * Why the report cannot be saved as its previews stand: a block whose current settings the engine
+   * refused, named by its title.
+   */
   function refused(): string | null {
-    const block = report.blocks.find((b) => (runners[b.key]?.refusalOf(report.previewSpec(b)) ?? []).length > 0);
+    const block = report.blocks.find(
+      (b) => (runners[b.key]?.refusalOf(report.previewSpec(b)) ?? []).length > 0
+    );
     if (!block) return null;
-    const name = report.blockTitle(block).trim() || KIND_NAMES[shownKind(block)].toLowerCase();
-    return `Change "${name}" first. The report engine cannot run its settings.`;
+    const name = report.blockTitle(block).trim();
+    return name
+      ? `Change "${name}" first. The report engine cannot run its settings.`
+      : KIND_CHANGE_FIRST[shownKind(block)];
   }
 
   /** Removes a block, with a toast that can put it back where it was. */
@@ -78,9 +84,8 @@
     runners[key]?.dispose();
     delete runners[key];
     report.remove(key);
-    offerUndo(
-      name ? `Nocturne removed "${name}".` : `Nocturne removed the ${KIND_NAMES[shownKind(block)].toLowerCase()}.`,
-      () => report.restoreBlock(block, at)
+    offerUndo(name ? `Nocturne removed "${name}".` : KIND_REMOVED[shownKind(block)], () =>
+      report.restoreBlock(block, at)
     );
   }
 
@@ -96,6 +101,18 @@
     table: "Table",
     comparison: "Comparison",
   };
+  const KIND_REMOVED: Record<BlockKind, string> = {
+    chart: "Nocturne removed the chart.",
+    figures: "Nocturne removed the figures.",
+    table: "Nocturne removed the table.",
+    comparison: "Nocturne removed the comparison.",
+  };
+  const KIND_CHANGE_FIRST: Record<BlockKind, string> = {
+    chart: "Change the chart first. The report engine cannot run its settings.",
+    figures: "Change the figures first. The report engine cannot run its settings.",
+    table: "Change the table first. The report engine cannot run its settings.",
+    comparison: "Change the comparison first. The report engine cannot run its settings.",
+  };
   const ADDS: { kind: BlockKind; label: string }[] = [
     { kind: "chart", label: "Add a chart" },
     { kind: "figures", label: "Add figures" },
@@ -103,9 +120,7 @@
     { kind: "comparison", label: "Add a comparison" },
   ];
 
-  const adds = $derived(
-    ADDS.map((a) => ({ ...a, reason: report.addReason(a.kind) }))
-  );
+  const adds = $derived(ADDS.map((a) => ({ ...a, reason: report.addReason(a.kind) })));
   const addReasons = $derived.by(() => {
     const out: { reason: string; labels: string[] }[] = [];
     for (const a of adds) {
@@ -119,11 +134,15 @@
 
   /** The report's range choices, led by the range the spec gave when no preset states it. */
   const rangeOptions = $derived([
-    ...(report.pinnedLabel ? [{ id: AS_SAVED, label: report.pinnedLabel, hours: report.rangeHours, reason: null }] : []),
+    ...(report.pinnedLabel
+      ? [{ id: AS_SAVED, label: report.pinnedLabel, hours: report.rangeHours, reason: null }]
+      : []),
     ...report.ranges,
   ]);
   const rangeId = $derived(
-    report.pinnedLabel ? AS_SAVED : (report.ranges.find((r) => r.hours === report.rangeHours)?.id ?? "")
+    report.pinnedLabel
+      ? AS_SAVED
+      : (report.ranges.find((r) => r.hours === report.rangeHours)?.id ?? "")
   );
 
   /** The collapsed comparisons shown in full. */
@@ -166,11 +185,7 @@
           Move down
         </Button>
       {/if}
-      <Button
-        variant="ghost-destructive"
-        size="xs"
-        onclick={() => remove(block.key)}
-      >
+      <Button variant="ghost-destructive" size="xs" onclick={() => remove(block.key)}>
         <Trash2 aria-hidden="true" />
         Remove
       </Button>
@@ -220,7 +235,9 @@
           <Card.Content class="space-y-3 px-0">
             {@render header(block, index, open)}
             {#if open && report.notice?.key === block.key}
-              <p class="text-xs text-muted-foreground" role="status" data-testid="block-notice">{report.notice.text}</p>
+              <p class="text-xs text-muted-foreground" role="status" data-testid="block-notice">
+                {report.notice.text}
+              </p>
             {/if}
             {#if open}
               {#if block.kind === "chart"}
@@ -258,7 +275,8 @@
                 onclick={() =>
                   (expanded = expanded.includes(block.key)
                     ? expanded.filter((k) => k !== block.key)
-                    : [...expanded, block.key])}
+                    : [...expanded, block.key])
+                }
               >
                 <ChevronRight
                   class="transition-transform group-aria-expanded:rotate-90 motion-reduce:transition-none"
@@ -296,9 +314,7 @@
       {/each}
     </div>
     {#each addReasons as r (r.reason)}
-      <p class="text-xs text-muted-foreground">
-        {r.labels.join(", ")}: {r.reason}
-      </p>
+      <p class="text-xs text-muted-foreground">{formatList(r.labels, "unit")}: {r.reason}</p>
     {/each}
   </div>
 </div>

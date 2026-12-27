@@ -1,6 +1,8 @@
+using System.Text.Json;
 using FluentAssertions;
 using Moq;
 using Nocturne.API.Services.Profiles;
+using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Contracts.V4.Repositories;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.V4;
@@ -15,10 +17,12 @@ public class ProfileProjectionServiceTests
     private readonly Mock<ICarbRatioScheduleRepository> _carbRatioRepo = new();
     private readonly Mock<ISensitivityScheduleRepository> _sensitivityRepo = new();
     private readonly Mock<ITargetRangeScheduleRepository> _targetRangeRepo = new();
+    private readonly Mock<IRemoteControlRegistrationRepository> _registrations = new();
     private readonly List<BasalSchedule> _basals = [];
     private readonly List<CarbRatioSchedule> _carbRatios = [];
     private readonly List<SensitivitySchedule> _sensitivities = [];
     private readonly List<TargetRangeSchedule> _targetRanges = [];
+    private readonly Mock<ITenantAccessor> _tenant = new();
     private readonly ProfileProjectionService _sut;
 
     public ProfileProjectionServiceTests()
@@ -29,13 +33,26 @@ public class ProfileProjectionServiceTests
         _targetRangeRepo.Serve(_targetRanges);
         _therapyRepo.Setup(r => r.GetStoreIndexAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync([]);
+        _therapyRepo.Setup(r => r.GetDocumentRowsAsync(It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Dictionary<string, IReadOnlyList<TherapySettings>>());
+        _therapyRepo.Setup(r => r.GetByLegacyIdsAsync(It.IsAny<IEnumerable<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+        _therapyRepo.Setup(r => r.GetByIdsAsync(It.IsAny<IReadOnlyCollection<Guid>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+        _therapyRepo.Setup(r => r.GetNamedRowsAsync(It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Dictionary<string, IReadOnlyList<TherapySettings>>());
+        _therapyRepo.Setup(r => r.GetByGuidRangesAsync(It.IsAny<IReadOnlyCollection<(string Id, Guid Low, Guid High)>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Dictionary<string, TherapySettings>());
+        _therapyRepo.Setup(r => r.GetDocumentIdsAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
 
         _sut = new ProfileProjectionService(
             _therapyRepo.Object,
             _basalRepo.Object,
             _carbRatioRepo.Object,
             _sensitivityRepo.Object,
-            _targetRangeRepo.Object);
+            _targetRangeRepo.Object,
+            _registrations.Object,
+            _tenant.Object);
     }
 
     #region GetCurrentProfileAsync
@@ -98,6 +115,32 @@ public class ProfileProjectionServiceTests
         data.TargetHigh.Should().HaveCount(1);
     }
 
+    [Theory]
+    [InlineData(0.0, null)]
+    [InlineData(4.0, 4.0)]
+    public async Task GetCurrentProfileAsync_ADiaOfZeroIsNotSet_SoTheProfileHasNoDia(double stored, double? expected)
+    {
+        var correlationId = Guid.NewGuid();
+        SetupGetLatest(CreateTherapySettings(correlationId: correlationId, dia: stored));
+        SetupCorrelationLookups(correlationId);
+
+        var result = await _sut.GetCurrentProfileAsync();
+
+        result!.Store["Default"].Dia.Should().Be(expected);
+    }
+
+    [Fact]
+    public async Task GetCurrentProfileAsync_SettingsWithNoAbsorptionRate_ProjectAProfileWithNoCarbsHr()
+    {
+        var correlationId = Guid.NewGuid();
+        SetupGetLatest(CreateTherapySettings(correlationId: correlationId, carbsHr: null));
+        SetupCorrelationLookups(correlationId);
+
+        var result = await _sut.GetCurrentProfileAsync();
+
+        result!.Store["Default"].CarbsHr.Should().BeNull();
+    }
+
     #endregion
 
     #region GetProfileByIdAsync
@@ -106,10 +149,10 @@ public class ProfileProjectionServiceTests
     public async Task GetProfileByIdAsync_ByLegacyId_ReturnsProfile()
     {
         var correlationId = Guid.NewGuid();
-        var settings = CreateTherapySettings(correlationId: correlationId, legacyId: "abc123:Default");
+        var settings = CreateTherapySettings(correlationId: correlationId, legacyId: "abc123");
 
-        _therapyRepo.Setup(r => r.GetByLegacyIdAsync("abc123", default))
-            .ReturnsAsync(settings);
+        _therapyRepo.Setup(r => r.GetByLegacyIdsAsync(It.Is<IEnumerable<string>>(ids => ids.Contains("abc123")), default))
+            .ReturnsAsync([settings]);
         SetupDocumentRows(settings);
         SetupCorrelationLookups(correlationId);
 
@@ -126,10 +169,8 @@ public class ProfileProjectionServiceTests
         var correlationId = Guid.NewGuid();
         var settings = CreateTherapySettings(id: id, correlationId: correlationId);
 
-        _therapyRepo.Setup(r => r.GetByLegacyIdAsync(id.ToString(), default))
-            .ReturnsAsync((TherapySettings?)null);
-        _therapyRepo.Setup(r => r.GetByIdAsync(id, default))
-            .ReturnsAsync(settings);
+        _therapyRepo.Setup(r => r.GetByIdsAsync(It.Is<IReadOnlyCollection<Guid>>(ids => ids.Single() == id), default))
+            .ReturnsAsync([settings]);
         SetupDocumentRows(settings);
         SetupCorrelationLookups(correlationId);
 
@@ -141,11 +182,6 @@ public class ProfileProjectionServiceTests
     [Fact]
     public async Task GetProfileByIdAsync_NotFound_ReturnsNull()
     {
-        _therapyRepo.Setup(r => r.GetByLegacyIdAsync("missing", default))
-            .ReturnsAsync((TherapySettings?)null);
-        _therapyRepo.Setup(r => r.GetDocumentRowsAsync("missing", default))
-            .ReturnsAsync([]);
-
         var result = await _sut.GetProfileByIdAsync("missing");
 
         result.Should().BeNull();
@@ -220,6 +256,71 @@ public class ProfileProjectionServiceTests
         profile.Store.Keys.Should().BeEquivalentTo("Day", "Night");
         profile.Store["Day"].Basal.Should().ContainSingle();
         profile.Store["Night"].Basal.Should().ContainSingle();
+    }
+
+    private async Task<Profile> ServeDocumentAsync(string? storedDefault, string? chosen)
+    {
+        var correlationId = Guid.NewGuid();
+        var alpha = CreateTherapySettings(correlationId: correlationId, profileName: "Alpha", legacyId: "doc1:Alpha");
+        var beta = CreateTherapySettings(correlationId: correlationId, profileName: "Beta", legacyId: "doc1:Beta");
+        alpha.DocumentDefaultProfile = storedDefault;
+        beta.DocumentDefaultProfile = storedDefault;
+        alpha.IsDefault = chosen == "Alpha";
+        beta.IsDefault = chosen == "Beta";
+
+        _therapyRepo.Setup(r => r.GetDocumentsAsync(10, 0, true, default)).ReturnsAsync([[alpha, beta]]);
+        SetupCorrelationLookups(
+            correlationId,
+            basals: [CreateBasalSchedule(correlationId, "Alpha"), CreateBasalSchedule(correlationId, "Beta")]);
+
+        return (await _sut.GetProfilesAsync()).Should().ContainSingle().Subject;
+    }
+
+    [Fact]
+    public async Task GetProfilesAsync_StoredDefaultNamingNoStore_IsServedAsStored()
+    {
+        var profile = await ServeDocumentAsync("Missing", chosen: null);
+
+        profile.DefaultProfile.Should().Be("Missing");
+        profile.Store.Keys.Should().BeEquivalentTo("Alpha", "Beta");
+    }
+
+    [Fact]
+    public async Task GetProfilesAsync_StoredDefaultNamingAHeldStore_IsServedAsBefore()
+    {
+        var profile = await ServeDocumentAsync("Beta", chosen: null);
+
+        profile.DefaultProfile.Should().Be("Beta");
+    }
+
+    [Fact]
+    public async Task GetProfilesAsync_StoredDefaultNamingNoStore_YieldsToTheTenantsChosenDefault()
+    {
+        var profile = await ServeDocumentAsync("Missing", chosen: "Beta");
+
+        profile.DefaultProfile.Should().Be("Beta");
+    }
+
+    [Fact]
+    public async Task GetProfilesAsync_StoredDefaultNamingNoStore_YieldsToAChosenDefaultTheStoreIndexHolds()
+    {
+        _therapyRepo.Setup(r => r.GetStoreIndexAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync([
+                new ProfileStoreRow("doc1", true, "Alpha", new DateTime(2025, 6, 1, 12, 0, 0, DateTimeKind.Utc), false, "Missing"),
+                new ProfileStoreRow("doc1", true, "Beta", new DateTime(2025, 6, 1, 12, 0, 0, DateTimeKind.Utc), true, "Missing"),
+            ]);
+
+        var profile = await ServeDocumentAsync("Missing", chosen: null);
+
+        profile.DefaultProfile.Should().Be("Beta");
+    }
+
+    [Fact]
+    public async Task GetProfilesAsync_NoStoredDefault_IsServedTheStoreInForce()
+    {
+        var profile = await ServeDocumentAsync(null, chosen: null);
+
+        profile.DefaultProfile.Should().Be("Alpha");
     }
 
     [Fact]
@@ -618,8 +719,6 @@ public class ProfileProjectionServiceTests
             correlationId: correlationId,
             legacyId: "507f1f77bcf86cd799439011:Default");
 
-        _therapyRepo.Setup(r => r.GetByLegacyIdAsync("507f1f77bcf86cd799439011", default))
-            .ReturnsAsync(settings);
         SetupDocumentRows(settings);
         SetupCorrelationLookups(correlationId);
 
@@ -686,6 +785,252 @@ public class ProfileProjectionServiceTests
         data.Sens.Single().Value.Should().Be(50.0);
         data.TargetLow.Single().Value.Should().Be(80);
         data.TargetHigh.Single().Value.Should().Be(120);
+    }
+
+    #endregion
+
+    #region Remote-control registration
+
+    private static readonly DateTime RowWritten = new(2025, 6, 1, 12, 0, 0, DateTimeKind.Utc);
+
+    private static RemoteControlRegistration Registration(DateTime modifiedAt, string token = "fake-token-new") => new()
+    {
+        DataSource = "trio",
+        DeviceToken = token,
+        BundleIdentifier = "org.example.Trio",
+        IsAPNSProduction = true,
+        TeamId = "ABCDE12345",
+        RemoteCommands = ["bolus"],
+        ExtraFields = new() { ["watchDeviceToken"] = JsonSerializer.SerializeToElement("fake-watch-token") },
+        ModifiedAt = modifiedAt,
+    };
+
+    /// <summary>The registrations as <paramref name="newest"/> leaves them, last changed at <paramref name="changedAt"/> (its own write by default).</summary>
+    private void Registered(RemoteControlRegistration? newest, DateTime? changedAt = null)
+    {
+        _registrations.Setup(r => r.GetNewestAsync(It.IsAny<CancellationToken>())).ReturnsAsync(newest);
+        _registrations.Setup(r => r.GetLastChangedAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(changedAt ?? newest?.ModifiedAt);
+    }
+
+    /// <summary>
+    /// A row decomposed from a legacy upload whose fields were written at <paramref name="uploadedAt"/>
+    /// (<see cref="RowWritten"/> by default; none, as before the stamp, when <paramref name="stamped"/> is false).
+    /// </summary>
+    private static TherapySettings UploadedWithTheFields(Guid correlationId, DateTime? uploadedAt = null, bool stamped = true)
+    {
+        var settings = CreateTherapySettings(correlationId: correlationId, legacyId: "uploaded:Default");
+        settings.IsAPNSProduction = false;
+        settings.ModifiedAt = uploadedAt ?? RowWritten;
+        settings.AdditionalProperties = ProfileUploaderFields.Keep(null, new Profile
+        {
+            DeviceToken = "fake-token-old",
+            BundleIdentifier = "org.example.Trio",
+            ScheduledSwitches = JsonSerializer.SerializeToElement(new[] { new { id = "A1", profile = "Weekend", weekday = 7, time = 0 } }),
+            ExtensionData = new() { ["oldField"] = JsonSerializer.SerializeToElement(1) },
+        }, stamped ? uploadedAt ?? RowWritten : null);
+        return settings;
+    }
+
+    [Fact]
+    public async Task TheNewestDocument_WithoutTheFields_ServesTheRegistration_HoweverOldItIs()
+    {
+        var correlationId = Guid.NewGuid();
+        SetupGetLatest(CreateTherapySettings(correlationId: correlationId));
+        SetupCorrelationLookups(correlationId);
+        Registered(Registration(RowWritten.AddDays(-30)));
+
+        var profile = (await _sut.GetCurrentProfileAsync())!;
+
+        profile.DeviceToken.Should().Be("fake-token-new");
+        profile.IsAPNSProduction.Should().BeTrue();
+        profile.TeamId.Should().Be("ABCDE12345");
+        profile.RemoteCommands!.Value.GetRawText().Should().Be("""["bolus"]""");
+        profile.ExtensionData!.Keys.Should().Equal("watchDeviceToken");
+        profile.SrvModified.Should().Be(RowWritten.ToMills(), "the row is newer than the registration");
+        _therapyRepo.Verify(r => r.GetNewestDocumentIdAsync(It.IsAny<CancellationToken>()), Times.Never,
+            "the first document of a first page is the newest");
+    }
+
+    [Fact]
+    public async Task ARegistrationWrittenAfterTheUpload_ReplacesEveryFieldOfIt_AndStampsTheDocument()
+    {
+        var correlationId = Guid.NewGuid();
+        SetupGetLatest(UploadedWithTheFields(correlationId));
+        SetupCorrelationLookups(correlationId);
+        var written = RowWritten.AddMinutes(5);
+        Registered(Registration(written));
+
+        var profile = (await _sut.GetCurrentProfileAsync())!;
+
+        profile.DeviceToken.Should().Be("fake-token-new");
+        profile.IsAPNSProduction.Should().BeTrue();
+        profile.ScheduledSwitches.Should().BeNull("the registration has none, and the upload's are older");
+        profile.ExtensionData!.Keys.Should().Equal("watchDeviceToken");
+        profile.SrvModified.Should().Be(written.ToMills());
+    }
+
+    [Fact]
+    public async Task AnUploadWrittenAfterTheRegistration_IsServedAsUploaded()
+    {
+        var correlationId = Guid.NewGuid();
+        SetupGetLatest(UploadedWithTheFields(correlationId));
+        SetupCorrelationLookups(correlationId);
+        Registered(Registration(RowWritten.AddMinutes(-5)));
+
+        var profile = (await _sut.GetCurrentProfileAsync())!;
+
+        profile.DeviceToken.Should().Be("fake-token-old");
+        profile.IsAPNSProduction.Should().BeFalse();
+        profile.ScheduledSwitches.Should().NotBeNull();
+        profile.ExtensionData!.Keys.Should().Equal("oldField");
+        profile.SrvModified.Should().Be(RowWritten.ToMills());
+    }
+
+    [Fact]
+    public async Task OnlyTheNewestDocumentOfAPage_ServesTheRegistration()
+    {
+        var newer = CreateTherapySettings(legacyId: "newer:Default");
+        var older = CreateTherapySettings(legacyId: "older:Default");
+        _therapyRepo.Setup(r => r.GetDocumentsAsync(2, 0, true, default)).ReturnsAsync([[newer], [older]]);
+        Registered(Registration(RowWritten));
+
+        var profiles = (await _sut.GetProfilesAsync(count: 2)).ToList();
+
+        profiles.Select(p => p.DeviceToken).Should().Equal("fake-token-new", null);
+    }
+
+    [Fact]
+    public async Task APageThatSkipsTheNewestDocument_ServesNoRegistration()
+    {
+        var older = CreateTherapySettings(legacyId: "older:Default");
+        _therapyRepo.Setup(r => r.GetDocumentsAsync(1, 1, true, default)).ReturnsAsync([[older]]);
+        _therapyRepo.Setup(r => r.GetNewestDocumentIdAsync(default)).ReturnsAsync("newer");
+        Registered(Registration(RowWritten));
+
+        var profiles = (await _sut.GetProfilesAsync(count: 1, skip: 1)).ToList();
+
+        profiles.Single().DeviceToken.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("doc", "fake-token-new")]
+    [InlineData("another", null)]
+    public async Task ADocumentReadById_ServesTheRegistrationOnlyWhenItIsTheNewest(string newest, string? served)
+    {
+        var correlationId = Guid.NewGuid();
+        var settings = CreateTherapySettings(correlationId: correlationId, legacyId: "doc:Default");
+        SetupDocumentRows(settings);
+        SetupCorrelationLookups(correlationId);
+        _therapyRepo.Setup(r => r.GetNewestDocumentIdAsync(default)).ReturnsAsync(newest);
+        Registered(Registration(RowWritten));
+
+        var profile = await _sut.GetProfileByIdAsync("doc");
+
+        profile!.DeviceToken.Should().Be(served);
+    }
+
+    [Fact]
+    public async Task ARowEditedAfterTheRegistration_DoesNotBringBackTheOlderUploadsFields()
+    {
+        var correlationId = Guid.NewGuid();
+        var settings = UploadedWithTheFields(correlationId);
+        settings.ModifiedAt = RowWritten.AddHours(1); // a default switch or a V4 settings write, after the registration
+        SetupGetLatest(settings);
+        SetupCorrelationLookups(correlationId);
+        Registered(Registration(RowWritten.AddMinutes(5)));
+
+        var profile = (await _sut.GetCurrentProfileAsync())!;
+
+        profile.DeviceToken.Should().Be("fake-token-new", "the fields were uploaded before the registration, whenever the row last moved");
+    }
+
+    [Fact]
+    public async Task AnUploadStoredBeforeTheStamp_CountsAsOlderThanAnyRegistration()
+    {
+        var correlationId = Guid.NewGuid();
+        SetupGetLatest(UploadedWithTheFields(correlationId, stamped: false));
+        SetupCorrelationLookups(correlationId);
+        Registered(Registration(RowWritten.AddDays(-30)));
+
+        var profile = (await _sut.GetCurrentProfileAsync())!;
+
+        profile.DeviceToken.Should().Be("fake-token-new");
+    }
+
+    [Fact]
+    public async Task OnceEveryRegistrationIsDeleted_TheNewestDocumentIsStampedByTheDelete()
+    {
+        var correlationId = Guid.NewGuid();
+        SetupGetLatest(CreateTherapySettings(correlationId: correlationId));
+        SetupCorrelationLookups(correlationId);
+        var deletedAt = RowWritten.AddDays(1);
+        Registered(null, changedAt: deletedAt);
+
+        var profile = (await _sut.GetCurrentProfileAsync())!;
+
+        profile.DeviceToken.Should().BeNull();
+        profile.SrvModified.Should().Be(deletedAt.ToMills(), "a follower revalidating must not keep the deleted token");
+    }
+
+    [Fact]
+    public async Task ALoopDocumentWithATokenInItsLoopSettings_KeepsItsOwnApnsEnvironment()
+    {
+        var correlationId = Guid.NewGuid();
+        var settings = CreateTherapySettings(correlationId: correlationId);
+        settings.IsAPNSProduction = false;
+        settings.LoopSettings = new LoopProfileSettings { DeviceToken = "fake-loop-token", BundleIdentifier = "org.example.Loop" };
+        SetupGetLatest(settings);
+        SetupCorrelationLookups(correlationId);
+        Registered(Registration(RowWritten.AddMinutes(5)));
+
+        var profile = (await _sut.GetCurrentProfileAsync())!;
+
+        profile.IsAPNSProduction.Should().BeFalse("Loop's push sends to the loopSettings token, so the environment is that build's");
+        profile.LoopSettings!.DeviceToken.Should().Be("fake-loop-token");
+    }
+
+    [Fact]
+    public async Task ADocumentThatNeverCarriedTheFields_KeepsItsUploadersOwnExtras()
+    {
+        var correlationId = Guid.NewGuid();
+        var settings = CreateTherapySettings(correlationId: correlationId);
+        settings.AdditionalProperties = ProfileUploaderFields.Keep(null, new Profile
+        {
+            ExtensionData = new() { ["uploaderField"] = JsonSerializer.SerializeToElement("kept") },
+        });
+        SetupGetLatest(settings);
+        SetupCorrelationLookups(correlationId);
+        Registered(Registration(RowWritten));
+
+        var profile = (await _sut.GetCurrentProfileAsync())!;
+
+        profile.ExtensionData!.Keys.Should().BeEquivalentTo("uploaderField", "watchDeviceToken");
+    }
+
+    [Fact]
+    public async Task AStoredRead_ServesNoRegistration_AndReadsNone()
+    {
+        var settings = CreateTherapySettings(legacyId: "doc:Default");
+        SetupDocumentRows(settings);
+        Registered(Registration(RowWritten));
+
+        var profile = await _sut.GetStoredProfileByIdAsync("doc");
+
+        profile!.DeviceToken.Should().BeNull();
+        _registrations.Verify(r => r.GetNewestAsync(It.IsAny<CancellationToken>()), Times.Never);
+        _registrations.Verify(r => r.GetLastChangedAsync(It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task WithoutARegistration_TheDocumentsAreNotRanked()
+    {
+        var settings = CreateTherapySettings(legacyId: "doc:Default");
+        SetupDocumentRows(settings);
+
+        await _sut.GetProfileByIdAsync("doc");
+
+        _therapyRepo.Verify(r => r.GetNewestDocumentIdAsync(It.IsAny<CancellationToken>()), Times.Never);
     }
 
     #endregion
@@ -818,6 +1163,200 @@ public class ProfileProjectionServiceTests
         });
     }
 
+    #region GetProjectedProfileAsync
+
+    private static readonly Guid TenantOne = Guid.Parse("0190aaaa-0000-7000-8000-000000000001");
+    private static readonly Guid TenantTwo = Guid.Parse("0190aaaa-0000-7000-8000-000000000002");
+
+    private void SeedSchedulesWithNoSettingsRow(Guid tenant)
+    {
+        _tenant.SetupGet(t => t.TenantId).Returns(tenant);
+        var basal = CreateBasalSchedule(null, value: 0.9);
+        basal.Timestamp = new DateTime(2025, 7, 1, 0, 0, 0, DateTimeKind.Utc);
+        basal.ModifiedAt = new DateTime(2025, 7, 2, 0, 0, 0, DateTimeKind.Utc);
+        var carbRatio = CreateCarbRatioSchedule(null);
+        carbRatio.ModifiedAt = new DateTime(2025, 7, 3, 0, 0, 0, DateTimeKind.Utc);
+        basal.CreatedAt = new DateTime(2025, 6, 5, 0, 0, 0, DateTimeKind.Utc);
+        carbRatio.CreatedAt = new DateTime(2025, 6, 1, 0, 0, 0, DateTimeKind.Utc);
+        carbRatio.Timestamp = new DateTime(2025, 6, 30, 0, 0, 0, DateTimeKind.Utc);
+        _basals.Add(basal);
+        _carbRatios.Add(carbRatio);
+        var sensitivity = CreateSensitivitySchedule(null);
+        sensitivity.Timestamp = new DateTime(2025, 5, 1, 0, 0, 0, DateTimeKind.Utc);
+        sensitivity.CreatedAt = new DateTime(2025, 8, 1, 0, 0, 0, DateTimeKind.Utc);
+        _sensitivities.Add(sensitivity);
+    }
+
+    [Fact]
+    public async Task GetProjectedProfileAsync_SchedulesAndNoStoredDocument_AssemblesThemWithoutInventingAField()
+    {
+        SeedSchedulesWithNoSettingsRow(TenantOne);
+
+        var projected = await _sut.GetProjectedProfileAsync();
+
+        projected.Should().NotBeNull();
+        projected!.Id.Should().MatchRegex("^[0-9a-f]{24}$");
+        projected.DefaultProfile.Should().Be("Default");
+        var store = projected.Store.Should().ContainSingle().Which.Value;
+        store.Basal.Should().ContainSingle().Which.Value.Should().Be(0.9);
+        store.CarbRatio.Should().ContainSingle().Which.Value.Should().Be(10.0);
+        store.Sens.Should().ContainSingle().Which.Value.Should().Be(50.0);
+        store.TargetLow.Should().BeEmpty();
+        store.Dia.Should().BeNull();
+        store.Delay.Should().BeNull();
+        System.Text.Json.JsonSerializer.Serialize(store).Should().NotContain("\"delay\"");
+        store.Timezone.Should().BeNull();
+        store.Units.Should().BeNull();
+        store.CarbsHr.Should().BeNull();
+        projected.Mills.Should().Be(new DateTimeOffset(2025, 7, 1, 0, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds(),
+            "the newest schedule version is the one in force");
+        projected.CreatedAt.Should().StartWith("2025-06-01", "the oldest schedule write is when it came to be");
+        projected.SrvModified.Should().Be(new DateTimeOffset(2025, 7, 3, 0, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds(),
+            "the newest schedule write stamps it");
+    }
+
+    [Fact]
+    public async Task GetProjectedProfileAsync_KeepsItsIdAcrossReadsAndGivesAnotherTenantAnother()
+    {
+        SeedSchedulesWithNoSettingsRow(TenantOne);
+        var first = await _sut.GetProjectedProfileAsync();
+        var second = await _sut.GetProjectedProfileAsync();
+        _tenant.SetupGet(t => t.TenantId).Returns(TenantTwo);
+        var other = await _sut.GetProjectedProfileAsync();
+
+        first!.Id.Should().Be("9b05cf15cbe51f4a7f5fffdb", "the id is a fixed function of the tenant, so it survives a restart");
+        second!.Id.Should().Be(first.Id);
+        other!.Id.Should().NotBe(first.Id);
+    }
+
+    [Fact]
+    public async Task GetProjectedProfileAsync_ABasalScheduleAlone_IsNull()
+    {
+        _tenant.SetupGet(t => t.TenantId).Returns(TenantOne);
+        _basals.Add(CreateBasalSchedule(null));
+
+        (await _sut.GetProjectedProfileAsync()).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task GetProjectedProfileAsync_CarbRatioAndSensitivityWithoutBasal_IsNull()
+    {
+        _tenant.SetupGet(t => t.TenantId).Returns(TenantOne);
+        _carbRatios.Add(CreateCarbRatioSchedule(null));
+        _sensitivities.Add(CreateSensitivitySchedule(null));
+
+        (await _sut.GetProjectedProfileAsync()).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task GetProjectedProfileAsync_BasalAndCarbRatioWithoutSensitivity_IsNull()
+    {
+        _tenant.SetupGet(t => t.TenantId).Returns(TenantOne);
+        _basals.Add(CreateBasalSchedule(null));
+        _carbRatios.Add(CreateCarbRatioSchedule(null));
+        _targetRanges.Add(CreateTargetRangeSchedule(null));
+
+        (await _sut.GetProjectedProfileAsync()).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task GetProjectedProfileAsync_OnlyAWeekendStore_IsServedWithWeekendAsItsDefault()
+    {
+        _tenant.SetupGet(t => t.TenantId).Returns(TenantOne);
+        SeedStore("Weekend");
+
+        var projected = await _sut.GetProjectedProfileAsync();
+
+        projected!.DefaultProfile.Should().Be("Weekend");
+        projected.Store.Keys.Should().BeEquivalentTo("Weekend");
+    }
+
+    [Fact]
+    public async Task GetProjectedProfileAsync_TwoStores_ServesBothAndDefaultsToDefault()
+    {
+        _tenant.SetupGet(t => t.TenantId).Returns(TenantOne);
+        SeedStore("Weekend", new DateTime(2025, 9, 1, 0, 0, 0, DateTimeKind.Utc));
+        SeedStore("Default", new DateTime(2025, 8, 1, 0, 0, 0, DateTimeKind.Utc));
+
+        var projected = await _sut.GetProjectedProfileAsync();
+
+        projected!.Store.Keys.Should().BeEquivalentTo("Default", "Weekend");
+        projected.DefaultProfile.Should().Be("Default");
+    }
+
+    [Theory]
+    [InlineData("Weekend", "Work")]
+    [InlineData("Work", "Weekend")]
+    public async Task GetProjectedProfileAsync_NoDefaultStore_DefaultsToTheStoreOfTheNewestSchedule(string newer, string older)
+    {
+        _tenant.SetupGet(t => t.TenantId).Returns(TenantOne);
+        SeedStore(older, new DateTime(2025, 8, 1, 0, 0, 0, DateTimeKind.Utc));
+        SeedStore(newer, new DateTime(2025, 9, 1, 0, 0, 0, DateTimeKind.Utc));
+
+        var projected = await _sut.GetProjectedProfileAsync();
+
+        projected!.Store.Keys.Should().BeEquivalentTo("Weekend", "Work");
+        projected.DefaultProfile.Should().Be(newer);
+    }
+
+    [Fact]
+    public async Task GetProjectedProfileAsync_AStoreMissingAKind_IsLeftOutWhileAnotherIsServed()
+    {
+        _tenant.SetupGet(t => t.TenantId).Returns(TenantOne);
+        SeedStore("Default");
+        _basals.Add(CreateBasalSchedule(null, "Weekend"));
+        _carbRatios.Add(CreateCarbRatioSchedule(null, "Weekend"));
+
+        var projected = await _sut.GetProjectedProfileAsync();
+
+        projected!.Store.Keys.Should().BeEquivalentTo("Default");
+        projected.DefaultProfile.Should().Be("Default");
+    }
+
+    private void SeedStore(string name, DateTime? timestamp = null)
+    {
+        var at = timestamp ?? new DateTime(2025, 6, 1, 0, 0, 0, DateTimeKind.Utc);
+        var basal = CreateBasalSchedule(null, name);
+        var carbRatio = CreateCarbRatioSchedule(null, name);
+        var sensitivity = CreateSensitivitySchedule(null, name);
+        basal.Timestamp = carbRatio.Timestamp = sensitivity.Timestamp = at;
+        _basals.Add(basal);
+        _carbRatios.Add(carbRatio);
+        _sensitivities.Add(sensitivity);
+    }
+
+    [Fact]
+    public async Task GetProjectedProfileAsync_AStoredDocumentExists_IsNull()
+    {
+        SeedSchedulesWithNoSettingsRow(TenantOne);
+        _therapyRepo.Setup(r => r.GetNewestDocumentIdAsync(It.IsAny<CancellationToken>())).ReturnsAsync("5f8d0c1e8a7b4c3d9e5f0001");
+
+        (await _sut.GetProjectedProfileAsync()).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task GetProjectedProfileAsync_NoScheduleAndNoDocument_IsNull()
+    {
+        _tenant.SetupGet(t => t.TenantId).Returns(TenantOne);
+
+        (await _sut.GetProjectedProfileAsync()).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task TheProjection_IsNotInTheStoredReads()
+    {
+        SeedSchedulesWithNoSettingsRow(TenantOne);
+        _therapyRepo.Setup(r => r.GetDocumentsAsync(It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+        _therapyRepo.Setup(r => r.GetDocumentIdsAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
+
+        (await _sut.GetProfilesAsync()).Should().BeEmpty();
+        (await _sut.GetCurrentProfileAsync()).Should().BeNull();
+        (await _sut.GetProfileByIdAsync("5f8d0c1e8a7b4c3d9e5f0001")).Should().BeNull();
+    }
+
+    #endregion
+
     private static TherapySettings CreateTherapySettings(
         Guid? id = null,
         Guid? correlationId = null,
@@ -826,7 +1365,7 @@ public class ProfileProjectionServiceTests
         string? timezone = null,
         string? units = null,
         double dia = 3.0,
-        int carbsHr = 20,
+        int? carbsHr = 20,
         int delay = 20,
         string? enteredBy = null,
         bool isExternallyManaged = false,
@@ -905,8 +1444,12 @@ public class ProfileProjectionServiceTests
 
     private void SetupDocumentRows(TherapySettings settings)
     {
-        _therapyRepo.Setup(r => r.GetDocumentRowsAsync(TherapySettings.DocumentIdOf(settings), default))
+        var documentId = TherapySettings.DocumentIdOf(settings);
+        _therapyRepo.Setup(r => r.GetDocumentRowsAsync(documentId, default))
             .ReturnsAsync([settings]);
+        _therapyRepo.Setup(r => r.GetDocumentRowsAsync(
+                It.Is<IReadOnlyCollection<string>>(ids => ids.Contains(documentId)), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Dictionary<string, IReadOnlyList<TherapySettings>> { [documentId] = [settings] });
     }
 
     private void SetupCorrelationLookups(

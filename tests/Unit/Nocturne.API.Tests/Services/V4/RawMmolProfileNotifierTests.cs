@@ -7,16 +7,17 @@ using Nocturne.API.Services.BackgroundServices;
 using Nocturne.API.Services.Notifications;
 using Nocturne.API.Services.NotificationTemplates;
 using Nocturne.API.Services.Realtime;
-using Nocturne.API.Tests.TestDoubles;
+using Nocturne.Tests.Shared.Logging;
 using Nocturne.API.Services.V4;
+using Nocturne.API.Tests.Services.Notifications;
 using Nocturne.Core.Contracts.Identity;
 using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Contracts.Notifications;
 using Nocturne.Core.Contracts.Profiles;
+using Nocturne.Core.Contracts.Repositories;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.V4;
 using Nocturne.Infrastructure.Data;
-using Nocturne.Infrastructure.Data.Abstractions;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Infrastructure.Data.Repositories;
 using Nocturne.Tests.Shared.Infrastructure;
@@ -30,6 +31,7 @@ public class RawMmolProfileNotifierTests : IDisposable
 
     private static readonly Guid TenantId = Guid.CreateVersion7();
     private static readonly Guid OtherTenantId = Guid.CreateVersion7();
+    private static readonly NotificationTemplateRegistry Templates = new NotificationTemplateRegistry().AddBuiltInTemplates();
 
     private readonly NocturneDbContext _db = TestDbContextFactory.CreateInMemoryContext();
     private readonly Mock<IRawMmolProfileDetector> _detector = new();
@@ -49,15 +51,22 @@ public class RawMmolProfileNotifierTests : IDisposable
 
         var contexts = _db.AsFactory();
         _services = new ServiceCollection()
-            .AddScoped(_ => Mock.Of<ITenantAccessor>())
+            .AddScoped<ITenantAccessor>(_ => new SettableTenantAccessor())
             .AddScoped(_ => _detector.Object)
             .AddScoped(_ => _owners.Object)
             .AddScoped<IInAppNotificationRepository>(_ => new InAppNotificationRepository(contexts))
             .AddScoped<IInAppNotificationService>(sp => new InAppNotificationService(
                 sp.GetRequiredService<IInAppNotificationRepository>(),
                 Mock.Of<ISignalRBroadcastService>(),
-                new NotificationTemplateRegistry().AddBuiltInTemplates(),
-                [],
+                Templates,
+                new NotificationBell(
+                    new NotificationBellMuteRepository(contexts),
+                    Templates,
+                    sp.GetRequiredService<IInAppNotificationRepository>(),
+                    Mock.Of<ISignalRBroadcastService>(),
+                    NullLogger<NotificationBell>.Instance),
+                DeviceText.New(),
+                new NotificationActionHandlerTable([]),
                 NullLogger<InAppNotificationService>.Instance))
             .BuildServiceProvider();
 
@@ -75,7 +84,9 @@ public class RawMmolProfileNotifierTests : IDisposable
 
     private static RawMmolSchedule Schedule() => new()
     {
-        Kind = RawMmolScheduleKind.TargetRange, Id = Guid.CreateVersion7(), ProfileName = "Default",
+        Kind = RawMmolScheduleKind.TargetRange,
+        Id = Guid.CreateVersion7(),
+        ProfileName = "Default",
         Reason = RawMmolReason.TargetInMmolBand,
     };
 
@@ -86,7 +97,7 @@ public class RawMmolProfileNotifierTests : IDisposable
         _log.Entries.Where(e => e.Level == LogLevel.Error).Select(e => $"{e.Message}: {e.Exception}");
 
     private List<InAppNotificationEntity> Filed() =>
-        _db.InAppNotifications.Where(n => n.Type == RawMmolProfileNotifier.NotificationType).ToList();
+        _db.InAppNotifications.Where(n => n.Type == InAppNotificationType.ProfileRawMmolValues.ToWireString()).ToList();
 
     [Fact]
     public async Task ListedSchedules_FileOneNotificationToTheOwner_LinkingToTheProfilePage()
@@ -135,7 +146,7 @@ public class RawMmolProfileNotifierTests : IDisposable
         await _notifier.NotifyAllAsync();
 
         _db.InAppNotifications.IgnoreQueryFilters()
-            .Where(n => n.Type == RawMmolProfileNotifier.NotificationType)
+            .Where(n => n.Type == InAppNotificationType.ProfileRawMmolValues.ToWireString())
             .Select(n => n.SourceId).ToList().Should().BeEquivalentTo(TenantId.ToString(), OtherTenantId.ToString());
     }
 

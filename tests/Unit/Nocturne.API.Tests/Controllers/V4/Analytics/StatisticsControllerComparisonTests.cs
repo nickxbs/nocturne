@@ -1,8 +1,10 @@
 using FluentAssertions;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Time.Testing;
 using Moq;
 using Nocturne.API.Controllers.V4.Base;
 using Nocturne.Core.Clinical.Statistics;
+using Nocturne.Core.Contracts.Profiles.Resolvers;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Configuration;
 using Nocturne.Core.Models.V4;
@@ -67,6 +69,29 @@ public partial class StatisticsControllerTests
     }
 
     [Fact]
+    public async Task GetPeriodComparison_ReadsEachPeriodsTargetScheduleAtThatPeriodsEnd()
+    {
+        SetupGlucoseByPeriod(100, 154);
+        var instants = new List<long>();
+        _activeProfileResolverMock
+            .Setup(r => r.GetPermanentActiveAtAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()))
+            .Callback((long at, CancellationToken _) => instants.Add(at))
+            .ReturnsAsync(new ActiveProfileAt("Default", null));
+        _targetRangeScheduleRepoMock
+            .Setup(r => r.GetByProfileNameAsync("Default", It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new TargetRangeSchedule { Entries = [new TargetRangeEntry { Time = "00:00", Low = 80, High = 160 }] }]);
+
+        await CreateController(statisticsService: new StatisticsService(TimeProvider.System))
+            .GetPeriodComparison(
+                PeriodAStart, PeriodAStart.AddDays(7),
+                PeriodBStart, PeriodBStart.AddDays(7),
+                GlucoseUnit.MgDl);
+
+        instants.Should().BeEquivalentTo(
+            [new DateTimeOffset(PeriodAStart.AddDays(7)).ToUnixTimeMilliseconds(), new DateTimeOffset(PeriodBStart.AddDays(7)).ToUnixTimeMilliseconds()]);
+    }
+
+    [Fact]
     public async Task GetPeriodComparison_ServesGlucoseInTheRequestedUnitsAtThatUnitsPrecision()
     {
         SetupGlucoseByPeriod(100, 154);
@@ -114,7 +139,7 @@ public partial class StatisticsControllerTests
     }
 
     [Fact]
-    public async Task GetPeriodComparison_APeriodWithNoReadings_HasNoDataAndEveryChangeIsNull()
+    public async Task GetPeriodComparison_APeriodWithNoReadings_HasNoData_NoReadingFigures_AndNoDaysWithData()
     {
         SetupGlucoseByPeriod(100, null);
 
@@ -123,8 +148,10 @@ public partial class StatisticsControllerTests
         comparison.PeriodA.HasData.Should().BeTrue();
         comparison.PeriodB.HasData.Should().BeFalse();
         comparison.PeriodB.TimeInRange.Should().BeNull();
-        comparison.Metrics.Should().OnlyContain(m =>
-            m.ValueB == null && m.Delta == null && m.PercentChange == null);
+        comparison.Metrics.Where(m => m.Metric is not (PeriodComparisonMetric.DaysWithData or PeriodComparisonMetric.ReadingsPerDay))
+            .Should().OnlyContain(m => m.ValueB == null && m.Delta == null && m.PercentChange == null);
+        Metric(comparison, PeriodComparisonMetric.DaysWithData).ValueB.Should().Be(0);
+        Metric(comparison, PeriodComparisonMetric.ReadingsPerDay).ValueB.Should().Be(0);
         Metric(comparison, PeriodComparisonMetric.Mean).ValueA.Should().Be(100);
     }
 

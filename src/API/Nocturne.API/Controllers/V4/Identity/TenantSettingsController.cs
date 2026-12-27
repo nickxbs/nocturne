@@ -6,7 +6,9 @@ using Microsoft.Extensions.Options;
 using OpenApi.Remote.Attributes;
 using Nocturne.API.Attributes;
 using Nocturne.API.Authorization;
+using Nocturne.API.Controllers.V4.Base;
 using Nocturne.API.Extensions;
+using Nocturne.API.Helpers;
 using Nocturne.API.Multitenancy;
 using Nocturne.API.Services.Identity;
 using Nocturne.Core.Contracts.Identity;
@@ -97,7 +99,7 @@ public class TenantSettingsController : ControllerBase
     {
         var name = request.DisplayName.Trim();
         if (name.Length == 0)
-            return Problem(detail: "The display name must not be blank.", statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem("The display name must not be blank.");
 
         return Ok(await _tenantService.SetDisplayNameAsync(_tenantAccessor.TenantId, name, ct));
     }
@@ -132,7 +134,7 @@ public class TenantSettingsController : ControllerBase
 
         var result = await _tenantService.ChangeSlugAsync(_tenantAccessor.TenantId, request.Slug, ct);
         if (!result.IsValid)
-            return Problem(detail: result.Message, statusCode: StatusCodes.Status400BadRequest, title: "Bad Request");
+            return this.BadRequestProblem(result.Message);
 
         return Ok(await ReadSubdomainAsync(ct));
     }
@@ -228,11 +230,7 @@ public class TenantSettingsController : ControllerBase
     /// </summary>
     [DenyDemoSubject]
     [HttpPut("units-and-timezone")]
-    [RemoteCommand(Invalidates = [
-        "GetUnitsAndTimezone",
-        "PatientRecord_GetPatientRecord",
-        "UserPreferences_GetPreferences",
-    ])]
+    [RemoteCommand(Invalidates = ["GetUnitsAndTimezone", "PatientRecord_GetPatientRecord"])]
     [RequireScope(Scope.FullAccess)]
     [ProducesResponseType(typeof(UnitsAndTimezoneDto), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -244,7 +242,7 @@ public class TenantSettingsController : ControllerBase
             return Forbid();
 
         if (TimeZoneHelper.ToIanaIdOrNull(request.Timezone) is not { } timezone)
-            return Problem(detail: $"'{request.Timezone}' is not a known timezone.", statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem($"'{LogText.Quote(request.Timezone)}' is not a known timezone.");
 
         return Ok(await _unitsAndTimezone.SetAsync(
             _tenantAccessor.TenantId, subjectId, request.GlucoseUnits, timezone, ct));

@@ -129,6 +129,12 @@ public class SystemEventRepository : ISystemEventRepository
         CancellationToken cancellationToken = default)
         => (await UpsertBatchAsync(events.ToList(), cancellationToken)).Count;
 
+    /// <inheritdoc />
+    public async Task<int> UpdateStoredAsync(
+        IEnumerable<SystemEvent> events,
+        CancellationToken cancellationToken = default)
+        => (await SaveBatchAsync(events.ToList(), insertMissing: false, cancellationToken)).Count;
+
     /// <summary>
     /// Upserts <paramref name="events"/> by <c>OriginalId</c> with one save, leaving the rows a save
     /// per event in input order would: a repeated <c>OriginalId</c> updates the row its first
@@ -145,7 +151,7 @@ public class SystemEventRepository : ISystemEventRepository
         {
             try
             {
-                return await SaveBatchAsync(events, cancellationToken);
+                return await SaveBatchAsync(events, insertMissing: true, cancellationToken);
             }
             catch (DbUpdateException ex) when (attempt < MaxUpsertAttempts && ex.IsUniqueViolation())
             {
@@ -157,6 +163,7 @@ public class SystemEventRepository : ISystemEventRepository
 
     private async Task<List<SystemEvent>> SaveBatchAsync(
         IReadOnlyList<SystemEvent> events,
+        bool insertMissing,
         CancellationToken cancellationToken)
     {
         await using var db = await _contexts.CreateAsync(cancellationToken);
@@ -183,7 +190,11 @@ public class SystemEventRepository : ISystemEventRepository
             var hasOriginalId = !string.IsNullOrEmpty(systemEvent.OriginalId);
             if (hasOriginalId && existingByOriginalId.TryGetValue(systemEvent.OriginalId!, out var entity))
             {
-                SystemEventMapper.UpdateEntity(entity, systemEvent);
+                entity.UpsertKeepingSyncKey(() => SystemEventMapper.UpdateEntity(entity, systemEvent));
+            }
+            else if (!insertMissing)
+            {
+                continue;
             }
             else
             {
@@ -196,10 +207,7 @@ public class SystemEventRepository : ISystemEventRepository
             written.Add((entity, systemEvent, hidden.Contains(entity)));
         }
 
-        if (hidden.Count == 0)
-            await db.SaveChangesAsync(cancellationToken);
-        else
-            await db.WriteWithHistoryClampLiftedAsync(async token => await db.SaveChangesAsync(token), cancellationToken);
+        await db.WriteWithHistoryClampLiftedAsync(async token => await db.SaveChangesAsync(token), cancellationToken);
 
         return written.Select(w => w.Hidden
             ? SystemEventMapper.ToDomainModel(w.Row, createdAt: w.Sent.CreatedAt)
@@ -260,6 +268,21 @@ public class SystemEventRepository : ISystemEventRepository
         db.SystemEvents.Remove(entity);
         var result = await db.SaveChangesAsync(cancellationToken);
         return result > 0;
+    }
+
+    /// <inheritdoc />
+    public async Task<int> DeleteFromSourceAsync(
+        string source,
+        IReadOnlyCollection<string> originalIds,
+        CancellationToken cancellationToken = default)
+    {
+        if (originalIds.Count == 0)
+            return 0;
+
+        await using var db = await _contexts.CreateAsync(cancellationToken);
+        return await db.SystemEvents
+            .Where(e => e.Source == source && originalIds.Contains(e.OriginalId!))
+            .ExecuteDeleteAsync(cancellationToken);
     }
 
     /// <summary>

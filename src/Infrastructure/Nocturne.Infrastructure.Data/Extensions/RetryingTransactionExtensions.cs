@@ -1,7 +1,9 @@
+using System.Data;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Storage;
 using Nocturne.Infrastructure.Data.Entities;
+using Npgsql;
 
 namespace Nocturne.Infrastructure.Data.Extensions;
 
@@ -43,9 +45,13 @@ public static class RetryingTransactionExtensions
     /// before the call, so that the work reads them fresh from the store, e.g. under a lock it
     /// takes. Their state at the call is not restored.
     /// </param>
+    /// <param name="isolationLevel">
+    /// The isolation of the transaction each attempt opens; the provider's default when null. A
+    /// transaction the call joins keeps its own.
+    /// </param>
     /// <param name="ct">The cancellation token.</param>
     /// <remarks>
-    /// Joins a transaction already open on the context, and runs the work as is on a provider
+    /// Joins a transaction already open on the context, at that one's isolation level, and runs the work as is on a provider
     /// without transactions; the caller then owns any retry.
     /// </remarks>
     public static async Task<T> ExecuteInTransactionAsync<T>(
@@ -53,9 +59,12 @@ public static class RetryingTransactionExtensions
         Func<CancellationToken, Task<T>> work,
         Func<T, CancellationToken, Task<bool>>? verifySucceeded = null,
         Func<object, bool>? detachBeforeEachAttempt = null,
+        IsolationLevel? isolationLevel = null,
         CancellationToken ct = default)
     {
-        if (context.Database.CurrentTransaction is not null || !context.Database.IsRelational())
+        if (!context.Database.IsRelational())
+            return await LockOrder.WithoutTransactionAsync(context, () => work(ct));
+        if (context.Database.CurrentTransaction is not null)
             return await work(ct);
 
         bool Detaches(object entity) => detachBeforeEachAttempt?.Invoke(entity) == true;
@@ -114,7 +123,9 @@ public static class RetryingTransactionExtensions
                     else
                         DetachStale();
                     attempted = true;
-                    await using var transaction = await context.Database.BeginTransactionAsync(token);
+                    await using var transaction = isolationLevel is { } level
+                        ? await context.Database.BeginTransactionAsync(level, token)
+                        : await context.Database.BeginTransactionAsync(token);
                     result = await work(token);
                     committing = true;
                     await transaction.CommitAsync(token);
@@ -139,6 +150,64 @@ public static class RetryingTransactionExtensions
     }
 
     /// <summary>
+    /// <see cref="ExecuteInTransactionAsync{T}"/> that judges a commit reporting failure by the
+    /// transaction itself: the attempt reads its transaction id as its work ends, and the check asks
+    /// PostgreSQL whether that transaction committed.
+    /// </summary>
+    /// <param name="context">The context the work writes through.</param>
+    /// <param name="work">The attempt. It runs again from the start on a transient failure.</param>
+    /// <param name="standsWithoutCheck">
+    /// Whether the result is one a replay would return again, so its answer stands without asking
+    /// whether the commit landed: the attempt lost its compare-and-set, and a replay loses it too.
+    /// </param>
+    /// <param name="detachBeforeEachAttempt">As for <see cref="ExecuteInTransactionAsync{T}"/>.</param>
+    /// <param name="isolationLevel">As for <see cref="ExecuteInTransactionAsync{T}"/>.</param>
+    /// <param name="ct">The cancellation token.</param>
+    /// <remarks>
+    /// A transaction id is the attempt's own and no later writer can change what it stands for, so a
+    /// write that lands between the commit and the check cannot make a committed attempt report as
+    /// lost, as a check of a row the attempt wrote can. The check is exact except while the attempt's
+    /// transaction is still in progress: that is not a commit, so the work runs again. A
+    /// compare-and-set write re-checks every value it read, so when the first attempt does commit after
+    /// all, the replay finds those values changed and reports the write lost instead of writing twice;
+    /// the work must be that kind of write. On a provider other than PostgreSQL there is no
+    /// transaction id, and the work runs again.
+    /// </remarks>
+    public static Task<T> ExecuteInTransactionJudgedByCommitAsync<T>(
+        this DbContext context,
+        Func<CancellationToken, Task<T>> work,
+        Func<T, bool> standsWithoutCheck,
+        Func<object, bool>? detachBeforeEachAttempt = null,
+        IsolationLevel? isolationLevel = null,
+        CancellationToken ct = default)
+    {
+        string? transactionId = null;
+        return context.ExecuteInTransactionAsync(
+            async token =>
+            {
+                var result = await work(token);
+                transactionId = standsWithoutCheck(result) || !context.Database.IsNpgsql()
+                    ? null
+                    : await context.Database.SqlQueryRaw<string>(CurrentTransactionIdSql).SingleAsync(token);
+                return result;
+            },
+            verifySucceeded: async (result, token) =>
+                standsWithoutCheck(result)
+                || (transactionId is not null
+                    && await context.Database
+                        .SqlQueryRaw<bool>(TransactionCommittedSql, new NpgsqlParameter("xid", transactionId))
+                        .SingleAsync(token)),
+            detachBeforeEachAttempt,
+            isolationLevel,
+            ct);
+    }
+
+    private const string CurrentTransactionIdSql = """SELECT pg_current_xact_id()::text AS "Value" """;
+
+    private const string TransactionCommittedSql =
+        """SELECT coalesce(pg_xact_status(CAST(@xid AS xid8)) = 'committed', false) AS "Value" """;
+
+    /// <summary>
     /// A <c>verifySucceeded</c> for work that inserts <paramref name="inserted"/>: one transaction
     /// commits all of them or none, so the first one's row decides. With nothing inserted there is
     /// nothing a replay could duplicate, and the work runs again.
@@ -151,26 +220,6 @@ public static class RetryingTransactionExtensions
             return false;
         var id = inserted[0].Id;
         return await context.Set<TEntity>().IncludingDeleted().AnyAsync(e => e.Id == id, ct);
-    }
-
-    /// <summary>
-    /// A <c>verifySucceeded</c> for work that updates <paramref name="updated"/> in place: one
-    /// transaction commits all of them or none, so the first one decides: it landed when its stored
-    /// row carries the <see cref="ISystemTimestamped.SysUpdatedAt"/> the attempt stamped, which
-    /// <see cref="NocturneDbContext"/> takes at the stored precision. Pass only rows the attempt
-    /// saved with a changed value, so that each was stamped. With none there is nothing to report,
-    /// and the work runs again.
-    /// </summary>
-    public static async Task<bool> AnyUpdateLandedAsync<TEntity>(
-        this DbContext context, IReadOnlyList<TEntity> updated, CancellationToken ct)
-        where TEntity : class, IIdentified, ISystemTimestamped
-    {
-        if (updated.Count == 0)
-            return false;
-        var id = updated[0].Id;
-        var stamp = updated[0].SysUpdatedAt;
-        return await context.Set<TEntity>().IncludingDeleted()
-            .AnyAsync(e => e.Id == id && e.SysUpdatedAt == stamp, ct);
     }
 
     /// <inheritdoc cref="ExecuteInTransactionAsync{T}"/>

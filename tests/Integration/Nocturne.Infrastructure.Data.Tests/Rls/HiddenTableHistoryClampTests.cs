@@ -4,6 +4,7 @@ using Nocturne.Core.Models.Alerts;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Infrastructure.Data.Entities;
 using Nocturne.Infrastructure.Data.Entities.V4;
+using Nocturne.Tests.Shared.Infrastructure;
 using Npgsql;
 using Xunit;
 
@@ -39,8 +40,8 @@ public class HiddenTableHistoryClampTests(RlsCompletenessFixture fx)
         "device_clock_observations",
         "alert_excursion_mutes",
         "alert_deliveries",
-        "discrepancy_analyses",
-        "discrepancy_details",
+        "wrapped_links",
+        "alert_hold_backs",
     ];
 
     [Theory]
@@ -130,8 +131,7 @@ public class HiddenTableHistoryClampTests(RlsCompletenessFixture fx)
 
         await using var conn = await fx.OpenAppConnectionAsync();
         await SetReaderAsync(conn, tenant, isShare: false, historyClamped: "true");
-        await using var db = new NocturneDbContext(
-            new DbContextOptionsBuilder<NocturneDbContext>().UseNpgsql(conn).Options) { TenantId = tenant };
+        await using var db = TestContexts.ContextOver(conn, tenant);
 
         var failed = await db.AlertDeliveries
             .Include(d => d.AlertInstance)
@@ -161,16 +161,7 @@ public class HiddenTableHistoryClampTests(RlsCompletenessFixture fx)
     {
         var tenant = Guid.NewGuid();
         await using (var migrator = await fx.OpenMigratorConnectionAsync())
-        await using (var cmd = migrator.CreateCommand())
-        {
-            cmd.CommandText = """
-                INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-                VALUES (@tid, @slug, 'hidden-clamp-test', true, now(), now())
-                """;
-            cmd.Parameters.AddWithValue("tid", tenant);
-            cmd.Parameters.AddWithValue("slug", $"hidden-clamp-{tenant:N}");
-            await cmd.ExecuteNonQueryAsync();
-        }
+            await migrator.SeedTenantAsync(tenant, $"hidden-clamp-{tenant:N}", "hidden-clamp-test");
 
         var rows = new Dictionary<string, List<Row>>(StringComparer.Ordinal);
         Guid Track(string table, bool visibleWhenClamped)
@@ -187,8 +178,7 @@ public class HiddenTableHistoryClampTests(RlsCompletenessFixture fx)
 
         await using var conn = await fx.OpenAppConnectionAsync();
         await SetReaderAsync(conn, tenant, isShare: false);
-        await using var db = new NocturneDbContext(
-            new DbContextOptionsBuilder<NocturneDbContext>().UseNpgsql(conn).Options) { TenantId = tenant };
+        await using var db = TestContexts.ContextOver(conn, tenant);
 
         var lastNight = new SleepSessionEntity
         {
@@ -252,6 +242,19 @@ public class HiddenTableHistoryClampTests(RlsCompletenessFixture fx)
             StartedAt = now.AddHours(-30), EndedAt = now.AddHours(-1),
         };
         db.AlertExcursions.AddRange(openSinceThreeDays, endedTwoDaysAgo, endedAnHourAgo);
+        db.AlertHoldBacks.AddRange(
+            HoldBack(visible: true, startedAt: now.AddDays(-3), endedAt: null),
+            HoldBack(visible: true, startedAt: now.AddHours(-30), endedAt: now.AddHours(-1)),
+            HoldBack(visible: false, startedAt: now.AddDays(-4), endedAt: now.AddDays(-2)));
+        AlertHoldBackEntity HoldBack(bool visible, DateTime startedAt, DateTime? endedAt) => new()
+        {
+            Id = Track("alert_hold_backs", visible),
+            AlertRuleId = rule.Id,
+            HeldBackById = Guid.CreateVersion7(),
+            HeldBackByName = "other",
+            StartedAt = startedAt,
+            EndedAt = endedAt,
+        };
         var openInstance = new AlertInstanceEntity
         {
             Id = Track("alert_instances", true), AlertExcursionId = openSinceThreeDays.Id, TriggeredAt = now.AddDays(-3),
@@ -286,22 +289,6 @@ public class HiddenTableHistoryClampTests(RlsCompletenessFixture fx)
             Delivery(openInstance, true, "failed"),
             Delivery(resolvedTwoDaysAgo, false, "pending"),
             Delivery(resolvedAnHourAgo, true, "delivered"));
-
-        DiscrepancyAnalysisEntity Analysis(DateTime at, bool visibleWhenClamped) => new()
-        {
-            Id = Track("discrepancy_analyses", visibleWhenClamped), TraceId = "trace", AnalysisTimestamp = at,
-            RequestMethod = "GET", RequestPath = "/api/v1/entries", OverallMatch = ResponseMatchType.MinorDifferences,
-            Discrepancies =
-            [
-                new DiscrepancyDetailEntity
-                {
-                    Id = Track("discrepancy_details", visibleWhenClamped), DiscrepancyType = DiscrepancyType.NumericValue,
-                    Severity = DiscrepancySeverity.Minor, Field = "sgv", NightscoutValue = "120", NocturneValue = "121",
-                    Description = "differs", RecordedAt = at,
-                },
-            ],
-        };
-        db.DiscrepancyAnalyses.AddRange(Analysis(now.AddHours(-1), true), Analysis(now.AddDays(-3), false));
 
         db.SystemEvents.AddRange(
             new SystemEventEntity { Id = Track("system_events", true), EventType = "Info", Category = "Pump", Mills = Mills(now.AddHours(-1)) },
@@ -348,6 +335,17 @@ public class HiddenTableHistoryClampTests(RlsCompletenessFixture fx)
             new DeviceClockObservationEntity { Id = Track("device_clock_observations", true), Connector = "glooko", ObservedAt = now.AddHours(-1) },
             new DeviceClockObservationEntity { Id = Track("device_clock_observations", false), Connector = "glooko", ObservedAt = now.AddDays(-3) });
 
+        WrappedLinkEntity Link(DateTime createdAt, DateTime? revokedAt, bool visibleWhenClamped, string slide) => new()
+        {
+            Id = Track("wrapped_links", visibleWhenClamped), CreatedBySubjectId = member.Id,
+            Kind = WrappedLinkEntity.CardKind, Year = 2026, SlideKind = slide, FormatVersion = WrappedLinkEntity.CurrentFormatVersion,
+            Payload = revokedAt is null ? "{}" : null, CreatedAt = createdAt, ExpiresAt = now.AddDays(60), RevokedAt = revokedAt,
+        };
+        db.WrappedLinks.AddRange(
+            Link(now.AddDays(-10), null, true, "readings"),
+            Link(now.AddDays(-10), now.AddDays(-2), false, "bestDay"),
+            Link(now.AddDays(-10), now.AddHours(-1), true, "crew"));
+
         await db.SaveChangesAsync();
         return (tenant, rows);
     }
@@ -369,14 +367,13 @@ public class HiddenTableHistoryClampTests(RlsCompletenessFixture fx)
         NpgsqlConnection conn, Guid tenant, bool isShare, string visibleCategories = "", bool fullHistory = false,
         string? historyClamped = null)
     {
+        await conn.PinTenantAsync(tenant);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText =
-            "SELECT set_config('app.current_tenant_id', @tid, false), " +
-            "set_config('app.is_share', @share, false), " +
+            "SELECT set_config('app.is_share', @share, false), " +
             "set_config('app.visible_categories', @cats, false), " +
             "set_config('app.share_full_history', @full, false)" +
             (historyClamped is null ? "" : ", set_config('app.history_clamped', @clamped, false)");
-        cmd.Parameters.AddWithValue("tid", tenant.ToString());
         cmd.Parameters.AddWithValue("share", isShare ? "true" : "false");
         cmd.Parameters.AddWithValue("cats", visibleCategories);
         cmd.Parameters.AddWithValue("full", fullHistory ? "true" : "false");

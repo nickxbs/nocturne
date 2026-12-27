@@ -7,8 +7,11 @@ using Moq;
 using Nocturne.Connectors.Core.Interfaces;
 using Nocturne.Connectors.Core.Services;
 using Nocturne.Core.Contracts.Multitenancy;
+using Nocturne.Core.Models.Connectors;
+using Nocturne.Infrastructure.Outbound;
 using Xunit;
 using Nocturne.Tests.Shared.Connectors;
+using Nocturne.Tests.Shared.Infrastructure;
 
 namespace Nocturne.Connectors.Core.Tests.Services;
 
@@ -142,7 +145,7 @@ public class AuthTokenProviderBaseRetryTests
         using var cts = new CancellationTokenSource();
         using var provider = new CountingTokenProvider(
             new HttpClient(),
-            new ConnectorTokenCache(),
+            new ConnectorTokenCache(TimeProvider.System),
             NoOpResolver,
             tenantAccessor,
             NullLogger<CountingTokenProvider>.Instance,
@@ -171,7 +174,7 @@ public class AuthTokenProviderBaseRetryTests
         using var httpClient = new HttpClient();
         using var provider = new CountingTokenProvider(
             httpClient,
-            new ConnectorTokenCache(),
+            new ConnectorTokenCache(TimeProvider.System),
             NoOpResolver,
             tenantAccessor,
             NullLogger<CountingTokenProvider>.Instance,
@@ -192,10 +195,9 @@ public class AuthTokenProviderBaseRetryTests
     /// </summary>
     [Theory]
     [InlineData(HttpStatusCode.Unauthorized)]
-    [InlineData(HttpStatusCode.Forbidden)]
     public async Task AcquireToken_RefusedByTheSource_NamesTheCredentials(HttpStatusCode status)
     {
-        var cache = new ConnectorTokenCache();
+        var cache = new ConnectorTokenCache(TimeProvider.System);
         var tenantId = Guid.NewGuid();
         using var provider = BuildSignInProvider(cache, tenantId,
             _ => throw new HttpRequestException("rejected", null, status));
@@ -204,16 +206,17 @@ public class AuthTokenProviderBaseRetryTests
 
         token.Should().BeNull();
         cache.GetSignInFailure(SignInProvider.Name, tenantId)
-            .Should().Contain("username and password", "the tenant can only act on what they entered");
+            .Should().Be(ConnectorSyncReason.SignInCredentialsRefused, "the tenant can only act on what they entered");
     }
 
     /// <summary>
     ///     Everything else a source answers is about the source, not the credentials. Telling someone
     ///     to change a working password during an outage costs them their data while they chase a
-    ///     fault that is not theirs — 400 is Cognito's throttling answer, 404 and 405 are routing, and
+    ///     fault that is not theirs — 400 is Cognito's throttling answer, 403 is a firewall's, 404 and 405 are routing, and
     ///     a null result with no retry is any vendor body the connector could not use.
     /// </summary>
     [Theory]
+    [InlineData(HttpStatusCode.Forbidden)]
     [InlineData(HttpStatusCode.BadRequest)]
     [InlineData(HttpStatusCode.NotFound)]
     [InlineData(HttpStatusCode.MethodNotAllowed)]
@@ -221,32 +224,29 @@ public class AuthTokenProviderBaseRetryTests
     public async Task AcquireToken_UnusableAnswerFromTheSource_SaysNothingAboutTheCredentials(
         HttpStatusCode status)
     {
-        var cache = new ConnectorTokenCache();
+        var cache = new ConnectorTokenCache(TimeProvider.System);
         var tenantId = Guid.NewGuid();
         using var provider = BuildSignInProvider(cache, tenantId,
             _ => throw new HttpRequestException("unusable", null, status));
 
         await provider.GetValidTokenAsync(new TestConnectorConfig(), CancellationToken.None);
 
-        var failure = cache.GetSignInFailure(SignInProvider.Name, tenantId);
-        failure.Should().NotBeNull("the connector still could not sign in, and that has to be visible");
-        failure.Should().NotContain("password").And.NotContain("username");
+        cache.GetSignInFailure(SignInProvider.Name, tenantId)
+            .Should().Be(ConnectorSyncReason.SignInUnavailable, "the connector still could not sign in, and that has to be visible");
     }
 
     /// <inheritdoc cref="AcquireToken_UnusableAnswerFromTheSource_SaysNothingAboutTheCredentials"/>
     [Fact]
     public async Task AcquireToken_GivenUpOnByTheProvider_SaysNothingAboutTheCredentials()
     {
-        var cache = new ConnectorTokenCache();
+        var cache = new ConnectorTokenCache(TimeProvider.System);
         var tenantId = Guid.NewGuid();
         using var provider = BuildSignInProvider(cache, tenantId,
             _ => Task.FromResult<(string? Result, bool ShouldRetry)>((null, false)));
 
         await provider.GetValidTokenAsync(new TestConnectorConfig(), CancellationToken.None);
 
-        var failure = cache.GetSignInFailure(SignInProvider.Name, tenantId);
-        failure.Should().NotBeNull();
-        failure.Should().NotContain("password").And.NotContain("username");
+        cache.GetSignInFailure(SignInProvider.Name, tenantId).Should().Be(ConnectorSyncReason.SignInUnavailable);
     }
 
     /// <summary>
@@ -256,7 +256,7 @@ public class AuthTokenProviderBaseRetryTests
     [Fact]
     public async Task AcquireToken_ExhaustedByTransportFailures_RecordsNoSignInFailure()
     {
-        var cache = new ConnectorTokenCache();
+        var cache = new ConnectorTokenCache(TimeProvider.System);
         var tenantId = Guid.NewGuid();
         using var provider = BuildSignInProvider(cache, tenantId,
             _ => throw new HttpRequestException("connection reset"));
@@ -268,13 +268,29 @@ public class AuthTokenProviderBaseRetryTests
     }
 
     /// <summary>
+    ///     A provider reads whether the attempt's answer refused the credentials to decide what a
+    ///     failed attempt means; an outage is not a refusal.
+    /// </summary>
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized, true)]
+    [InlineData(HttpStatusCode.ServiceUnavailable, false)]
+    public async Task AttemptRefusedCredentials_IsTrueOnlyForARefusal(HttpStatusCode answer, bool refused)
+    {
+        using var provider = new RefusalReadingProvider(answer, SettableTenantAccessor.Resolved(Guid.NewGuid()));
+
+        await provider.GetValidTokenAsync(new TestConnectorConfig { MaxRetryAttempts = 1 }, CancellationToken.None);
+
+        provider.Refused.Should().Be(refused);
+    }
+
+    /// <summary>
     ///     One tenant's refused credentials say nothing about another's, and the two share both the
     ///     cache and the connector name.
     /// </summary>
     [Fact]
     public async Task AcquireToken_RefusedForOneTenant_LeavesAnotherTenantsSignInAlone()
     {
-        var cache = new ConnectorTokenCache();
+        var cache = new ConnectorTokenCache(TimeProvider.System);
         var refused = Guid.NewGuid();
         var unaffected = Guid.NewGuid();
 
@@ -287,11 +303,149 @@ public class AuthTokenProviderBaseRetryTests
     }
 
     [Fact]
+    public async Task AcquireToken_HeaderValueRefused_IsAttemptedOnceAndNamesTheRefusal()
+    {
+        var cache = new ConnectorTokenCache(TimeProvider.System);
+        var tenantId = Guid.NewGuid();
+        var sent = 0;
+        using var client = GuardedClient((_, _) => ValueTask.FromResult<IReadOnlyList<IPAddress>>([PublicAddress]), () => sent++);
+        var attempts = 0;
+        using var provider = BuildSignInProvider(cache, tenantId, async _ =>
+        {
+            attempts++;
+            using var request = new HttpRequestMessage(HttpMethod.Get, SignInUrl);
+            request.Headers.TryAddWithoutValidation("X-Session", "token\u0001");
+            using var response = await client.SendAsync(request);
+            return ("token-1", false);
+        });
+
+        var token = await provider.GetValidTokenAsync(new TestConnectorConfig { MaxRetryAttempts = 3 }, CancellationToken.None);
+
+        token.Should().BeNull();
+        attempts.Should().Be(1);
+        sent.Should().Be(0);
+        cache.GetSignInFailure(SignInProvider.Name, tenantId).Should().Be(ConnectorSyncReason.RequestRefused);
+        provider.SignInFailureReason.Should().Be(ConnectorSyncReason.RequestRefused);
+    }
+
+    [Fact]
+    public async Task AcquireToken_AddressRefused_IsAttemptedOnceAndNamesTheRefusal()
+    {
+        var cache = new ConnectorTokenCache(TimeProvider.System);
+        var tenantId = Guid.NewGuid();
+        var sent = 0;
+        using var client = GuardedClient(
+            (_, _) => ValueTask.FromResult<IReadOnlyList<IPAddress>>([IPAddress.Parse("169.254.169.254")]),
+            () => sent++);
+        var attempts = 0;
+        using var provider = BuildSignInProvider(cache, tenantId, async _ =>
+        {
+            attempts++;
+            using var response = await client.GetAsync(SignInUrl);
+            return ("token-1", false);
+        });
+
+        var token = await provider.GetValidTokenAsync(new TestConnectorConfig { MaxRetryAttempts = 3 }, CancellationToken.None);
+
+        token.Should().BeNull();
+        attempts.Should().Be(1);
+        sent.Should().Be(0);
+        cache.GetSignInFailure(SignInProvider.Name, tenantId).Should().Be(ConnectorSyncReason.RequestRefused);
+        provider.SignInFailureReason.Should().Be(ConnectorSyncReason.RequestRefused);
+    }
+
+    [Fact]
+    public async Task AcquireToken_RedirectWithTheBodyToAnotherOriginRefused_IsAttemptedOnceAndNamesTheRefusal()
+    {
+        var cache = new ConnectorTokenCache(TimeProvider.System);
+        var tenantId = Guid.NewGuid();
+        var sent = 0;
+        using var client = GuardedClient(
+            (_, _) => ValueTask.FromResult<IReadOnlyList<IPAddress>>([PublicAddress]),
+            () => sent++,
+            redirectTo: "https://elsewhere.example/token");
+        var attempts = 0;
+        using var provider = BuildSignInProvider(cache, tenantId, async _ =>
+        {
+            attempts++;
+            using var content = new StringContent("grant_type=password");
+            using var response = await client.PostAsync(SignInUrl, content);
+            return ("token-1", false);
+        });
+
+        var token = await provider.GetValidTokenAsync(new TestConnectorConfig { MaxRetryAttempts = 3 }, CancellationToken.None);
+
+        token.Should().BeNull();
+        attempts.Should().Be(1);
+        sent.Should().Be(1);
+        cache.GetSignInFailure(SignInProvider.Name, tenantId).Should().Be(ConnectorSyncReason.RequestRefused);
+        provider.SignInFailureReason.Should().Be(ConnectorSyncReason.RequestRefused);
+    }
+
+    /// <summary>
+    ///     A name that does not resolve can resolve a moment later, so the refusal it meets is not
+    ///     final and the sign-in tries again.
+    /// </summary>
+    [Fact]
+    public async Task AcquireToken_NameThatDoesNotResolveOnce_IsTriedAgainAndSignsIn()
+    {
+        var cache = new ConnectorTokenCache(TimeProvider.System);
+        var tenantId = Guid.NewGuid();
+        var resolves = false;
+        var sent = 0;
+        using var client = GuardedClient(
+            (_, _) => ValueTask.FromResult<IReadOnlyList<IPAddress>>(resolves ? [PublicAddress] : []),
+            () => sent++);
+        var attempts = 0;
+        using var provider = BuildSignInProvider(cache, tenantId, async attempt =>
+        {
+            attempts++;
+            resolves = attempt > 0;
+            using var response = await client.GetAsync(SignInUrl);
+            return ("token-1", false);
+        });
+
+        var token = await provider.GetValidTokenAsync(new TestConnectorConfig { MaxRetryAttempts = 3 }, CancellationToken.None);
+
+        token.Should().Be("token-1");
+        attempts.Should().Be(2);
+        sent.Should().Be(1);
+        cache.GetSignInFailure(SignInProvider.Name, tenantId).Should().BeNull();
+    }
+
+    private const string SignInUrl = "https://sign-in.example/token";
+
+    private static readonly IPAddress PublicAddress = IPAddress.Parse("93.184.216.34");
+
+    /// <summary>
+    ///     The two guards of a connector client, in their order, over a source that answers 200, or
+    ///     a <c>307</c> to <paramref name="redirectTo"/>.
+    /// </summary>
+    private static HttpClient GuardedClient(
+        OutboundDestination.AddressResolver resolver, Action sent, string? redirectTo = null) =>
+        new(new LinkLocalGuardHandler(NullLogger<LinkLocalGuardHandler>.Instance, resolver)
+        {
+            InnerHandler = new HeaderValueGuardHandler { InnerHandler = new AnsweringHandler(sent, redirectTo) },
+        });
+
+    private sealed class AnsweringHandler(Action sent, string? redirectTo) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            sent();
+            return Task.FromResult(redirectTo is null
+                ? new HttpResponseMessage(HttpStatusCode.OK)
+                : new HttpResponseMessage(HttpStatusCode.TemporaryRedirect) { Headers = { Location = new Uri(redirectTo) } });
+        }
+    }
+
+    [Fact]
     public async Task AcquireToken_AcceptedAfterARefusal_ClearsTheSignInFailure()
     {
-        var cache = new ConnectorTokenCache();
+        var cache = new ConnectorTokenCache(TimeProvider.System);
         var tenantId = Guid.NewGuid();
-        cache.SetSignInFailure(SignInProvider.Name, tenantId, "recorded by an earlier run");
+        cache.SetSignInFailure(SignInProvider.Name, tenantId, ConnectorSyncReason.SignInCredentialsRefused);
 
         using var provider = BuildSignInProvider(cache, tenantId,
             _ => Task.FromResult<(string? Result, bool ShouldRetry)>(("token-1", false)));
@@ -308,13 +462,79 @@ public class AuthTokenProviderBaseRetryTests
     ///     could not verify rather than throw into the settings page that asked.
     /// </summary>
     [Fact]
-    public async Task VerifyCredentialsAsync_AcquireTimesOut_ReturnsFalse()
+    public async Task VerifyCredentialsAsync_AcquireTimesOut_SaysTheFailureIsTemporary()
     {
         using var provider = new ThrowingTokenProvider(new TaskCanceledException("timed out"));
 
         var verified = await provider.VerifyCredentialsAsync(new TestConnectorConfig(), CancellationToken.None);
 
-        verified.Should().BeFalse("a timeout is a failed credential check, not a withdrawn run");
+        verified.Success.Should().BeFalse("a timeout is a failed credential check, not a withdrawn run");
+        verified.Reason.Should().Be(ConnectorSyncReason.SignInUnavailable);
+    }
+
+    [Fact]
+    public async Task VerifyCredentialsAsync_RefusedByTheSource_GivesTheReasonASyncWould()
+    {
+        using var provider = BuildSignInProvider(new ConnectorTokenCache(TimeProvider.System), Guid.NewGuid(),
+            _ => throw new HttpRequestException("refused", null, HttpStatusCode.Unauthorized));
+
+        var verified = await provider.VerifyCredentialsAsync(new TestConnectorConfig(), CancellationToken.None);
+
+        verified.Success.Should().BeFalse();
+        verified.Reason.Should().Be(provider.SignInFailureReason).And.Be(ConnectorSyncReason.SignInCredentialsRefused);
+    }
+
+    [Fact]
+    public async Task VerifyCredentialsAsync_RunsOutOfAttempts_SaysTheFailureIsTemporary()
+    {
+        using var provider = BuildSignInProvider(new ConnectorTokenCache(TimeProvider.System), Guid.NewGuid(),
+            _ => Task.FromResult<(string? Result, bool ShouldRetry)>((null, true)));
+
+        var verified = await provider.VerifyCredentialsAsync(
+            new TestConnectorConfig { MaxRetryAttempts = 2 }, CancellationToken.None);
+
+        verified.Success.Should().BeFalse();
+        verified.Reason.Should().Be(ConnectorSyncReason.SignInUnavailable);
+    }
+
+    [Fact]
+    public async Task VerifyCredentialsAsync_ARefusalDoesNotLeakIntoTheNextVerification()
+    {
+        HttpStatusCode? status = HttpStatusCode.Unauthorized;
+        using var provider = BuildSignInProvider(new ConnectorTokenCache(TimeProvider.System), Guid.NewGuid(),
+            _ => throw new HttpRequestException("failed", null, status));
+        var config = new TestConnectorConfig { MaxRetryAttempts = 1 };
+
+        var refused = await provider.VerifyCredentialsAsync(config, CancellationToken.None);
+        status = null;
+        var unreachable = await provider.VerifyCredentialsAsync(config, CancellationToken.None);
+
+        refused.Reason.Should().Be(ConnectorSyncReason.SignInCredentialsRefused);
+        unreachable.Reason.Should().Be(ConnectorSyncReason.SignInUnavailable);
+    }
+
+    /// <summary>
+    ///     A request of the sign-in sent outside the shared loop, such as a token refresh, is refused
+    ///     the same way inside it, so a final refusal is what the tenant is told. A name that does not
+    ///     resolve is not final, and the tenant is told to wait.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AcquireToken_RefusalOutsideTheSignInLoop_NamesOnlyAFinalRefusal(bool isFinal)
+    {
+        const string refusal = "Nocturne did not send a request. The 'X-Session' header of the request has a character that Nocturne cannot send.";
+        var cache = new ConnectorTokenCache(TimeProvider.System);
+        var tenantId = Guid.NewGuid();
+        using var provider = new ThrowingTokenProvider(new OutboundRefusedException(refusal, isFinal), cache, tenantId);
+
+        var token = await provider.GetValidTokenAsync(new TestConnectorConfig(), CancellationToken.None);
+        var verified = await provider.VerifyCredentialsAsync(new TestConnectorConfig(), CancellationToken.None);
+
+        token.Should().BeNull();
+        cache.GetSignInFailure("Throwing", tenantId).Should().Be(isFinal ? ConnectorSyncReason.RequestRefused : null);
+        verified.Success.Should().BeFalse();
+        verified.Reason.Should().Be(isFinal ? ConnectorSyncReason.RequestRefused : ConnectorSyncReason.SignInUnavailable);
     }
 
     /// <summary>A caller who cancelled still has to see the cancellation, not a false verdict.</summary>
@@ -335,15 +555,13 @@ public class AuthTokenProviderBaseRetryTests
         Guid tenantId,
         Func<int, Task<(string? Result, bool ShouldRetry)>> login)
     {
-        var tenantAccessor = new Mock<ITenantAccessor>();
-        tenantAccessor.Setup(t => t.IsResolved).Returns(true);
-        tenantAccessor.Setup(t => t.TenantId).Returns(tenantId);
+        var tenantAccessor = SettableTenantAccessor.Resolved(tenantId);
 
         return new SignInProvider(
             new HttpClient(),
             cache,
             NoOpResolver,
-            tenantAccessor.Object,
+            tenantAccessor,
             NullLogger<SignInProvider>.Instance,
             login);
     }
@@ -376,13 +594,41 @@ public class AuthTokenProviderBaseRetryTests
         }
     }
 
+    /// <summary>Records <paramref name="answer"/> for its one attempt and reads the verdict back.</summary>
+    private sealed class RefusalReadingProvider(HttpStatusCode answer, ITenantAccessor tenantAccessor)
+        : AuthTokenProviderBase<TestConnectorConfig>(
+            new HttpClient(), new ConnectorTokenCache(TimeProvider.System), NoOpResolver, tenantAccessor,
+            NullLogger<RefusalReadingProvider>.Instance, new RecordingRetryDelayStrategy())
+    {
+        internal bool? Refused { get; private set; }
+
+        protected override string ConnectorName => "RefusalReading";
+
+        protected override async Task<(string? Token, DateTime ExpiresAt, IReadOnlyDictionary<string, string>? Metadata)> AcquireTokenAsync(
+            TestConnectorConfig config, CancellationToken cancellationToken)
+        {
+            var token = await ExecuteWithRetryAsync<string>(
+                _ =>
+                {
+                    RecordLoginAnswer(answer);
+                    Refused = AttemptRefusedCredentials;
+                    return Task.FromResult<(string? Result, bool ShouldRetry)>((null, false));
+                },
+                LoginAttempts(config),
+                "sign-in",
+                cancellationToken);
+
+            return (token, DateTime.UtcNow.AddHours(1), null);
+        }
+    }
+
     private static readonly ConnectorServerResolver<TestConnectorConfig> NoOpResolver = new(null, null, null);
 
     private static RetryTokenProvider BuildProvider(IRetryDelayStrategy? delays = null) => new(
         new HttpClient(),
-        new ConnectorTokenCache(),
+        new ConnectorTokenCache(TimeProvider.System),
         NoOpResolver,
-        Mock.Of<ITenantAccessor>(),
+        new SettableTenantAccessor(),
         NullLogger<RetryTokenProvider>.Instance,
         delays ?? new RecordingRetryDelayStrategy());
 
@@ -414,12 +660,13 @@ public class AuthTokenProviderBaseRetryTests
     }
 
     /// <summary>Fails every credential check with the supplied exception.</summary>
-    private sealed class ThrowingTokenProvider(Exception loginFailure)
+    private sealed class ThrowingTokenProvider(
+        Exception loginFailure, IConnectorTokenCache? cache = null, Guid? tenantId = null)
         : AuthTokenProviderBase<TestConnectorConfig>(
             new HttpClient(),
-            new ConnectorTokenCache(),
+            cache ?? new ConnectorTokenCache(TimeProvider.System),
             NoOpResolver,
-            Mock.Of<ITenantAccessor>(),
+            tenantId is { } tenant ? SettableTenantAccessor.Resolved(tenant) : new SettableTenantAccessor(),
             NullLogger<ThrowingTokenProvider>.Instance,
             new RecordingRetryDelayStrategy())
     {

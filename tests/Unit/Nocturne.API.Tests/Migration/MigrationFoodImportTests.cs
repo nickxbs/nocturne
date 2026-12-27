@@ -1,11 +1,10 @@
-using System.Net;
-using System.Text;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Nocturne.API.Services.Migration;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
+using Nocturne.Infrastructure.Data.Mappers;
 using Nocturne.Infrastructure.Data.Services;
 using Xunit;
 
@@ -57,16 +56,44 @@ public class MigrationFoodImportTests
             .Should().Be(blocked, "a food without an id is matched by name and type");
     }
 
-    private sealed class FoodSource(string body) : HttpMessageHandler
+    /// <summary>A stored name as long as its column may be the cut of another name, so it holds no other food.</summary>
+    [Theory]
+    [InlineData(498, true)]
+    [InlineData(499, false)]
+    [InlineData(500, false)]
+    [InlineData(520, false)]
+    public async Task FoodImportBlocked_MatchesAFoodByNameOnlyWhenTheStoredNameIsWhole(int length, bool blocked)
     {
-        protected override Task<HttpResponseMessage> SendAsync(
-            HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(request.RequestUri!.AbsolutePath == "/api/v1/food.json"
-                ? new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent(body, Encoding.UTF8, "application/json"),
-                }
-                : new HttpResponseMessage(HttpStatusCode.NotFound));
+        var name = new string('a', length);
+        await using (var context = NewContext())
+        {
+            context.Foods.Add(new FoodEntity
+            {
+                Id = Guid.CreateVersion7(), OriginalId = OriginalId, Type = "food", Name = name, Carbs = 30,
+            });
+            await context.SaveChangesAsync();
+        }
+
+        await using var readContext = NewContext();
+        (await MigrationJob.FoodImportBlockedAsync(readContext, null, name, "food", CancellationToken.None))
+            .Should().Be(blocked);
+        (await MigrationJob.FoodImportBlockedAsync(readContext, OriginalId, name, "food", CancellationToken.None))
+            .Should().BeTrue("its id holds it");
+    }
+
+    [Fact]
+    public async Task An_api_migration_stores_two_foods_whose_long_names_are_cut_to_the_same_text()
+    {
+        var start = new string('a', 500);
+        await using var provider = MigrationJobHarness.BuildProvider(MigrationJobHarness.Serving(
+            "/api/v1/food.json",
+            $$"""[{"_id":"65f0000000000000000000f1","name":"{{start}}-one","type":"food"},{"_id":"65f0000000000000000000f2","name":"{{start}}-two","type":"food"}]"""));
+
+        await MigrationJobHarness.RunAsync(provider, onCreated: null, ["food"], tenantId: _tenantId);
+        (await FoodsAsync(provider)).Should().Be((2, 0));
+
+        await MigrationJobHarness.RunAsync(provider, onCreated: null, ["food"], tenantId: _tenantId);
+        (await FoodsAsync(provider)).Should().Be((2, 0), "each is held under its id");
     }
 
     [Theory]
@@ -76,7 +103,7 @@ public class MigrationFoodImportTests
     public async Task An_api_migration_rerun_does_not_recreate_a_food_the_user_deleted(
         bool deletedByUser, string source, int liveAfter)
     {
-        await using var provider = MigrationJobHarness.BuildProvider(new FoodSource(source));
+        await using var provider = MigrationJobHarness.BuildProvider(MigrationJobHarness.Serving("/api/v1/food.json", source));
         using (var scope = provider.CreateScope())
         {
             await using var context = await scope.ServiceProvider.GetRequiredService<INocturneDbContextFactory>()
@@ -98,5 +125,83 @@ public class MigrationFoodImportTests
         await using var readContext = await readScope.ServiceProvider.GetRequiredService<INocturneDbContextFactory>()
             .CreateForTenantAsync(_tenantId);
         (await readContext.Foods.CountAsync()).Should().Be(liveAfter);
+    }
+
+    private async Task<(int Live, int Deleted)> FoodsAsync(IServiceProvider provider)
+    {
+        using var scope = provider.CreateScope();
+        await using var context = await scope.ServiceProvider.GetRequiredService<INocturneDbContextFactory>()
+            .CreateForTenantAsync(_tenantId);
+        return (await context.Foods.CountAsync(), await context.Foods.IncludingDeleted().CountAsync(f => f.DeletedAt != null));
+    }
+
+    [Fact]
+    public async Task An_api_migration_stores_a_food_sent_with_isValid_false_deleted_and_a_rerun_writes_nothing_new()
+    {
+        await using var provider = MigrationJobHarness.BuildProvider(
+            MigrationJobHarness.Serving("/api/v1/food.json", $$"""[{"_id":"{{OriginalId}}","name":"Oats","type":"food","isValid":false}]"""));
+
+        await MigrationJobHarness.RunAsync(provider, onCreated: null, ["food"], tenantId: _tenantId);
+        (await FoodsAsync(provider)).Should().Be((0, 1));
+
+        await MigrationJobHarness.RunAsync(provider, onCreated: null, ["food"], tenantId: _tenantId);
+        (await FoodsAsync(provider)).Should().Be((0, 1));
+    }
+
+    /// <summary>
+    /// A food whose id is not an ObjectId is held under the key the write path derives from it, with no
+    /// original id, so the dedup has to find it by that key: by name and type it no longer matches once
+    /// the user renamed it.
+    /// </summary>
+    [Theory]
+    [InlineData(false, null, 1)]
+    [InlineData(false, false, 1)]
+    [InlineData(true, null, 0)]
+    public async Task An_api_migration_rerun_leaves_a_renamed_food_with_a_non_ObjectId_id_as_the_user_left_it(
+        bool deletedByUser, bool? isValid, int liveAfter)
+    {
+        const string id = "food-7";
+        var validity = isValid is null ? "" : $$""","isValid":{{isValid.Value.ToString().ToLowerInvariant()}}""";
+        await using var provider = MigrationJobHarness.BuildProvider(
+            MigrationJobHarness.Serving("/api/v1/food.json", $$"""[{"_id":"{{id}}","name":"Oats","type":"food","carbs":30{{validity}}}]"""));
+        using (var scope = provider.CreateScope())
+        {
+            await using var context = await scope.ServiceProvider.GetRequiredService<INocturneDbContextFactory>()
+                .CreateForTenantAsync(_tenantId);
+            var food = new FoodEntity { Id = RecordIdKey.ParseIdToGuid(id), Type = "food", Name = "Porridge", Carbs = 30 };
+            context.Foods.Add(food);
+            if (deletedByUser)
+            {
+                food.DeletedAt = DateTime.UtcNow;
+                context.Entry(food).Property("DeletedByUser").CurrentValue = true;
+            }
+            await context.SaveChangesAsync();
+        }
+
+        await MigrationJobHarness.RunAsync(provider, onCreated: null, ["food"], tenantId: _tenantId);
+
+        using var readScope = provider.CreateScope();
+        await using var readContext = await readScope.ServiceProvider.GetRequiredService<INocturneDbContextFactory>()
+            .CreateForTenantAsync(_tenantId);
+        (await readContext.Foods.CountAsync()).Should().Be(liveAfter);
+        (await readContext.Foods.IncludingDeleted().SingleAsync()).Name.Should().Be("Porridge");
+    }
+
+    [Fact]
+    public async Task An_api_migration_of_a_food_sent_with_isValid_false_leaves_a_food_already_held_alone()
+    {
+        await using var provider = MigrationJobHarness.BuildProvider(
+            MigrationJobHarness.Serving("/api/v1/food.json", $$"""[{"_id":"{{OriginalId}}","name":"Oats","type":"food","isValid":false}]"""));
+        using (var scope = provider.CreateScope())
+        {
+            await using var context = await scope.ServiceProvider.GetRequiredService<INocturneDbContextFactory>()
+                .CreateForTenantAsync(_tenantId);
+            context.Foods.Add(new FoodEntity { Id = Guid.CreateVersion7(), Type = "food", Name = "Oats", Carbs = 30 });
+            await context.SaveChangesAsync();
+        }
+
+        await MigrationJobHarness.RunAsync(provider, onCreated: null, ["food"], tenantId: _tenantId);
+
+        (await FoodsAsync(provider)).Should().Be((1, 0));
     }
 }

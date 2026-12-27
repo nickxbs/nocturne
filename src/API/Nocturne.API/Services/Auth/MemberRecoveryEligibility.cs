@@ -48,6 +48,21 @@ public sealed class MemberRecoveryEligibility(ITenantMemberService tenantMembers
     public async Task<RecoveryEligibility> CheckAsync(
         NocturneDbContext db, Guid tenantId, Guid subjectId, CancellationToken ct = default)
     {
+        var onSite = await CheckOnSiteAsync(db, tenantId, subjectId, ct);
+        return onSite == RecoveryEligibility.Eligible && await BelongsElsewhereAsync(tenantId, subjectId, ct)
+            ? RecoveryEligibility.OperatorOnly
+            : onSite;
+    }
+
+    /// <summary>
+    /// <see cref="CheckAsync"/> without the member's other tenants, read on <paramref name="db"/> alone. Those take a
+    /// connection of their own, which a caller that holds locks on <paramref name="db"/> must not wait for, so it
+    /// calls <see cref="CheckAsync"/> before it takes them.
+    /// </summary>
+    /// <inheritdoc cref="CheckAsync" path="/param"/>
+    public async Task<RecoveryEligibility> CheckOnSiteAsync(
+        NocturneDbContext db, Guid tenantId, Guid subjectId, CancellationToken ct = default)
+    {
         var orphan = await db.OrphanedSubjectsOf(tenantId, linkRoute)
             .Where(s => s.Id == subjectId)
             .Select(s => new { s.IsPlatformAdmin })
@@ -56,9 +71,7 @@ public sealed class MemberRecoveryEligibility(ITenantMemberService tenantMembers
         if (orphan is null)
             return RecoveryEligibility.NotLockedOut;
 
-        return await IsOperatorOnlyAsync(tenantId, subjectId, orphan.IsPlatformAdmin, ct)
-            ? RecoveryEligibility.OperatorOnly
-            : RecoveryEligibility.Eligible;
+        return orphan.IsPlatformAdmin ? RecoveryEligibility.OperatorOnly : RecoveryEligibility.Eligible;
     }
 
     /// <summary>The members of <paramref name="tenantId"/> who cannot sign in (<see cref="OrphanedSubjectFilter"/>), by name.</summary>
@@ -81,22 +94,25 @@ public sealed class MemberRecoveryEligibility(ITenantMemberService tenantMembers
 
     /// <summary>
     /// Whether the operator's recovery code may be issued for, and still spent on,
-    /// <paramref name="subject"/>: an active member of <paramref name="tenantId"/> who is neither a
-    /// system nor a demo subject. Whether the member can still sign in is not asked.
+    /// <paramref name="subject"/>: a member of <paramref name="tenantId"/> who is an active account
+    /// of a person of this server (<see cref="SubjectRecord.HoldsStanding"/>). Whether the member can
+    /// still sign in is not asked.
     /// </summary>
     /// <param name="tenantId">The tenant the code is bound to.</param>
     /// <param name="subject">The member the code is for; null when there is no such subject.</param>
     /// <param name="ct">Cancels the operation.</param>
     public async Task<bool> AdmitsOperatorRecoveryAsync(
         Guid tenantId, SubjectRecord? subject, CancellationToken ct = default) =>
-        subject is { IsActive: true, IsSystemSubject: false, IsDemoSubject: false }
+        subject is { HoldsStanding: true }
         && await tenantMembers.IsMemberAsync(subject.Id, tenantId, ct);
 
     /// <summary>Whether the account is an instance administrator or a member of another tenant.</summary>
     public async Task<bool> IsOperatorOnlyAsync(
         Guid tenantId, Guid subjectId, bool isPlatformAdmin, CancellationToken ct = default) =>
-        isPlatformAdmin
-        || (await tenantMembers.GetTenantIdsForSubjectAsync(subjectId, ct)).Any(t => t != tenantId);
+        isPlatformAdmin || await BelongsElsewhereAsync(tenantId, subjectId, ct);
+
+    private async Task<bool> BelongsElsewhereAsync(Guid tenantId, Guid subjectId, CancellationToken ct) =>
+        (await tenantMembers.GetTenantIdsForSubjectAsync(subjectId, ct)).Any(t => t != tenantId);
 }
 
 /// <summary>A member who cannot sign in, as <see cref="MemberRecoveryEligibility.ListLockedOutAsync"/> lists them.</summary>

@@ -2,11 +2,11 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
+using Nocturne.API.Controllers.V4.Base;
 using Nocturne.API.Extensions;
 using Nocturne.API.Services;
 using Nocturne.Core.Contracts.Content;
 using Nocturne.Core.Models.Content;
-using OpenApi.Remote.Attributes;
 
 namespace Nocturne.API.Controllers.V4.Platform;
 
@@ -25,11 +25,9 @@ public class ContentContributionsController(
     internal const int MaxTitleLength = 200;
 
     [HttpPost("contributions")]
-    [RemoteCommand]
     [EnableRateLimiting(ServiceRegistrationExtensions.ContributionsRateLimitPolicy)]
     [ProducesResponseType(typeof(ContentContributionResponse), StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status422UnprocessableEntity)]
     [ProducesResponseType(StatusCodes.Status502BadGateway)]
     public async Task<ActionResult<ContentContributionResponse>> SubmitContribution(
         [FromBody] ContentContributionRequest request, CancellationToken ct)
@@ -78,10 +76,6 @@ public class ContentContributionsController(
         {
             return StatusCode(201, await submit());
         }
-        catch (ContributionRejectedException ex)
-        {
-            return Problem(detail: ex.Message, statusCode: 422, title: "Unprocessable Entity");
-        }
         // Same policy as the translation ingresses: a caller that went away is not
         // an upstream failure, and the guard reads the token rather than the type
         // because an HttpClient timeout also surfaces as OperationCanceledException.
@@ -106,19 +100,19 @@ public class ContentContributionsController(
         // into a branch name, a commit message and a PR body.
         if (request.Path.Length > ContributionValidation.MaxPathLength
             || !GitHubContentService.AllowedPathPattern().IsMatch(request.Path))
-            return Problem(detail: "Path must be a portal blog or docs .svx file", statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem("Path must be a portal blog or docs .svx file");
 
         if (string.IsNullOrWhiteSpace(request.Content)
             || System.Text.Encoding.UTF8.GetByteCount(request.Content) > MaxContentBytes)
-            return Problem(detail: "Content is required and must be under 512 KB", statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem("Content is required and must be under 512 KB");
 
         if (string.IsNullOrWhiteSpace(request.Title)
             || request.Title.Length > MaxTitleLength
             || request.Title.Any(char.IsControl))
-            return Problem(detail: $"Title is required, must be under {MaxTitleLength} characters, and cannot contain control characters", statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem($"Title is required, must be under {MaxTitleLength} characters, and cannot contain control characters");
 
         return ContributionValidation.ValidateContributor(request.Contributor, request.Note) is { } reason
-            ? Problem(detail: reason, statusCode: 400, title: "Bad Request")
+            ? this.BadRequestProblem(reason)
             : null;
     }
 }

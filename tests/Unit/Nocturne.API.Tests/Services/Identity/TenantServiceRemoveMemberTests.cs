@@ -1,21 +1,13 @@
-using Nocturne.API.Services.Auth;
-using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
-using Moq;
 using Nocturne.API.Services.Chat;
 using Nocturne.API.Services.Identity;
 using Nocturne.API.Tests.Infrastructure;
-using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Entities;
-using Nocturne.API.Configuration;
 using Nocturne.Tests.Shared.Infrastructure;
 using Nocturne.Infrastructure.Data.Repositories;
-using Microsoft.Extensions.Options;
-using Xunit;
 
 namespace Nocturne.API.Tests.Services.Identity;
 
@@ -45,25 +37,7 @@ public sealed class TenantServiceRemoveMemberTests : IDisposable
 
     private NocturneDbContext Context() => _db.CreateContext(_tenantId);
 
-    private sealed class Factory(DbContextOptions<NocturneDbContext> options, Guid tenantId)
-        : IDbContextFactory<NocturneDbContext>
-    {
-        public NocturneDbContext CreateDbContext() => new(options) { TenantId = tenantId };
-    }
-
-    private TenantService Service() => new(
-        (new Factory(_db.Options, _tenantId)).AsNocturneFactory(),
-        new TenantRepository((new Factory(_db.Options, _tenantId)).AsNocturneFactory()),
-        new TenantMembershipRepository((new Factory(_db.Options, _tenantId)).AsNocturneFactory(), AccountLinkRoutes.Off),
-        new SubjectRepository((new Factory(_db.Options, _tenantId)).AsNocturneFactory(), AccountLinkRoutes.Off),
-        new MemoryCache(new MemoryCacheOptions()),
-        Options.Create(new OperatorConfiguration()),
-        Mock.Of<IHttpClientFactory>(),
-        Mock.Of<ITenantRoleService>(),
-        new GrantRevocationService(
-            new GuestSessionCacheService(new MemoryCache(new MemoryCacheOptions()))),
-        TimeProvider.System,
-        Mock.Of<ILogger<TenantService>>(), AccountLinkRoutes.Off, InertTeamStaff.Announcer());
+    private TenantService Service() => TestTenantService.Build(_db.ContextFactory.AsNocturneFactory(_tenantId));
 
     /// <summary>Adds a membership, optionally carrying the owner role or being a system subject.</summary>
     private async Task<Guid> SeedMemberAsync(
@@ -80,7 +54,7 @@ public sealed class TenantServiceRemoveMemberTests : IDisposable
     {
         var subjectId = await SeedMemberAsync();
 
-        var result = await Service().RemoveMemberAsync(_tenantId, subjectId);
+        var result = await Service().RemoveMemberAsync(_tenantId, subjectId, allows: null, caller: null);
 
         result.Ok.Should().BeTrue();
         await using var db = Context();
@@ -92,7 +66,7 @@ public sealed class TenantServiceRemoveMemberTests : IDisposable
     {
         var ownerSubjectId = await SeedMemberAsync(isOwner: true);
 
-        var result = await Service().RemoveMemberAsync(_tenantId, ownerSubjectId);
+        var result = await Service().RemoveMemberAsync(_tenantId, ownerSubjectId, allows: null, caller: null);
 
         result.Ok.Should().BeFalse();
         result.ErrorDescription.Should().Be("Cannot remove the only owner, or the last owner who can sign in");
@@ -115,7 +89,7 @@ public sealed class TenantServiceRemoveMemberTests : IDisposable
             await seed.SaveChangesAsync();
         }
 
-        var result = await Service().RemoveMemberAsync(_tenantId, firstOwner);
+        var result = await Service().RemoveMemberAsync(_tenantId, firstOwner, allows: null, caller: null);
 
         result.Ok.Should().BeTrue();
         await using var db = Context();
@@ -128,7 +102,7 @@ public sealed class TenantServiceRemoveMemberTests : IDisposable
         var owner = await SeedMemberAsync(isOwner: true);
         await SeedMemberAsync(isOwner: true, isSystemSubject: true);
 
-        var result = await Service().RemoveMemberAsync(_tenantId, owner);
+        var result = await Service().RemoveMemberAsync(_tenantId, owner, allows: null, caller: null);
 
         result.Ok.Should().BeFalse();
         result.ErrorDescription.Should().Be("Cannot remove the only owner, or the last owner who can sign in");
@@ -142,7 +116,7 @@ public sealed class TenantServiceRemoveMemberTests : IDisposable
         var owner = await SeedMemberAsync(isOwner: true);
         await SeedMemberAsync(isOwner: true, isActive: false);
 
-        var result = await Service().RemoveMemberAsync(_tenantId, owner);
+        var result = await Service().RemoveMemberAsync(_tenantId, owner, allows: null, caller: null);
 
         result.Ok.Should().BeFalse();
         result.ErrorDescription.Should().Be("Cannot remove the only owner, or the last owner who can sign in");
@@ -155,7 +129,7 @@ public sealed class TenantServiceRemoveMemberTests : IDisposable
     {
         var publicSubjectId = await SeedMemberAsync(isSystemSubject: true);
 
-        var result = await Service().RemoveMemberAsync(_tenantId, publicSubjectId);
+        var result = await Service().RemoveMemberAsync(_tenantId, publicSubjectId, allows: null, caller: null);
 
         result.Ok.Should().BeFalse();
         result.ErrorDescription.Should().Be("Cannot remove system subject memberships");
@@ -167,7 +141,7 @@ public sealed class TenantServiceRemoveMemberTests : IDisposable
     [Fact]
     public async Task RemoveMemberAsync_whenTheMembershipIsAlreadyAbsent_succeeds()
     {
-        var result = await Service().RemoveMemberAsync(_tenantId, Guid.CreateVersion7());
+        var result = await Service().RemoveMemberAsync(_tenantId, Guid.CreateVersion7(), allows: null, caller: null);
 
         result.Ok.Should().BeTrue();
         result.ErrorDescription.Should().BeNull();
@@ -196,7 +170,7 @@ public sealed class TenantServiceRemoveMemberTests : IDisposable
             await db.SaveChangesAsync();
         }
 
-        var result = await Service().RemoveMemberAsync(_tenantId, subjectId);
+        var result = await Service().RemoveMemberAsync(_tenantId, subjectId, allows: null, caller: null);
 
         result.Ok.Should().BeTrue("an absent membership on this tenant is not a refusal");
         await using var check = Context();
@@ -227,11 +201,11 @@ public sealed class TenantServiceRemoveMemberTests : IDisposable
             await db.SaveChangesAsync();
         }
 
-        var result = await Service().RemoveMemberAsync(_tenantId, subjectId);
+        var result = await Service().RemoveMemberAsync(_tenantId, subjectId, allows: null, caller: null);
 
         result.Ok.Should().BeTrue();
         var directory = new ChatIdentityDirectoryService(
-            (new Factory(_db.Options, _tenantId)).AsNocturneFactory(), new TenantMembershipRepository((new Factory(_db.Options, _tenantId)).AsNocturneFactory(), AccountLinkRoutes.Off), TimeProvider.System, Mock.Of<ILogger<ChatIdentityDirectoryService>>());
+            _db.ContextFactory.AsNocturneFactory(_tenantId), new TenantMembershipRepository(_db.ContextFactory.AsNocturneFactory(_tenantId), AccountLinkRoutes.Off), TimeProvider.System, Mock.Of<ILogger<ChatIdentityDirectoryService>>());
         (await directory.GetCandidatesAsync("discord", "chat-user", default))
             .Select(c => c.Label).Should().BeEquivalentTo(["elsewhere"]);
         (await directory.GetCandidatesAsync("discord", "another-chat-user", default))
@@ -262,7 +236,7 @@ public sealed class TenantServiceRemoveMemberTests : IDisposable
             await db.SaveChangesAsync();
         }
 
-        var result = await Service().RemoveMemberAsync(_tenantId, subjectId);
+        var result = await Service().RemoveMemberAsync(_tenantId, subjectId, allows: null, caller: null);
 
         result.Ok.Should().BeTrue();
         await using var check = Context();
@@ -294,7 +268,6 @@ public sealed class TenantServiceRemoveMemberTests : IDisposable
         NocturneUserId = subjectId,
         Label = label,
         DisplayName = label,
-        IsActive = true,
     };
 
     public void Dispose() => _db.Dispose();

@@ -1,4 +1,3 @@
-using Nocturne.API.Tests.TestDoubles;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.AspNetCore.Http;
@@ -9,6 +8,7 @@ using Moq;
 using Nocturne.API.Controllers.V1;
 using Nocturne.API.Services.Legacy;
 using Nocturne.API.Services.Treatments;
+using Nocturne.API.Tests.TestDoubles;
 using Nocturne.Core.Contracts.Events;
 using Nocturne.Core.Contracts.Glucose;
 using Nocturne.Core.Contracts.Treatments;
@@ -27,12 +27,14 @@ namespace Nocturne.API.Tests.Services.Treatments;
 [Trait("Category", "Unit")]
 public class TreatmentsSaveFailedUpdateTests
 {
-    private const string StoredId = "69F15FD2-8075-4DEB-AEA3-4352F455840D";
+    private const string SentId = "69F15FD2-8075-4DEB-AEA3-4352F455840D";
+    private const string StoredId = "69f15fd2-8075-4deb-aea3-4352f455840d";
 
-    private readonly Mock<IV4ToLegacyProjectionService> _projection = new();
+    private readonly Mock<IV4ToLegacyProjectionService> _projection = new Mock<IV4ToLegacyProjectionService>().AnswersNoDuplicateGroups();
     private readonly Mock<IPerTreatmentDecomposer> _decomposer = new Mock<IPerTreatmentDecomposer>().AnswersBatchPerTreatment();
-    private readonly Mock<IBolusRepository> _bolusRepo = new();
-    private readonly Mock<ICarbIntakeRepository> _carbIntakeRepo = new();
+    private readonly Mock<IBolusRepository> _bolusRepo = new Mock<IBolusRepository>().HasNoTombstones<IBolusRepository, Bolus>();
+    private readonly Mock<ICarbIntakeRepository> _carbIntakeRepo =
+        new Mock<ICarbIntakeRepository>().HasNoTombstones<ICarbIntakeRepository, CarbIntake>();
     private readonly TreatmentsController _controller;
 
     public TreatmentsSaveFailedUpdateTests()
@@ -40,15 +42,17 @@ public class TreatmentsSaveFailedUpdateTests
         var store = new TreatmentReadService(
             _projection.Object,
             _decomposer.Object,
-            Mock.Of<ITempBasalRepository>(),
-            _bolusRepo.Object,
-            _carbIntakeRepo.Object,
-            Mock.Of<IBGCheckRepository>(),
-            Mock.Of<INoteRepository>(),
-            Mock.Of<IDeviceEventRepository>(),
-            Mock.Of<IBolusCalculationRepository>(),
-            Mock.Of<IProfileActivationRepository>(),
+            TestLegacyRepositories.Of(
+                tempBasals: new Mock<ITempBasalRepository>().HasNoTombstones<ITempBasalRepository, TempBasal>().Object,
+                boluses: _bolusRepo.Object,
+                carbIntakes: _carbIntakeRepo.Object,
+                bgChecks: new Mock<IBGCheckRepository>().HasNoTombstones<IBGCheckRepository, BGCheck>().Object,
+                notes: new Mock<INoteRepository>().HasNoTombstones<INoteRepository, Note>().Object,
+                deviceEvents: new Mock<IDeviceEventRepository>().HasNoTombstones<IDeviceEventRepository, DeviceEvent>().Object,
+                bolusCalculations: new Mock<IBolusCalculationRepository>().HasNoTombstones<IBolusCalculationRepository, BolusCalculation>().Object,
+                profileActivations: new Mock<IProfileActivationRepository>().HasNoTombstones<IProfileActivationRepository, ProfileActivation>().Object),
             Mock.Of<IStateSpanService>(),
+            new NothingSentRecords(),
             NullLogger<TreatmentReadService>.Instance);
 
         var service = new TreatmentService(
@@ -56,8 +60,8 @@ public class TreatmentsSaveFailedUpdateTests
             _decomposer.Object,
             Mock.Of<ITreatmentCache>(),
             Mock.Of<IDataEventSink<Treatment>>(),
-            Mock.Of<IPatientInsulinRepository>(),
-            NullLogger<TreatmentService>.Instance);
+            NullLogger<TreatmentService>.Instance,
+            new DocumentProcessingService(TimeProvider.System, NullLogger<DocumentProcessingService>.Instance));
 
         _controller = new TreatmentsController(
             service,
@@ -71,6 +75,9 @@ public class TreatmentsSaveFailedUpdateTests
         _decomposer
             .Setup(d => d.DecomposeAsync(It.IsAny<Treatment>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new DecompositionResult());
+        _projection
+            .Setup(p => p.GetStateSpanTombstonesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
     }
 
     [Fact]
@@ -104,7 +111,7 @@ public class TreatmentsSaveFailedUpdateTests
         FailFirstDecomposition();
 
         await FluentActions.Awaiting(() =>
-                _controller.UpdateTreatment(StoredId, new Treatment { EventType = "Carb Correction", Carbs = 25 }))
+                _controller.UpdateTreatment(SentId, new Treatment { EventType = "Carb Correction", Carbs = 25 }))
             .Should().ThrowAsync<Exception>();
         VerifyDecomposedOnce();
     }
@@ -116,7 +123,7 @@ public class TreatmentsSaveFailedUpdateTests
         FailFirstDecomposition();
 
         await FluentActions.Awaiting(() =>
-                _controller.UpdateTreatment(StoredId, new Treatment { EventType = "Temporary Override", Duration = 30 }))
+                _controller.UpdateTreatment(SentId, new Treatment { EventType = "Temporary Override", Duration = 30 }))
             .Should().ThrowAsync<Exception>();
         VerifyDecomposedOnce();
     }
@@ -174,7 +181,8 @@ public class TreatmentsSaveFailedUpdateTests
     {
         _projection
             .SetupSequence(p => p.GetProjectedStateSpanTreatmentAsync(StoredId, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new Treatment { Id = "span-1" });
+            .ReturnsAsync(new Treatment { Id = "span-1" })
+            .ReturnsAsync((Treatment?)null);
         _projection
             .Setup(p => p.GetProjectedStateSpanTreatmentAsync("span-1", It.IsAny<CancellationToken>()))
             .ReturnsAsync((Treatment?)null);
@@ -220,7 +228,7 @@ public class TreatmentsSaveFailedUpdateTests
 
     private static JsonElement Body() => JsonSerializer.SerializeToElement(new
     {
-        _id = StoredId,
+        _id = SentId,
         eventType = "Carb Correction",
         carbs = 25,
         created_at = "2026-09-30T01:45:00.000Z",

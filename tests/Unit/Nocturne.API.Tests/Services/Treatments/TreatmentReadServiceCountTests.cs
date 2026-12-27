@@ -2,17 +2,19 @@ using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Nocturne.API.Services.Treatments;
+using Nocturne.API.Tests.TestDoubles;
 using Nocturne.Core.Contracts.Glucose;
 using Nocturne.Core.Contracts.Treatments;
 using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Contracts.V4.Repositories;
+using Nocturne.Core.Models;
 using Xunit;
 
 namespace Nocturne.API.Tests.Services.Treatments;
 
 public class TreatmentReadServiceCountTests
 {
-    private readonly Mock<IV4ToLegacyProjectionService> _projection = new();
+    private readonly Mock<IV4ToLegacyProjectionService> _projection = new Mock<IV4ToLegacyProjectionService>().AnswersNoDuplicateGroups();
     private readonly TreatmentReadService _service;
 
     public TreatmentReadServiceCountTests()
@@ -20,15 +22,9 @@ public class TreatmentReadServiceCountTests
         _service = new TreatmentReadService(
             _projection.Object,
             Mock.Of<ITreatmentDecomposer>(),
-            Mock.Of<ITempBasalRepository>(),
-            Mock.Of<IBolusRepository>(),
-            Mock.Of<ICarbIntakeRepository>(),
-            Mock.Of<IBGCheckRepository>(),
-            Mock.Of<INoteRepository>(),
-            Mock.Of<IDeviceEventRepository>(),
-            Mock.Of<IBolusCalculationRepository>(),
-            Mock.Of<IProfileActivationRepository>(),
+            TestLegacyRepositories.Of(),
             Mock.Of<IStateSpanService>(),
+            new NothingSentRecords(),
             NullLogger<TreatmentReadService>.Instance);
     }
 
@@ -49,7 +45,7 @@ public class TreatmentReadServiceCountTests
     {
         var find = "{\"created_at\":{\"$gte\":1000,\"$lte\":2000}}";
         _projection
-            .Setup(p => p.CountProjectedTreatmentsAsync(1000, 2000, It.IsAny<CancellationToken>()))
+            .Setup(p => p.CountProjectedTreatmentsAsync(1000L.ToUtcDateTime(), 2000L.ToUtcDateTime(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(5);
 
         var result = await _service.CountAsync(find);

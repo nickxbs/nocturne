@@ -62,7 +62,7 @@ public class DirectGrantController : ControllerBase
     /// <param name="request">The create request containing the human-readable label, desired scopes, and optional expiry.</param>
     /// <returns>A <see cref="CreateDirectGrantResponse"/> containing the grant ID and the single-use plaintext token.</returns>
     [HttpPost]
-    [RemoteCommand(Invalidates = ["List", "Services_GetConnections"])]
+    [RemoteCommand(Invalidates = ["Services_GetConnections"])]
     [ProducesResponseType(typeof(CreateDirectGrantResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status401Unauthorized)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
@@ -92,7 +92,7 @@ public class DirectGrantController : ControllerBase
             limitTo24Hours,
             HttpContext.GetClientAddress(),
             Request.Headers.UserAgent.ToString(),
-            createdBySubjectId: null,
+            maker: null,
             ct: HttpContext.RequestAborted);
 
         if (result.Error != null)
@@ -104,12 +104,53 @@ public class DirectGrantController : ControllerBase
     }
 
     /// <summary>
+    /// The scopes the caller may put in a token, and the scopes each requestable scope already
+    /// grants, so a picker can show both before <see cref="Create"/> is called.
+    /// </summary>
+    /// <remarks>
+    /// Both lists come from <see cref="Scope.DelegableWithin"/>, which applies
+    /// <see cref="Scope.ValidateDelegation"/>, the check <see cref="Create"/> refuses by: the first
+    /// list against the caller's scopes, the second against what each scope expands to.
+    /// </remarks>
+    [HttpGet("scope-options")]
+    [RemoteQuery]
+    [ProducesResponseType(typeof(DirectGrantScopeOptions), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status401Unauthorized)]
+    public async Task<ActionResult<DirectGrantScopeOptions>> GetScopeOptions()
+    {
+        var auth = HttpContext.GetAuthContext();
+        if (auth == null || !auth.IsAuthenticated || auth.SubjectId == null)
+        {
+            return Problem(detail: "Authentication required", statusCode: 401, title: "Unauthorized");
+        }
+
+        if (await HttpContext.IsCallerInactiveAsync(HttpContext.RequestAborted))
+        {
+            return Challenge();
+        }
+
+        var coverage = Scope.ValidRequestScopes
+            .Select(scope => new ScopeCoverage
+            {
+                Scope = scope,
+                Covers = Scope.DelegableWithin(Scope.Normalize([scope])).Where(s => s != scope).ToList(),
+            })
+            .Where(c => c.Covers.Count > 0)
+            .ToList();
+
+        return Ok(new DirectGrantScopeOptions
+        {
+            DelegableScopes = Scope.DelegableWithin(HttpContext.GetGrantedScopes()),
+            Coverage = coverage,
+        });
+    }
+
+    /// <summary>
     /// List all active direct grants for the authenticated user.
     /// Never returns the token itself.
     /// </summary>
     /// <returns>A list of <see cref="DirectGrantDto"/> objects representing non-revoked grants for the current user.</returns>
     [HttpGet]
-    [RemoteQuery]
     [ProducesResponseType(typeof(List<DirectGrantDto>), StatusCodes.Status200OK)]
     [ScopeDecidedBy(typeof(DirectGrantController), nameof(SiteTokenHolderAsync))]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status401Unauthorized)]
@@ -146,7 +187,7 @@ public class DirectGrantController : ControllerBase
     /// <param name="id">The GUID of the grant to revoke.</param>
     /// <returns><c>204 No Content</c> on success (including when already revoked); <c>404 Not Found</c> if the grant does not belong to the current user.</returns>
     [HttpDelete("{id:guid}")]
-    [RemoteCommand(Invalidates = ["List", "Services_GetConnections"])]
+    [RemoteCommand(Invalidates = ["Services_GetConnections"])]
     [ScopeDecidedBy(typeof(DirectGrantController), nameof(SiteTokenHolderAsync))]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status401Unauthorized)]
@@ -201,7 +242,7 @@ public class DirectGrantController : ControllerBase
     [HttpPost("{id:guid}/keep")]
     [RequireScope(Scope.MembersManage)]
     [DenyDemoSubject]
-    [RemoteCommand(Invalidates = ["List", "Services_GetConnections"])]
+    [RemoteCommand(Invalidates = ["Services_GetConnections"])]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
@@ -224,7 +265,18 @@ public class DirectGrantController : ControllerBase
                 : Problem(detail: HttpContextExtensions.KeepDeviceCredentialEndDateDetail, statusCode: 403, title: "Forbidden");
         }
 
-        return await _directGrantService.KeepDeviceCredentialAsync(id, HttpContext.RequestAborted)
+        bool kept;
+        try
+        {
+            kept = await _directGrantService.KeepDeviceCredentialAsync(
+                id, HttpContext.GetSubjectId()!.Value, HttpContext.IsCallerMember(), HttpContext.RequestAborted);
+        }
+        catch (MemberAccessChangedException)
+        {
+            return this.CallerAccessChangedProblem();
+        }
+
+        return kept
             ? NoContent()
             : Problem(detail: "No device credential has this id.", statusCode: 404, title: "Not Found");
     }
@@ -267,6 +319,27 @@ public class CreateDirectGrantRequest
     /// Whether the grant may read only the last 24 hours of time-series data.
     /// </summary>
     public bool LimitTo24Hours { get; set; }
+}
+
+/// <summary>
+/// What <see cref="DirectGrantController.GetScopeOptions"/> returns.
+/// </summary>
+public class DirectGrantScopeOptions
+{
+    /// <summary>The requestable scopes the caller may put in a token.</summary>
+    public List<string> DelegableScopes { get; set; } = [];
+
+    /// <summary>Each requestable scope that grants other requestable scopes, with those scopes.</summary>
+    public List<ScopeCoverage> Coverage { get; set; } = [];
+}
+
+/// <summary>
+/// The requestable scopes, other than <see cref="Scope"/> itself, that holding <see cref="Scope"/> grants.
+/// </summary>
+public class ScopeCoverage
+{
+    public string Scope { get; set; } = string.Empty;
+    public List<string> Covers { get; set; } = [];
 }
 
 #endregion

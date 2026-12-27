@@ -1,23 +1,18 @@
+using Nocturne.API.Tests.Services.Profiles;
+using Nocturne.Core.Contracts.V4;
 using Nocturne.Tests.Shared.Infrastructure;
-using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
-using Moq;
 using Nocturne.API.Services.BackgroundServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Nocturne.API.Services.Glucose;
-using Nocturne.API.Services.Profiles;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Core.Contracts.Glucose;
 using Nocturne.Core.Contracts.Identity;
-using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Contracts.Notifications;
 using Nocturne.Core.Contracts.Profiles;
-using Nocturne.Core.Contracts.Profiles.Resolvers;
 using Nocturne.Core.Contracts.Treatments;
-using Nocturne.Core.Models;
 using Npgsql;
-using Xunit;
 using Nocturne.Core.Contracts.Entries;
 
 namespace Nocturne.API.Tests.Services.Glucose;
@@ -37,16 +32,15 @@ public class CompressionLowServiceTests
 
     public CompressionLowServiceTests()
     {
-        var tenantAccessor = new Mock<ITenantAccessor>();
-        tenantAccessor.SetupGet(a => a.TenantId).Returns(TenantId);
+        var tenantAccessor = SettableTenantAccessor.Resolved(TenantId);
 
         _tenantOwnerResolver
             .Setup(r => r.GetOwnerSubjectIdAsync(TenantId, It.IsAny<CancellationToken>()))
             .ReturnsAsync(OwnerSubjectId);
 
         _stateSpanService
-            .Setup(s => s.UpsertStateSpanAsync(It.IsAny<StateSpan>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((StateSpan span, CancellationToken _) =>
+            .Setup(s => s.UpsertStateSpanAsync(It.IsAny<StateSpan>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((StateSpan span, WriteOrigin _, CancellationToken _) =>
             {
                 span.Id = Guid.NewGuid().ToString();
                 return span;
@@ -55,13 +49,14 @@ public class CompressionLowServiceTests
         _sut = new CompressionLowService(
             _repository.Object,
             _stateSpanService.Object,
+            new DataExclusionService(_stateSpanService.Object),
             Mock.Of<IEntryService>(),
             Mock.Of<ITreatmentService>(),
             _notificationService.Object,
             Mock.Of<ICompressionLowNightWindowResolver>(),
             Mock.Of<IUISettingsService>(),
             _tenantOwnerResolver.Object,
-            tenantAccessor.Object,
+            tenantAccessor,
             TimeProvider.System,
             NullLogger<CompressionLowService>.Instance);
     }
@@ -71,8 +66,10 @@ public class CompressionLowServiceTests
     /// that failed leaves nothing to window on: serving entries from the default 23:00-07:00 window
     /// would present another tenant's night as this one's.
     /// </summary>
-    [Fact]
-    public async Task GetSuggestionWithEntriesAsync_failsRatherThanWindowingOnDefaultSleepHours()
+    [Theory]
+    [InlineData(typeof(StoreOutage))]
+    [InlineData(typeof(System.Text.Json.JsonException))]
+    public async Task GetSuggestionWithEntriesAsync_failsRatherThanWindowingOnDefaultSleepHours(Type failure)
     {
         var suggestion = PendingSuggestion(stillPendingAfterReview: 1);
         var entryService = new Mock<IEntryService>();
@@ -92,26 +89,24 @@ public class CompressionLowServiceTests
                 It.IsAny<CancellationToken>()))
             .ReturnsAsync(Array.Empty<Treatment>());
 
-        var tenantAccessor = new Mock<ITenantAccessor>();
-        tenantAccessor.SetupGet(a => a.TenantId).Returns(TenantId);
+        var tenantAccessor = SettableTenantAccessor.Resolved(TenantId);
 
-        var options = new DbContextOptionsBuilder<NocturneDbContext>()
-            .UseInMemoryDatabase(Guid.NewGuid().ToString())
-            .Options;
-        var context = new NocturneDbContext(options) { TenantId = TenantId };
-        var uiSettings = new UISettingsService(context.AsFactory(), TimeProvider.System, NullLogger<UISettingsService>.Instance);
-        await context.DisposeAsync();
+        var uiSettings = new Mock<IUISettingsService>();
+        uiSettings
+            .Setup(s => s.GetSettingsAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync((Exception)Activator.CreateInstance(failure)!);
 
         var sut = new CompressionLowService(
             _repository.Object,
             _stateSpanService.Object,
+            new DataExclusionService(_stateSpanService.Object),
             entryService.Object,
             treatmentService.Object,
             _notificationService.Object,
             Mock.Of<ICompressionLowNightWindowResolver>(),
-            uiSettings,
+            uiSettings.Object,
             _tenantOwnerResolver.Object,
-            tenantAccessor.Object,
+            tenantAccessor,
             TimeProvider.System,
             NullLogger<CompressionLowService>.Instance);
 
@@ -144,7 +139,7 @@ public class CompressionLowServiceTests
     private void VerifyArchivedUnder(string userId) =>
         _notificationService.Verify(n => n.ArchiveBySourceAsync(
             userId,
-            CompressionLowDetectionService.NotificationType,
+            InAppNotificationType.GlucoseCompressionLowReview,
             "2026-04-17",
             NotificationArchiveReason.Completed,
             It.IsAny<CancellationToken>()), Times.Once);
@@ -159,15 +154,29 @@ public class CompressionLowServiceTests
         VerifyArchivedUnder(OwnerSubjectId);
     }
 
+    [Theory]
+    [InlineData(true, WriteOrigin.Backfill)]
+    [InlineData(false, WriteOrigin.Live)]
+    public async Task AcceptSuggestionAsync_WritesTheExclusionSpanWithTheOriginOfTheAcceptance(bool demoSeed, WriteOrigin expected)
+    {
+        var suggestion = PendingSuggestion(stillPendingAfterReview: 1);
+
+        await _sut.AcceptSuggestionAsync(
+            suggestion.Id, suggestion.StartMills, suggestion.EndMills, demoSeed: demoSeed);
+
+        _stateSpanService.Verify(
+            s => s.UpsertStateSpanAsync(It.IsAny<StateSpan>(), expected, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Fact]
     public async Task AcceptSuggestionAsync_DemoSeedTagsTheCreatedExclusionSpan()
     {
         var suggestion = PendingSuggestion(stillPendingAfterReview: 1);
         StateSpan? captured = null;
         _stateSpanService
-            .Setup(s => s.UpsertStateSpanAsync(It.IsAny<StateSpan>(), It.IsAny<CancellationToken>()))
-            .Callback<StateSpan, CancellationToken>((span, _) => captured = span)
-            .ReturnsAsync((StateSpan span, CancellationToken _) =>
+            .Setup(s => s.UpsertStateSpanAsync(It.IsAny<StateSpan>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .Callback<StateSpan, WriteOrigin, CancellationToken>((span, _, _) => captured = span)
+            .ReturnsAsync((StateSpan span, WriteOrigin _, CancellationToken _) =>
             {
                 span.Id = Guid.NewGuid().ToString();
                 return span;
@@ -178,6 +187,13 @@ public class CompressionLowServiceTests
 
         captured!.Metadata.Should().ContainKey("DemoSeed").WhoseValue.Should().Be(true);
         captured.Metadata.Should().ContainKey("SuggestionId").WhoseValue.Should().Be(suggestion.Id.ToString());
+        captured.Metadata.Should().ContainKeys("Confidence", "DetectedAt");
+        captured.Should().BeEquivalentTo(new
+        {
+            Category = StateSpanCategory.DataExclusion,
+            State = nameof(DataExclusionState.CompressionLow),
+            Source = "compression-low-detection",
+        });
     }
 
     [Fact]
@@ -200,7 +216,7 @@ public class CompressionLowServiceTests
 
         _notificationService.Verify(n => n.ArchiveBySourceAsync(
             It.IsAny<string>(),
-            It.IsAny<string>(),
+            It.IsAny<InAppNotificationType>(),
             It.IsAny<string>(),
             It.IsAny<NotificationArchiveReason>(),
             It.IsAny<CancellationToken>()), Times.Never);
@@ -233,8 +249,8 @@ public class CompressionLowServiceTests
     {
         _repository.Verify(r => r.UpdateAsync(It.IsAny<CompressionLowSuggestion>(), It.IsAny<CancellationToken>()), Times.Never);
         _repository.Verify(r => r.DeleteAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
-        _stateSpanService.Verify(s => s.UpsertStateSpanAsync(It.IsAny<StateSpan>(), It.IsAny<CancellationToken>()), Times.Never);
-        _stateSpanService.Verify(s => s.DeleteStateSpanAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        _stateSpanService.Verify(s => s.UpsertStateSpanAsync(It.IsAny<StateSpan>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()), Times.Never);
+        _stateSpanService.Verify(s => s.DeleteStateSpanAsync(It.IsAny<string>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -293,9 +309,9 @@ public class CompressionLowServiceTests
         var detected = StoredSuggestion(CompressionLowStatus.Pending, startMills: 1_760_100_000_000);
         var spans = new List<StateSpan>();
         _stateSpanService
-            .Setup(s => s.UpsertStateSpanAsync(It.IsAny<StateSpan>(), It.IsAny<CancellationToken>()))
-            .Callback<StateSpan, CancellationToken>((span, _) => spans.Add(span))
-            .ReturnsAsync((StateSpan span, CancellationToken _) =>
+            .Setup(s => s.UpsertStateSpanAsync(It.IsAny<StateSpan>(), It.IsAny<WriteOrigin>(), It.IsAny<CancellationToken>()))
+            .Callback<StateSpan, WriteOrigin, CancellationToken>((span, _, _) => spans.Add(span))
+            .ReturnsAsync((StateSpan span, WriteOrigin _, CancellationToken _) =>
             {
                 span.Id = Guid.NewGuid().ToString();
                 return span;
@@ -385,7 +401,7 @@ public class CompressionLowServiceTests
 
         await _sut.ApplyBatchAsync(CompressionLowBatchAction.Delete, [Item(accepted), Item(gone)]);
 
-        _stateSpanService.Verify(s => s.DeleteStateSpanAsync(spanId.ToString(), It.IsAny<CancellationToken>()), Times.Once);
+        _stateSpanService.Verify(s => s.DeleteStateSpanAsync(spanId.ToString(), WriteOrigin.Live, It.IsAny<CancellationToken>()), Times.Once);
         _repository.Verify(r => r.DeleteAsync(accepted.Id, It.IsAny<CancellationToken>()), Times.Once);
         _repository.Verify(r => r.DeleteAsync(gone.Id, It.IsAny<CancellationToken>()), Times.Never);
     }
@@ -395,7 +411,7 @@ public class CompressionLowServiceTests
     {
         var accepted = StoredSuggestion(CompressionLowStatus.Accepted, stateSpanId: Guid.NewGuid());
         _stateSpanService
-            .Setup(s => s.DeleteStateSpanAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Setup(s => s.DeleteStateSpanAsync(It.IsAny<string>(), WriteOrigin.Live, It.IsAny<CancellationToken>()))
             .ThrowsAsync(new TimeoutException());
 
         await _sut.Invoking(s => s.ApplyBatchAsync(CompressionLowBatchAction.Delete, [Item(accepted)]))
@@ -414,7 +430,7 @@ public class CompressionLowServiceTests
         _notificationService
             .Setup(n => n.ArchiveBySourceAsync(
                 It.IsAny<string>(),
-                It.IsAny<string>(),
+                It.IsAny<InAppNotificationType>(),
                 It.IsAny<string>(),
                 It.IsAny<NotificationArchiveReason>(),
                 It.IsAny<CancellationToken>()))
@@ -441,7 +457,7 @@ public class CompressionLowServiceTests
         _notificationService
             .Setup(n => n.ArchiveBySourceAsync(
                 It.IsAny<string>(),
-                It.IsAny<string>(),
+                It.IsAny<InAppNotificationType>(),
                 It.IsAny<string>(),
                 It.IsAny<NotificationArchiveReason>(),
                 It.IsAny<CancellationToken>()))
@@ -465,7 +481,7 @@ public class CompressionLowServiceTests
         suggestion.Status.Should().Be(CompressionLowStatus.Dismissed);
         _notificationService.Verify(n => n.ArchiveBySourceAsync(
             It.IsAny<string>(),
-            It.IsAny<string>(),
+            It.IsAny<InAppNotificationType>(),
             It.IsAny<string>(),
             It.IsAny<NotificationArchiveReason>(),
             It.IsAny<CancellationToken>()), Times.Never);

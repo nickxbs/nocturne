@@ -1,20 +1,22 @@
 using System.Globalization;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.Extensions.Options;
-using OpenApi.Remote.Attributes;
 using Nocturne.API.Attributes;
-using Nocturne.API.RateLimiting;
 using Nocturne.API.Authorization;
+using Nocturne.API.Controllers.V4.Base;
 using Nocturne.API.Extensions;
+using Nocturne.API.Helpers;
 using Nocturne.API.Models;
 using Nocturne.API.Multitenancy;
+using Nocturne.API.RateLimiting;
 using Nocturne.API.Services.Connectors;
 using Nocturne.Connectors.Core.Services;
+using Nocturne.Core.Constants;
 using Nocturne.Core.Contracts.Connectors;
-using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Models.Authorization;
+using Nocturne.Core.Models.Connectors;
 using Nocturne.Core.Models.Services;
+using OpenApi.Remote.Attributes;
 
 namespace Nocturne.API.Controllers.V4.Platform;
 
@@ -42,8 +44,6 @@ public class ServicesController : ControllerBase
     private readonly IConnectorHealthService _connectorHealthService;
     private readonly IConnectorSyncService _connectorSyncService;
     private readonly ILogger<ServicesController> _logger;
-    private readonly ITenantAccessor _tenantAccessor;
-    private readonly BaseDomainOptions _baseDomain;
 
     /// <summary>
     /// Initializes a new instance of <see cref="ServicesController"/>.
@@ -53,16 +53,12 @@ public class ServicesController : ControllerBase
     /// <param name="connectorHealthService">Service for connector health state queries.</param>
     /// <param name="connectorSyncService">Service for triggering on-demand connector syncs.</param>
     /// <param name="logger">Logger instance.</param>
-    /// <param name="tenantAccessor">Resolved tenant context, used to build the tenant's subdomain base URL.</param>
-    /// <param name="baseDomain">Platform base-domain options used to construct the tenant subdomain.</param>
     public ServicesController(
         IDataSourceService dataSourceService,
         IConnectionService connectionService,
         IConnectorHealthService connectorHealthService,
         IConnectorSyncService connectorSyncService,
-        ILogger<ServicesController> logger,
-        ITenantAccessor tenantAccessor,
-        IOptions<BaseDomainOptions> baseDomain
+        ILogger<ServicesController> logger
     )
     {
         _dataSourceService = dataSourceService;
@@ -70,8 +66,6 @@ public class ServicesController : ControllerBase
         _connectorHealthService = connectorHealthService;
         _connectorSyncService = connectorSyncService;
         _logger = logger;
-        _tenantAccessor = tenantAccessor;
-        _baseDomain = baseDomain.Value;
     }
 
     /// <summary>
@@ -91,8 +85,7 @@ public class ServicesController : ControllerBase
     {
         _logger.LogDebug("Getting services overview");
 
-        // Get base URL for API endpoint info
-        var baseUrl = GetBaseUrl();
+        var baseUrl = HttpContext.PublicSiteOrigin();
         var isAuthenticated = User.Identity?.IsAuthenticated ?? false;
 
         var overview = await _dataSourceService.GetServicesOverviewAsync(
@@ -151,7 +144,6 @@ public class ServicesController : ControllerBase
     /// <returns>Data source information if found</returns>
     [HttpGet("data-sources/{id}")]
     [RequireScope(Scope.DevicesRead)]
-    [RemoteQuery]
     [ProducesResponseType(typeof(DataSourceInfo), 200)]
     [ProducesResponseType(404)]
     [ProducesResponseType(500)]
@@ -166,7 +158,7 @@ public class ServicesController : ControllerBase
         var dataSource = await _dataSourceService.GetDataSourceInfoAsync(id, cancellationToken);
         if (dataSource == null)
         {
-            return Problem(detail: $"Data source not found: {id}", statusCode: 404, title: "Not Found");
+            return Problem(detail: $"Data source not found: {LogText.Quote(id)}", statusCode: 404, title: "Not Found");
         }
         return Ok(dataSource);
     }
@@ -177,7 +169,6 @@ public class ServicesController : ControllerBase
     /// <returns>List of available connectors</returns>
     [HttpGet("connectors")]
     [RequireScope(Scope.ConnectorsRead)]
-    [RemoteQuery]
     [ProducesResponseType(typeof(List<AvailableConnector>), 200)]
     public async Task<ActionResult<List<AvailableConnector>>> GetAvailableConnectors(
         CancellationToken cancellationToken = default)
@@ -189,24 +180,30 @@ public class ServicesController : ControllerBase
 
     /// <summary>
     /// Get capabilities for a specific connector, and when an API secret the caller saves on it stops.
+    /// The history reach is the one the tenant's connector configuration has for a caller holding
+    /// connectors.read, else the one the connector declares.
     /// </summary>
     /// <param name="id">The connector ID (e.g., "dexcom", "libre")</param>
+    /// <param name="cancellationToken">Cancellation token</param>
     /// <returns>Connector capabilities</returns>
     [HttpGet("connectors/{id}/capabilities")]
     [RemoteQuery]
     [ProducesResponseType(typeof(ConnectorCapabilities), 200)]
     [ProducesResponseType(404)]
-    public ActionResult<ConnectorCapabilities> GetConnectorCapabilities(string id)
+    public async Task<ActionResult<ConnectorCapabilities>> GetConnectorCapabilities(
+        string id, CancellationToken cancellationToken = default)
     {
         _logger.LogDebug("Getting connector capabilities for: {Id}", id);
 
-        var capabilities = _dataSourceService.GetConnectorCapabilities(id);
+        var capabilities = await _dataSourceService.GetConnectorCapabilitiesAsync(
+            id, Scope.Satisfies(HttpContext.GetGrantedScopes(), Scope.ConnectorsRead), cancellationToken);
         if (capabilities == null)
         {
-            return Problem(detail: $"Connector not found: {id}", statusCode: 404, title: "Not Found");
+            return Problem(detail: $"Connector not found: {LogText.Quote(id)}", statusCode: 404, title: "Not Found");
         }
 
-        if (!ConnectorConfigurationService.AdoptsSecret(id))
+        capabilities.AdoptsSecret = ConnectorConfigurationService.AdoptsSecret(id);
+        if (!capabilities.AdoptsSecret)
             return Ok(capabilities);
 
         var ceiling = HttpContext.CallerGrantCeiling() ?? GrantCeiling.Nothing;
@@ -238,13 +235,12 @@ public class ServicesController : ControllerBase
     /// </summary>
     /// <returns>API endpoint information</returns>
     [HttpGet("api-info")]
-    [RemoteQuery]
     [ProducesResponseType(typeof(ApiEndpointInfo), 200)]
     public ActionResult<ApiEndpointInfo> GetApiInfo()
     {
         _logger.LogDebug("Getting API endpoint info");
 
-        var baseUrl = GetBaseUrl();
+        var baseUrl = HttpContext.PublicSiteOrigin();
         var isAuthenticated = User.Identity?.IsAuthenticated ?? false;
 
         var info = new ApiEndpointInfo
@@ -280,10 +276,10 @@ public class ServicesController : ControllerBase
 
         if (app == null)
         {
-            return Problem(detail: $"Uploader app not found: {appId}", statusCode: 404, title: "Not Found");
+            return Problem(detail: $"Uploader app not found: {LogText.Quote(appId)}", statusCode: 404, title: "Not Found");
         }
 
-        var baseUrl = GetBaseUrl();
+        var baseUrl = HttpContext.PublicSiteOrigin();
 
         var response = new UploaderSetupResponse
         {
@@ -291,10 +287,15 @@ public class ServicesController : ControllerBase
             BaseUrl = baseUrl,
         };
 
-        // Apps that support OAuth device authorization get a deep-link URL for QR code scanning
+        // Apps that support OAuth device authorization get a URL for QR code scanning
         if (appId.Equals("xdrip", StringComparison.OrdinalIgnoreCase))
         {
             response.ConnectUrl = $"xdrip://connect/nocturne?url={Uri.EscapeDataString(baseUrl)}";
+        }
+        else if (appId.Equals(DataSources.Rockit, StringComparison.OrdinalIgnoreCase))
+        {
+            // Rockit reads the code with its own scanner and registers no link that starts a sign-in.
+            response.ConnectUrl = $"{baseUrl}/connect/rockit";
         }
 
         return Ok(response);
@@ -367,7 +368,7 @@ public class ServicesController : ControllerBase
         {
             if (result.ErrorCode == DataSourceDeleteError.NotFound)
             {
-                return Problem(detail: $"Data source not found: {id}", statusCode: 404, title: "Not Found");
+                return Problem(detail: $"Data source not found: {LogText.Quote(id)}", statusCode: 404, title: "Not Found");
             }
             return StatusCode(500, result);
         }
@@ -469,7 +470,7 @@ public class ServicesController : ControllerBase
         {
             if (result.ErrorCode == DataSourceDeleteError.NotFound)
             {
-                return Problem(detail: $"Connector not found: {id}", statusCode: 404, title: "Not Found");
+                return Problem(detail: $"Connector not found: {LogText.Quote(id)}", statusCode: 404, title: "Not Found");
             }
             if (result.ErrorCode == DataSourceDeleteError.SyncRunning)
             {
@@ -493,21 +494,14 @@ public class ServicesController : ControllerBase
     /// Trigger a manual sync for a specific connector.
     /// </summary>
     /// <param name="id">Connector ID (e.g., "dexcom", "tidepool")</param>
-    /// <param name="request">Sync request parameters (date range and data types)</param>
+    /// <param name="request">Sync request parameters (date range and data types). A null <c>from</c> with a <c>to</c> syncs from the beginning; see <see cref="Nocturne.Connectors.Core.Models.SyncRequest.From"/>. A request with neither runs the scheduled catch-up; see <see cref="Nocturne.Connectors.Core.Models.SyncRequest.IsCatchUp"/>.</param>
     /// <param name="cancellationToken">Cancellation token</param>
     /// <returns>Sync result with success status and details</returns>
     [HttpPost("connectors/{id}/sync")]
     [RequireScope(Scope.ConnectorsReadWrite)]
     [LimitDelegatedConnectorSync]
     [DenyDemoSubject]
-    [RemoteCommand(
-        Invalidates = [
-            "GetServicesOverview",
-            "GetActiveDataSources",
-            "GetConnectorDataSummary",
-            "GetConnectorSyncStatus",
-        ]
-    )]
+    [RemoteCommand(Invalidates = ["GetServicesOverview", "GetActiveDataSources", "GetConnectorDataSummary", "GetConnectorCapabilities"])]
     [ProducesResponseType(typeof(Nocturne.Connectors.Core.Models.SyncResult), 200)]
     [ProducesResponseType(400)]
     [ProducesResponseType(409)]
@@ -521,10 +515,10 @@ public class ServicesController : ControllerBase
     )
     {
         if (string.IsNullOrWhiteSpace(id))
-            return Problem(detail: "Connector ID is required", statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem("Connector ID is required");
 
         if (request.WindowError() is { } windowError)
-            return Problem(detail: windowError, statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem(windowError);
 
         var result = await _connectorSyncService.TriggerSyncAsync(id, request, cancellationToken);
         return SyncOrConflict(result);
@@ -543,8 +537,8 @@ public class ServicesController : ControllerBase
     /// idempotency keys (see the "Syncing" guide), so it is safe to run after fixing a connector
     /// bug to push corrected data to a tenant.
     ///
-    /// <para><b>Latency:</b> this runs synchronously. A full-history re-pull with no lower bound
-    /// re-ingests every data type over the connector's entire history (glucose can be tens of
+    /// <para><b>Latency:</b> this runs synchronously. A re-pull with no lower bound
+    /// re-ingests every data type over all the history the connector can read (glucose can be tens of
     /// thousands of records), which is a multi-minute request and may approach or exceed
     /// reverse-proxy / browser timeouts. Scope it with <c>from</c> and/or <c>dataTypes</c> when
     /// possible. The cross-tenant equivalent
@@ -552,21 +546,14 @@ public class ServicesController : ControllerBase
     /// avoid this.</para>
     /// </remarks>
     /// <param name="id">Connector ID (e.g., "nightscout", "dexcom").</param>
-    /// <param name="request">Optional lower bound and data-type filter. Omit <c>from</c> to re-pull all available history; omit <c>dataTypes</c> to reset every supported type.</param>
+    /// <param name="request">Optional lower bound and data-type filter. Omit <c>from</c> to re-pull from the beginning (<see cref="Nocturne.Connectors.Core.Models.SyncRequest.From"/>); omit <c>dataTypes</c> to reset every supported type.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Sync result with success status and details.</returns>
     [HttpPost("connectors/{id}/reset-cursor")]
     [RequireScope(Scope.ConnectorsReadWrite)]
     [LimitDelegatedConnectorSync]
     [DenyDemoSubject]
-    [RemoteCommand(
-        Invalidates = [
-            "GetServicesOverview",
-            "GetActiveDataSources",
-            "GetConnectorDataSummary",
-            "GetConnectorSyncStatus",
-        ]
-    )]
+    [RemoteCommand(Invalidates = ["GetServicesOverview", "GetActiveDataSources", "GetConnectorDataSummary", "GetConnectorCapabilities"])]
     [ProducesResponseType(typeof(Nocturne.Connectors.Core.Models.SyncResult), 200)]
     [ProducesResponseType(400)]
     [ProducesResponseType(409)]
@@ -580,13 +567,13 @@ public class ServicesController : ControllerBase
     )
     {
         if (string.IsNullOrWhiteSpace(id))
-            return Problem(detail: "Connector ID is required", statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem("Connector ID is required");
 
         var syncRequest = Nocturne.Connectors.Core.Models.SyncRequest.Reset(
             request.From, DateTime.UtcNow, request.DataTypes);
 
         if (syncRequest.WindowError() is { } windowError)
-            return Problem(detail: windowError, statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem(windowError);
 
         _logger.LogInformation(
             "Cursor reset requested for connector {ConnectorId} (from {From})",
@@ -606,7 +593,6 @@ public class ServicesController : ControllerBase
     /// <returns>Complete sync status including timestamps for entries, treatments, and connector state</returns>
     [HttpGet("connectors/{id}/sync-status")]
     [RequireScope(Scope.ConnectorsRead)]
-    [RemoteQuery]
     [ProducesResponseType(typeof(ConnectorSyncStatus), 200)]
     [ProducesResponseType(400)]
     [ProducesResponseType(404)]
@@ -621,12 +607,12 @@ public class ServicesController : ControllerBase
 
         if (string.IsNullOrWhiteSpace(id))
         {
-            return Problem(detail: "Connector ID is required", statusCode: 400, title: "Bad Request");
+            return this.BadRequestProblem("Connector ID is required");
         }
 
         if (ConnectorMetadataService.GetRegistrationByConnectorId(id)?.DataSourceId is not { Length: > 0 } dataSource)
         {
-            return Problem(detail: $"Unknown connector '{id}'", statusCode: 404, title: "Not Found");
+            return Problem(detail: $"Unknown connector '{LogText.Quote(id)}'", statusCode: 404, title: "Not Found");
         }
 
         // Get latest timestamps from V4 glucose tables
@@ -665,9 +651,9 @@ public class ServicesController : ControllerBase
                 OldestTreatmentTimestamp = oldestTreatmentTimestamp,
                 HasEntries = entryTimestamp.HasValue,
                 HasTreatments = treatmentTimestamp.HasValue,
-                State = connectorStatus?.State ?? "Unknown",
-                StateMessage = connectorStatus?.StateMessage,
-                IsHealthy = connectorStatus?.IsHealthy ?? false,
+                Status = connectorStatus?.Status ?? ConnectionStatus.Disabled,
+                StateReason = connectorStatus?.StateReason,
+                SourceEnd = connectorStatus?.SourceEnd,
                 QueriedAt = DateTime.UtcNow,
             }
         );
@@ -678,29 +664,6 @@ public class ServicesController : ControllerBase
         result.AlreadyRunning
             ? Problem(detail: result.Message, statusCode: 409, title: "Conflict")
             : Ok(result);
-
-    private string GetBaseUrl()
-    {
-        // Prefer the tenant's own subdomain ({slug}.{base-domain}). This is the URL
-        // external uploaders (xDrip+, Loop, AAPS) must target, and it differs per
-        // tenant — unlike the apex origin or the internal request host
-        // seen when the web app calls this endpoint server-side.
-        var slug = _tenantAccessor.Context?.Slug;
-        var baseDomain = _baseDomain.BaseDomain;
-        if (!string.IsNullOrEmpty(slug) && !string.IsNullOrEmpty(baseDomain))
-        {
-            return $"https://{slug}.{baseDomain.TrimEnd('/')}";
-        }
-
-        // Self-host / single-instance fallback: apex origin, then request host.
-        if (!string.IsNullOrEmpty(_baseDomain.PublicOrigin))
-        {
-            return _baseDomain.PublicOrigin;
-        }
-
-        var request = HttpContext.Request;
-        return $"{request.PublicScheme()}://{request.Host}";
-    }
 
 }
 
@@ -720,8 +683,8 @@ public class DeleteConnectionRecordsRequest
 public class ResetCursorRequest
 {
     /// <summary>
-    /// Optional lower bound for the re-pull. When null, no lower bound is applied and all
-    /// available history is re-ingested.
+    /// Optional lower bound for the re-pull. When null, it re-pulls from the beginning
+    /// (<see cref="Nocturne.Connectors.Core.Models.SyncRequest.From"/>).
     /// </summary>
     public DateTime? From { get; init; }
 
@@ -748,8 +711,9 @@ public class UploaderSetupResponse
     public string BaseUrl { get; set; } = string.Empty;
 
     /// <summary>
-    /// Deep-link URL for apps that support OAuth device authorization via QR code
-    /// (e.g. xdrip://connect/nocturne?url=https://your-instance.com).
+    /// URL for apps that support OAuth device authorization via QR code: a deep link
+    /// (e.g. xdrip://connect/nocturne?url=https://your-instance.com), or a page on this instance
+    /// whose address the app's own scanner reads (https://your-instance.com/connect/rockit).
     /// When present, the frontend shows a QR code and inline device-code input.
     /// </summary>
     public string? ConnectUrl { get; set; }
@@ -800,20 +764,16 @@ public class ConnectorSyncStatus
     /// </summary>
     public bool HasTreatments { get; set; }
 
-    /// <summary>
-    /// Current connector state (Idle, Syncing, BackingOff, Error)
-    /// </summary>
-    public string State { get; set; } = "Unknown";
+    /// <inheritdoc cref="ConnectorStatusDto.Status"/>
+    public ConnectionStatus Status { get; set; }
 
     /// <summary>
-    /// Optional message describing the current state
+    /// Why the connector's last sync failed, when it did
     /// </summary>
-    public string? StateMessage { get; set; }
+    public ConnectorSyncReason? StateReason { get; set; }
 
-    /// <summary>
-    /// Whether the connector is healthy
-    /// </summary>
-    public bool IsHealthy { get; set; }
+    /// <inheritdoc cref="ConnectorStatusDto.SourceEnd"/>
+    public ConnectorSourceEnd? SourceEnd { get; set; }
 
     /// <summary>
     /// When this status was queried

@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using Nocturne.Connectors.Core.Interfaces;
 using Nocturne.Connectors.Core.Models;
+using Nocturne.Core.Models.Connectors;
 
 namespace Nocturne.Connectors.Core.Services;
 
@@ -19,10 +20,10 @@ public abstract class TokenConnectorService<TConfig, TTokenProvider> : BaseConne
         ILogger logger,
         IRetryDelayStrategy retryDelayStrategy,
         TTokenProvider tokenProvider,
-        IConnectorPublisher? publisher = null,
-        TimeProvider? timeProvider = null
+        TimeProvider timeProvider,
+        IConnectorPublisher? publisher = null
     )
-        : base(httpClient, serverResolver, logger, retryDelayStrategy, publisher, timeProvider)
+        : base(httpClient, serverResolver, logger, retryDelayStrategy, timeProvider, publisher)
     {
         TokenProvider = tokenProvider ?? throw new ArgumentNullException(nameof(tokenProvider));
     }
@@ -82,18 +83,53 @@ public abstract class TokenConnectorService<TConfig, TTokenProvider> : BaseConne
         if (!NeedsSignIn(request, config))
             return await SyncWithTokenAsync(request, config, new TokenSession(null, null), cancellationToken);
 
+        return await SignInAsync(config, cancellationToken) is { } session
+            ? await SyncWithTokenAsync(request, config, session, cancellationToken)
+            : AuthenticationFailedResult();
+    }
+
+    /// <summary>
+    ///     Signs in as a sync does, for work that reads the source outside one; <c>null</c> when the
+    ///     sign-in was refused.
+    /// </summary>
+    protected async Task<TokenSession?> SignInAsync(TConfig config, CancellationToken cancellationToken)
+    {
         await PrepareSignInAsync(config, cancellationToken);
 
         var token = await ValidTokenAsync(config, cancellationToken);
         if (token is null)
-            return AuthenticationFailedResult();
+            return null;
 
-        var session = new TokenSession(token, () => SignInAgainAsync(config, cancellationToken));
+        // A run asks for several things, some at once, and each one whose session is refused signs in again.
+        // Refused credentials are not sent a second time.
+        var renewing = new SemaphoreSlim(1, 1);
+        ConnectorSyncReason? refusal = null;
+        var session = new TokenSession(token, async () =>
+        {
+            await renewing.WaitAsync(cancellationToken);
+            try
+            {
+                if (refusal is { } refused)
+                {
+                    TrackFailedAuthentication(refused);
+                    return null;
+                }
+
+                var renewed = await SignInAgainAsync(config, cancellationToken);
+                if (string.IsNullOrEmpty(renewed) && ConnectorSignInHold.Refuses(TokenProvider.SignInFailureReason))
+                    refusal = TokenProvider.SignInFailureReason;
+                return renewed;
+            }
+            finally
+            {
+                renewing.Release();
+            }
+        });
         if (!await CompleteSignInAsync(config, session, cancellationToken))
-            return AuthenticationFailedResult();
+            return null;
 
         await SignedInAsync(config, cancellationToken);
-        return await SyncWithTokenAsync(request, config, session, cancellationToken);
+        return session;
     }
 
     /// <summary>

@@ -9,7 +9,8 @@ namespace Nocturne.Core.Contracts.Jobs;
 /// <remarks>
 /// A job is a singleton and holds no state between runs: what it needs to resume is in
 /// <see cref="JobRun.Cursor"/>, and what it needs to run it resolves from <see cref="JobRun.Services"/>.
-/// A run that throws keeps its cursor and is retried after a backoff; it is never skipped.
+/// A run that throws keeps its cursor and is retried after a backoff; it is never skipped, unless the job gives
+/// its row up after <see cref="MaxAttempts"/> failures.
 /// </remarks>
 public interface IScheduledJob
 {
@@ -17,9 +18,9 @@ public interface IScheduledJob
     static readonly TimeSpan DefaultMaxBackoff = TimeSpan.FromHours(1);
 
     /// <summary>
-    /// How long a per-tenant job parks an inactive tenant's row before it looks again, rather than
-    /// taking a slot every interval: a reactivated tenant is picked up without any reactivation path
-    /// having to reach the ledger.
+    /// How long a per-tenant job that claims inactive tenants' rows parks one before it looks again,
+    /// rather than taking a slot every interval. A job with nothing to do for an inactive tenant sets
+    /// <see cref="SkipsInactiveTenants"/> instead.
     /// </summary>
     static readonly TimeSpan InactiveTenantRecheck = TimeSpan.FromHours(1);
 
@@ -27,7 +28,7 @@ public interface IScheduledJob
     /// The job's row key in <c>job_ledger</c>. Only rows of registered names are claimed, so a row no
     /// deployed version registers stays due and is scanned past on every claim: the change that
     /// removes or renames a job deletes its rows (<c>DELETE FROM job_ledger WHERE job = '...'</c> in a
-    /// migration).
+    /// migration), or gives them the new name when a tenant the job is done for must not run it again.
     /// </summary>
     string Name { get; }
 
@@ -36,6 +37,14 @@ public interface IScheduledJob
 
     /// <summary>The longest wait between failed attempts; capped at <see cref="DefaultMaxBackoff"/>.</summary>
     TimeSpan MaxBackoff => DefaultMaxBackoff;
+
+    /// <summary>
+    /// The failed runs in a row after which the job gives its row up: the last failure is recorded with no due time,
+    /// so the row keeps its attempts and error and runs again only when requested. A request leaves the attempts as they
+    /// are, so a row given up and then requested is given up again at its next failure. Null, the default, retries
+    /// without end.
+    /// </summary>
+    int? MaxAttempts => null;
 
     /// <summary>
     /// The window a per-tenant job's rows are first due across when they are enrolled, each at its
@@ -55,6 +64,12 @@ public interface IScheduledJob
     /// </summary>
     string ConcurrencyGroup => Name;
 
+    /// <summary>
+    /// Whether the job's rows of an inactive tenant are left unclaimed. They stay due, so a reactivated
+    /// tenant's run starts on the next claim, without any reactivation path having to reach the ledger.
+    /// </summary>
+    bool SkipsInactiveTenants => false;
+
     /// <summary>Runs the job once for its row.</summary>
     Task<JobOutcome> RunAsync(JobRun run, CancellationToken ct);
 }
@@ -68,7 +83,7 @@ public enum JobEnrolment
     /// <summary>One row with no tenant, due at once when the scheduler first sees the job.</summary>
     Platform,
 
-    /// <summary>Rows come only from <see cref="IJobLedger.RequestAsync"/> or a migration.</summary>
+    /// <summary>Rows come only from <see cref="IJobLedger.RequestAsync(string, Guid?, CancellationToken)"/> or a migration.</summary>
     OnRequest,
 }
 
@@ -83,4 +98,12 @@ public sealed record JobRun(
     JobCursor? Cursor,
     int Attempts,
     IServiceProvider Services,
-    DateTimeOffset StartedAt);
+    DateTimeOffset StartedAt)
+{
+    /// <summary>
+    /// The row's tenant, for a <see cref="JobEnrolment.PerTenant"/> or <see cref="JobEnrolment.OnRequest"/>
+    /// job, whose rows always have one. Throws for a <see cref="JobEnrolment.Platform"/> row, which has none.
+    /// </summary>
+    public TenantContext RequiredTenant =>
+        Tenant ?? throw new InvalidOperationException("The job's row is a platform row, which has no tenant.");
+}

@@ -2,17 +2,12 @@ using Nocturne.Core.Clinical.LoopAnalysis;
 using Nocturne.Core.Clinical.Treatments;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.LoopAnalysis;
+using Nocturne.Core.Models.V4;
 
 namespace Nocturne.API.Services.Analytics;
 
 internal sealed partial class LoopAnalysisService
 {
-    private static readonly DeviceEventType[] SensorStartTypes = [DeviceEventType.SensorStart, DeviceEventType.SensorChange];
-
-    private static readonly DeviceEventType[] SiteChangeTypes =
-        [DeviceEventType.SiteChange, DeviceEventType.CannulaChange, DeviceEventType.PodChange, DeviceEventType.PodActivated];
-
-
     /// <summary>
     /// How far past the window's end each load reads, so an anchor at the end of a range has the
     /// carbs after it that decide a correction bolus or a rise, and the climb that shows a rise.
@@ -41,23 +36,34 @@ internal sealed partial class LoopAnalysisService
         var window = EventWindow.Of(definition);
         var anchors = definition.Cohorts.Select(c => c.Anchor).ToHashSet();
         var reads = new EventReads(
-            SensorStarts: anchors.Contains(EventAnchorKind.SensorStart),
-            SiteChanges: anchors.Contains(EventAnchorKind.SiteChange),
+            DeviceEvents: anchors.Contains(EventAnchorKind.SensorStart) || anchors.Contains(EventAnchorKind.SiteChange),
             Sleep: anchors.Contains(EventAnchorKind.SleepStart) || anchors.Contains(EventAnchorKind.Wake));
         var mealFoods = definition.Cohorts.Any(c => c.Anchor == EventAnchorKind.Meal && c.HasFoodFilter);
         var (primary, comparison, names) = await ForRangesAsync(
             filter,
             range => LoadEventsAsync(range, window, EventLookbackMs(window, definition), zone, reads, mealFoods, filter, ct),
-            (loaded, range, isPrimary) => EventResponseCalculator.Calculate(
-                loaded.Inputs, Mask(filter, range, zone, loaded.Sources), range.From, range.To, definition,
-                listEvents: isPrimary));
-        return new EventResponseReport { Primary = primary, Comparison = comparison, ProfileNames = names };
+            (loaded, range, isPrimary) =>
+            {
+                var mask = Mask(filter, range, zone, loaded.Sources);
+                var events = EventResponseCalculator.Calculate(
+                    loaded.Inputs, mask, range.From, range.To, definition, listEvents: isPrimary);
+                events.MealAnnouncement = MealAnnouncementOf(
+                    loaded.Inputs.Series, loaded.Sources, mask, range, filter, definition.RequireCorroboration);
+                events.CgmActivePercent = CgmActivePercentOf(loaded.Common, range);
+                return events;
+            });
+        return new EventResponseReport
+        {
+            Primary = primary,
+            Comparison = comparison,
+            ProfileNames = names,
+        };
     }
 
     /// <summary>The reads beyond the Daily profile's that the cohorts' anchors need.</summary>
-    private sealed record EventReads(bool SensorStarts, bool SiteChanges, bool Sleep);
+    private sealed record EventReads(bool DeviceEvents, bool Sleep);
 
-    private sealed record EventsLoaded(EventResponseInputs Inputs) : ILoaded
+    private sealed record EventsLoaded(EventResponseInputs Inputs, Common Common) : ILoaded
     {
         public LoopAnalysisMaskSources Sources => Inputs.Sources;
     }
@@ -65,10 +71,10 @@ internal sealed partial class LoopAnalysisService
     /// <summary>
     /// The Daily profile's reads over <paramref name="range"/> widened by
     /// <see cref="EventLookbackMs"/> before it and the window and <see cref="EventMarginMs"/> after
-    /// it, since an anchor near either end reads past it, and the sensor
-    /// starts in the range when a cohort asks for them, from
+    /// it, since an anchor near either end reads past it, and the device
+    /// events in the range when a cohort asks for sensor starts or site changes, from
     /// <see cref="EventAnchors.SensorSessionMergeMs"/> before it so a start just inside the range is
-    /// merged with the change recorded just before it, and so the site changes. The sleep sessions
+    /// merged with the change recorded just before it. The sleep sessions
     /// overlapping the range when a cohort asks for sleep starts or wake-ups. With
     /// <paramref name="mealFoods"/>, also the food records of the carb entries in the range.
     /// </summary>
@@ -79,25 +85,23 @@ internal sealed partial class LoopAnalysisService
         var sleepTask = reads.Sleep
             ? sleepSessionRepository.GetSessionsAsync(range.From.ToUtcDateTime(), range.To.ToUtcDateTime(), limit: int.MaxValue, descending: false, cancellationToken: ct)
             : Task.FromResult(Enumerable.Empty<SleepSession>());
-        var sensorTask = reads.SensorStarts || reads.SiteChanges
+        var deviceTask = reads.DeviceEvents
             ? deviceEventRepository.GetAsync(
                 (range.From - EventAnchors.SensorSessionMergeMs).ToUtcDateTime(), range.To.ToUtcDateTime(), null, null, int.MaxValue, descending: false, ct: ct)
             : Task.FromResult(Enumerable.Empty<Core.Models.V4.DeviceEvent>());
         var loaded = await LoadDailyProfileAsync(padded, zone, filter, ct);
         var foods = mealFoods ? await MealFoodsAsync(loaded.CarbIntakes, range, ct) : new Dictionary<long, IReadOnlyList<MealFood>>();
-        var deviceEvents = (await sensorTask).ToList();
 
         return new EventsLoaded(new EventResponseInputs
         {
             MealFoods = foods,
             Series = loaded.Inputs,
             Sources = loaded.Sources,
-            SensorStarts = reads.SensorStarts ? [.. deviceEvents.Where(e => SensorStartTypes.Contains(e.EventType)).Select(e => e.Mills)] : [],
-            SiteChanges = reads.SiteChanges ? [.. deviceEvents.Where(e => SiteChangeTypes.Contains(e.EventType)).Select(e => e.Mills)] : [],
+            DeviceEvents = [.. await deviceTask],
             SleepSessions = [.. (await sleepTask).Select(s => new MillsInterval(s.StartTime.ToMills(), s.EndTime.ToMills()))],
             HistoryVisibleFrom = loaded.Inputs.HistoryVisibleFrom,
             Now = filter.Now.ToMills(),
-        });
+        }, loaded.Common);
     }
 
     /// <summary>The food records of each carb entry with carbs in <paramref name="range"/>, by its instant.</summary>

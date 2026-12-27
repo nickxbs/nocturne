@@ -9,6 +9,7 @@ using Nocturne.Core.Contracts.Multitenancy;
 using Nocturne.Core.Contracts.Notifications;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Identity;
+using Nocturne.Tests.Shared.Infrastructure;
 using Xunit;
 
 namespace Nocturne.API.Tests.Services.Identity;
@@ -45,7 +46,7 @@ public class TeamRenameAnnouncerTests
     private TeamRenameAnnouncer Announcer(Exception? failure = null)
     {
         var services = new ServiceCollection();
-        services.AddScoped<ITenantAccessor, Accessor>();
+        services.AddScoped<ITenantAccessor, SettableTenantAccessor>();
         services.AddScoped(provider =>
         {
             Guid? Tenant() => provider.GetRequiredService<ITenantAccessor>().Context?.TenantId;
@@ -62,26 +63,26 @@ public class TeamRenameAnnouncerTests
                 .Select(n => new InAppNotificationDto { Type = n.Type, SourceId = n.Source, Metadata = n.Metadata })
                 .ToList());
             notifications.Setup(n => n.ArchiveBySourceAsync(
-                    It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<NotificationArchiveReason>(),
+                    It.IsAny<string>(), It.IsAny<InAppNotificationType>(), It.IsAny<string>(), It.IsAny<NotificationArchiveReason>(),
                     It.IsAny<CancellationToken>()))
-                .ReturnsAsync((string user, string type, string source, NotificationArchiveReason reason, CancellationToken _) =>
+                .ReturnsAsync((string user, InAppNotificationType type, string source, NotificationArchiveReason reason, CancellationToken _) =>
                 {
-                    var live = Live.FirstOrDefault(n => n.Tenant == Tenant() && n.User == user && n.Type == type && n.Source == source);
+                    var live = Live.FirstOrDefault(n => n.Tenant == Tenant() && n.User == user && n.Type == type.ToWireString() && n.Source == source);
                     if (live is null)
                         return false;
                     live.Archived = reason;
                     return true;
                 });
             notifications.Setup(n => n.CreateNotificationUnlessActiveAsync(
-                    It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(),
+                    It.IsAny<string>(), It.IsAny<InAppNotificationType>(), It.IsAny<string>(), It.IsAny<string>(),
                     It.IsAny<NotificationCategory?>(), It.IsAny<string?>(), It.IsAny<string?>(),
                     It.IsAny<Dictionary<string, object>?>(), It.IsAny<CancellationToken>()))
-                .ReturnsAsync((string user, string type, string title, string source, NotificationCategory? _, string? _,
+                .ReturnsAsync((string user, InAppNotificationType type, string title, string source, NotificationCategory? _, string? _,
                     string? _, Dictionary<string, object>? metadata, CancellationToken _) =>
                 {
-                    if (Live.Any(n => n.Tenant == Tenant() && n.User == user && n.Type == type && n.Source == source))
+                    if (Live.Any(n => n.Tenant == Tenant() && n.User == user && n.Type == type.ToWireString() && n.Source == source))
                         return false;
-                    _notices.Add(new Notice(Tenant(), user, type, source, title, metadata));
+                    _notices.Add(new Notice(Tenant(), user, type.ToWireString(), source, title, metadata));
                     return true;
                 });
             return notifications.Object;
@@ -122,7 +123,7 @@ public class TeamRenameAnnouncerTests
 
         var notice = Live.Should().ContainSingle().Subject;
         (notice.Tenant, notice.User, notice.Type, notice.Source, notice.Title).Should().Be(
-            ((Guid?)SiteA, Stayed.ToString(), TeamRenameAnnouncer.NotificationType, TeamId.ToString(), TeamRenameAnnouncer.TitleKey));
+            ((Guid?)SiteA, Stayed.ToString(), InAppNotificationType.TeamRenamed.ToWireString(), TeamId.ToString(), NotificationLabel.TeamRenamed.ToWireString()));
         notice.Metadata.Should().Equal(Names("Old name", "New name"));
     }
 
@@ -174,16 +175,5 @@ public class TeamRenameAnnouncerTests
         var announce = () => RenameAsync(Announcer((Exception)Activator.CreateInstance(failure)!), "Old", "New");
 
         await announce.Should().NotThrowAsync();
-    }
-
-    private sealed class Accessor : ITenantAccessor
-    {
-        public Guid TenantId => Context?.TenantId ?? Guid.Empty;
-
-        public bool IsResolved => Context is not null;
-
-        public TenantContext? Context { get; private set; }
-
-        public void SetTenant(TenantContext context) => Context = context;
     }
 }

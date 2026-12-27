@@ -21,7 +21,7 @@ namespace Nocturne.API.Tests.Integration.Auth;
 /// and is not driven here. Its refusal of a challenge whose subject holds a way to sign in is pinned
 /// by <c>SubjectRepositoryTests</c> and <c>PasskeyControllerTests</c>.
 /// </remarks>
-[Collection(ApiIntegrationShards.Three)]
+[Collection(ApiIntegrationShards.Six)]
 [Trait("Category", "Integration")]
 public class InviteEnrolmentIntegrationTests : ApiIntegrationTestBase
 {
@@ -77,7 +77,7 @@ public class InviteEnrolmentIntegrationTests : ApiIntegrationTestBase
         await using var conn = await OpenPostgresAsync();
         var tenantId = await AuthTestHelpers.GetTenantIdAsync(conn);
 
-        var username = $"dormant-{Guid.NewGuid():N}";
+        var username = $"dormant-{Guid.NewGuid():N}"[..32];
         var dormantId = Guid.CreateVersion7();
         var providerId = Guid.CreateVersion7();
         await conn.ExecuteAsync($"""

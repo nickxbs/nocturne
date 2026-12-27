@@ -48,7 +48,7 @@ function expectUninterrupted(watch: BackdropWatch, backdrop: Element): void {
 
 describe("coach mark overlay continuity", () => {
   it("keeps the same backdrop across an organic sequence advance", async () => {
-    render(Harness);
+    await render(Harness);
 
     await expect.element(page.getByText("First stop.")).toBeVisible();
     const backdrop = page.getByTestId("coach-backdrop").element();
@@ -62,8 +62,26 @@ describe("coach mark overlay continuity", () => {
     expectUninterrupted(watch, backdrop);
   });
 
+  it("says whether a tip is on screen, from the tour's start to its end", async () => {
+    await render(Harness, { props: { forced: true } });
+    const shown = page.getByTestId("tip-shown");
+    await expect.element(shown).toMatchTextContent("no tip");
+
+    await page.getByRole("button", { name: "Start tour" }).click();
+    await expect.element(page.getByText("First stop.")).toBeVisible();
+    await expect.element(shown).toMatchTextContent("tip shown");
+
+    for (const next of ["Second stop.", "Third stop."]) {
+      await page.getByRole("button", { name: "Done", exact: true }).click();
+      await expect.element(page.getByText(next)).toBeVisible();
+    }
+    await page.getByRole("button", { name: "Done", exact: true }).click();
+    await expect.element(page.getByText("Third stop.")).not.toBeInTheDocument();
+    await expect.element(shown).toMatchTextContent("no tip");
+  });
+
   it("keeps the same backdrop across a forced sequence advance", async () => {
-    render(Harness, { props: { forced: true } });
+    await render(Harness, { props: { forced: true } });
 
     await page.getByRole("button", { name: "Start tour" }).click();
     await expect.element(page.getByText("First stop.")).toBeVisible();
@@ -79,7 +97,7 @@ describe("coach mark overlay continuity", () => {
   });
 
   it("keeps the same backdrop when leaving a mark on a later local step", async () => {
-    render(Harness, { props: { multiStep: true } });
+    await render(Harness, { props: { multiStep: true } });
 
     await expect.element(page.getByText("First stop.")).toBeVisible();
     const backdrop = page.getByTestId("coach-backdrop").element();
@@ -97,7 +115,7 @@ describe("coach mark overlay continuity", () => {
 
 describe("coach mark labels", () => {
   it("shows the label set the provider was given", async () => {
-    render(Harness, {
+    await render(Harness, {
       props: {
         multiStep: true,
         labels: {

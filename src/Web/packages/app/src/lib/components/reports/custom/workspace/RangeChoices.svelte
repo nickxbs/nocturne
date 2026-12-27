@@ -3,6 +3,7 @@
   under the row, once for all the choices it applies to.
 -->
 <script lang="ts">
+  import { formatList } from "#lib/utils/formatting.js";
   import * as ToggleGroup from "#lib/components/ui/toggle-group/index.js";
 
   interface Option {
@@ -47,10 +48,7 @@
     bind:value={() => value, (next: string) => next && onchange(next)}
   >
     {#each options as option (option.id)}
-      <ToggleGroup.Item
-        value={option.id}
-        disabled={option.reason !== null && option.id !== value}
-      >
+      <ToggleGroup.Item value={option.id} disabled={option.reason !== null && option.id !== value}>
         {option.label}
       </ToggleGroup.Item>
     {/each}
@@ -58,9 +56,7 @@
   {#if reasons.length > 0}
     <div id="{id}-reasons" class="space-y-0.5">
       {#each reasons as r (r.reason)}
-        <p class="text-xs text-muted-foreground">
-          {r.labels.join(", ")}: {r.reason}
-        </p>
+        <p class="text-xs text-muted-foreground">{formatList(r.labels, "unit")}: {r.reason}</p>
       {/each}
     </div>
   {/if}

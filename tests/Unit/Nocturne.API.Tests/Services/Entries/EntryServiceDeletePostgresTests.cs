@@ -6,6 +6,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Nocturne.API.Controllers.V1;
+using Nocturne.API.Services.Audit;
 using Nocturne.API.Services.Entries;
 using Nocturne.API.Services.Platform;
 using Nocturne.API.Services.V4;
@@ -21,6 +22,7 @@ using Nocturne.Core.Models;
 using Nocturne.Core.Models.V4;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Infrastructure.Data.Interceptors;
+using Nocturne.Infrastructure.Data.Repositories;
 using Nocturne.Infrastructure.Data.Repositories.V4;
 using Nocturne.Tests.Shared.Infrastructure;
 using Npgsql;
@@ -38,20 +40,7 @@ namespace Nocturne.API.Tests.Services.Entries;
 public class EntryServiceDeletePostgresTests(EntryServiceDeletePostgresTests.Database database)
     : IClassFixture<EntryServiceDeletePostgresTests.Database>
 {
-    public sealed class Database : IAsyncLifetime
-    {
-        public string AppConnectionString { get; private set; } = string.Empty;
-        public string MigratorConnectionString { get; private set; } = string.Empty;
-
-        public async Task InitializeAsync()
-        {
-            var database = await SharedPostgres.CreateMigratedDatabaseAsync("entry_delete_served_id");
-            AppConnectionString = database.AppConnectionString;
-            MigratorConnectionString = database.MigratorConnectionString;
-        }
-
-        public Task DisposeAsync() => Task.CompletedTask;
-    }
+    public sealed class Database() : MigratedDatabase("entry_delete_served_id");
 
     private sealed record Setup(
         EntryService Service,
@@ -71,7 +60,7 @@ public class EntryServiceDeletePostgresTests(EntryServiceDeletePostgresTests.Dat
                 interceptors: [new MutationAuditInterceptor()])
             .AttributedTo(_audit);
 
-    private readonly IAuditContext _audit = Mock.Of<IAuditContext>();
+    private readonly IAuditContext _audit = new AuditContext();
 
     private async Task<Setup> CreateAsync()
     {
@@ -79,21 +68,14 @@ public class EntryServiceDeletePostgresTests(EntryServiceDeletePostgresTests.Dat
         await using (var conn = new NpgsqlConnection(database.MigratorConnectionString))
         {
             await conn.OpenAsync();
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-                VALUES (@id, @slug, 'entry-delete-test', true, now(), now())
-                """;
-            cmd.Parameters.Add(new NpgsqlParameter("@id", tenant));
-            cmd.Parameters.Add(new NpgsqlParameter("@slug", $"entry-delete-{tenant:N}"));
-            await cmd.ExecuteNonQueryAsync();
+            await conn.SeedTenantAsync(tenant, $"entry-delete-{tenant:N}", "entry-delete-test");
         }
 
         var factory = new SuppliedContextFactory(() => Context(tenant));
         var audit = _audit;
         var events = new Mock<IDataEventSink<Entry>>();
         var sensorGlucose = new SensorGlucoseRepository(
-            factory, Mock.Of<IDuplicateLinker>(), audit, NullLogger<SensorGlucoseRepository>.Instance,
+            factory, Mock.Of<IDuplicateLinker>(), audit, NullLogger<SensorGlucoseRepository>.Instance, TimeProvider.System,
             entrySink: events.Object);
         var meterGlucose = new MeterGlucoseRepository(
             factory, audit, NullLogger<MeterGlucoseRepository>.Instance, entrySink: events.Object);
@@ -109,9 +91,10 @@ public class EntryServiceDeletePostgresTests(EntryServiceDeletePostgresTests.Dat
         var decomposer = EntryDecomposerDoubles.Build(
             sensorGlucose, meterGlucose, calibration, new GlucoseProcessingResolver(config.Object), audit: audit);
         var store = new EntryReadService(
-            sensorGlucose, meterGlucose, calibration, Mock.Of<IDemoModeService>(), NullLogger<EntryReadService>.Instance);
+            sensorGlucose, meterGlucose, calibration, new DemoReadScope(Mock.Of<IDemoModeService>(), new SettableTenantAccessor()),
+            NullLogger<EntryReadService>.Instance);
         var service = new EntryService(
-            store, decomposer, Mock.Of<IEntryCache>(), NullLogger<EntryService>.Instance);
+            store, decomposer, Mock.Of<IEntryCache>(), Mock.Of<IDocumentProcessingService>(), TimeProvider.System, NullLogger<EntryService>.Instance);
 
         var documents = new Mock<IDocumentProcessingService>();
         documents.Setup(d => d.ProcessDocuments(It.IsAny<IEnumerable<Entry>>()))
@@ -282,7 +265,7 @@ public class EntryServiceDeletePostgresTests(EntryServiceDeletePostgresTests.Dat
         else
         {
             (await setup.V3Controller.GetEntry(legacyId)).Result.Should().BeOfType<OkObjectResult>();
-            (await setup.V3Controller.DeleteEntry(legacyId)).Should().BeOfType<OkObjectResult>();
+            (await setup.V3Controller.DeleteEntry(legacyId, null, new TombstoneStore(new SuppliedContextFactory(setup.Db)))).Should().BeOfType<OkObjectResult>();
         }
 
         (await setup.Service.GetEntryByIdAsync(legacyId)).Should().BeNull();
@@ -365,7 +348,7 @@ public class EntryServiceDeletePostgresTests(EntryServiceDeletePostgresTests.Dat
         await setup.Service.CreateEntriesAsync([new Entry { Id = assigned, Type = "sgv", Sgv = 144, Mills = Mills() }]);
         var served = ServedId((await setup.Service.GetEntryByIdAsync(assigned))!);
         served.Should().Be(assigned[..24]);
-        (await setup.Service.GetEntryByIdAsync(served)).Should().BeNull();
+        (await setup.Service.GetEntryByIdAsync(served)).Should().NotBeNull("the served id prefixes the uuid legacy id");
 
         await StoreAssignedIdsAsRepairedAsync();
 
@@ -420,7 +403,7 @@ public class EntryServiceDeletePostgresTests(EntryServiceDeletePostgresTests.Dat
         else
         {
             (await setup.V3Controller.GetEntry(assigned)).Result.Should().BeOfType<OkObjectResult>();
-            (await setup.V3Controller.DeleteEntry(assigned)).Should().BeOfType<OkObjectResult>();
+            (await setup.V3Controller.DeleteEntry(assigned, null, new TombstoneStore(new SuppliedContextFactory(setup.Db)))).Should().BeOfType<OkObjectResult>();
         }
 
         (await setup.Service.GetEntryByIdAsync(assigned)).Should().BeNull();

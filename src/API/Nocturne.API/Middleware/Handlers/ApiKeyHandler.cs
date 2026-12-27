@@ -20,8 +20,6 @@ namespace Nocturne.API.Middleware.Handlers;
 /// </summary>
 public class ApiKeyHandler : IAuthHandler
 {
-    internal const string RotationNudgeType = "api-key-rotation";
-
     public int Priority => 400;
 
     public string Name => "ApiKeyHandler";
@@ -162,20 +160,20 @@ public class ApiKeyHandler : IAuthHandler
 
             await notificationService.CreateNotificationAsync(
                 userId: recipient,
-                type: RotationNudgeType,
-                title: "Rotate your API key",
+                type: InAppNotificationType.ApiKeyRotation,
+                title: NotificationLabel.RotateApiKey.ToWireString(),
                 category: NotificationCategory.ActionRequired,
                 urgency: NotificationUrgency.Info,
                 icon: "key",
                 source: "api-key-handler",
-                subtitle: "Your API key has full access. Create per-device keys with least privilege.",
+                subtitle: NotificationLabel.RotateApiKeySubtitle.ToWireString(),
                 sourceId: grant.Id.ToString(),
                 actions:
                 [
                     new NotificationActionDto
                     {
-                        ActionId = "manage-keys",
-                        Label = "Manage Keys",
+                        ActionId = NotificationActionId.ManageKeys.ToWireString(),
+                        Label = NotificationLabel.ManageKeys.ToWireString(),
                     },
                 ]);
         }

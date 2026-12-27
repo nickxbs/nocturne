@@ -1,25 +1,18 @@
 using System.Text.Json;
-using FluentAssertions;
 using Nocturne.API.Authorization;
 using Nocturne.API.Reports;
-using Nocturne.API.Reports;
 using Nocturne.API.Reports.Datasets;
-using Nocturne.Core.Clinical.LoopAnalysis;
 using Nocturne.Core.Clinical.Statistics;
-using Nocturne.Core.Models;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.LoopAnalysis;
-using Xunit;
 using static Nocturne.API.Tests.Reports.RecordDatasetTests;
+using static Nocturne.API.Tests.Reports.ReportSpecs;
 
 namespace Nocturne.API.Tests.Reports;
 
 /// <summary>What a token without a scope is told, and the edges the Phase 6 review found.</summary>
 public class Phase6ReviewTests
 {
-    private static ReportSpec Spec(string json) =>
-        Validator.Validate(JsonDocument.Parse(json).RootElement).Spec ?? throw new InvalidOperationException("invalid spec");
-
     private static readonly DateTimeOffset From = new(2026, 10, 29, 6, 0, 0, TimeSpan.Zero);
 
     private static DashboardChartData Chart() => new()
@@ -29,13 +22,13 @@ public class Phase6ReviewTests
             new GlucosePointDto { Time = From.ToUnixTimeMilliseconds(), Sgv = 100 },
             new GlucosePointDto { Time = From.AddMinutes(5).ToUnixTimeMilliseconds(), Sgv = 120 },
         ],
-        Thresholds = new ChartThresholdsDto { Low = 70, High = 180, VeryLow = 54, VeryHigh = 250, GlucoseYMax = 300 },
+        Thresholds = new ChartThresholdsDto { Low = 70, High = 180, VeryLow = 54, VeryHigh = 250 },
     };
 
     [Fact]
     public void A_glucose_sentence_states_the_episodes()
     {
-        var (facts, sentence, context) = GlucoseSummary.Facts(Chart(), new StatisticsService(TimeProvider.System), false, From, From.AddHours(1));
+        var (facts, sentence, context) = GlucoseSummary.Facts(Chart().Thresholds, [.. Chart().GlucoseData.Select(p => new Nocturne.Core.Models.V4.SensorGlucose { Timestamp = DateTimeOffset.FromUnixTimeMilliseconds(p.Time).UtcDateTime, Mgdl = p.Sgv })], new StatisticsService(TimeProvider.System), false, From, From.AddHours(1));
 
         sentence.Should().Be("0 episodes below range and 0 above it.");
         facts.Select(f => f.Label).Should().Contain("In range");
@@ -116,24 +109,27 @@ public class Phase6ReviewTests
     [Fact]
     public void Each_comparison_row_says_which_way_it_moved()
     {
-        var rows = PeriodComparisonDataset.Rows(Side(60, 160), Side(70, 160), treatments: false, useMmol: false)
-            .ToDictionary(r => (string)r["metric"]!);
+        var comparison = PeriodComparisonCalculator.Build(Side(60, 160), Side(70, 160), Nocturne.Core.Models.V4.GlucoseUnit.MgDl);
+        var rows = PeriodComparisonDataset.Rows(comparison, treatments: false, new(), new()).ToDictionary(r => (string)r["metric"]!);
 
         rows["inRange"]["direction"].Should().Be("up");
         rows["mean"]["direction"].Should().Be("flat");
         rows["high"]["direction"].Should().Be("down");
     }
 
-    private static PeriodComparisonDataset.Side Side(double target, double mean) => new(
-        new ExtendedGlucoseAnalytics
+    private static PeriodComparisonCalculator.PeriodFigures Side(double target, double mean) => new(
+        new ReportAnalysisResult
         {
-            BasicStats = new BasicGlucoseStats { Count = 100, Mean = mean, Median = mean },
-            TimeInRange = new TimeInRangeMetrics
+            Analysis = new ExtendedGlucoseAnalytics
             {
-                Percentages = new TimeInRangePercentages { VeryLow = 1, Low = 3, Target = target, High = 91 - target, VeryHigh = 5 },
+                BasicStats = new BasicGlucoseStats { Count = 100, Mean = mean, Median = mean },
+                TimeInRange = new TimeInRangeMetrics
+                {
+                    Percentages = new TimeInRangePercentages { VeryLow = 1, Low = 3, Target = target, High = 91 - target, VeryHigh = 5 },
+                },
             },
         },
-        null);
+        new InsulinDeliveryStatistics());
 
     [Theory]
     [InlineData("""{ "y": ["glucoseP50"], "edges": ["glucoseP10", "glucoseP90"], "series": "sentence" }""", "panels[0].tracks[0].layers[0].bindings.series")]

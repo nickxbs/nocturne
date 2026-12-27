@@ -10,10 +10,13 @@ using Nocturne.Connectors.Core.Services;
 using Nocturne.Connectors.MyFitnessPal.Configurations;
 using Nocturne.Connectors.MyFitnessPal.Services;
 using Nocturne.Core.Contracts.Connectors;
+using Nocturne.Core.Contracts.Profiles.Resolvers;
+using Nocturne.Core.Contracts.Timezones;
 using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Models;
 using Xunit;
 using Nocturne.Tests.Shared.Connectors;
+using Nocturne.Tests.Shared.Logging;
 
 namespace Nocturne.Connectors.MyFitnessPal.Tests.Services;
 
@@ -44,7 +47,7 @@ public class MyFitnessPalClockTests
             ("before-window", "2026-07-12"),
             ("lookback-day", "2026-07-14"),
             ("later-today", "2026-07-20"),
-            ("beyond-headroom", "2026-07-22"),
+            ("more-than-a-day-ahead", "2026-07-21"),
         ]);
 
         await fixture.Service.SyncDataAsync(
@@ -52,6 +55,47 @@ public class MyFitnessPalClockTests
 
         fixture.Imported.Select(e => e.ExternalEntryId).Should()
             .BeEquivalentTo("lookback-day", "later-today");
+    }
+
+    /// <summary>An open request is the scheduled catch-up, so it reads what the next poll reads.</summary>
+    [Fact]
+    public async Task Sync_OfAnOpenRequest_ImportsWhatTheScheduledPollImports()
+    {
+        IReadOnlyList<(string, string)> diary =
+        [
+            ("before-window", "2026-07-12"),
+            ("lookback-day", "2026-07-14"),
+            ("later-today", "2026-07-20"),
+        ];
+        var open = new Fixture(new FakeTimeProvider(Now), diary);
+        var scheduled = new Fixture(new FakeTimeProvider(Now), diary);
+
+        await open.Service.SyncDataAsync(new SyncRequest(), open.Config, CancellationToken.None);
+        await scheduled.Service.SyncDataAsync(scheduled.Config, CancellationToken.None);
+
+        scheduled.Imported.Select(e => e.ExternalEntryId).Should().BeEquivalentTo("lookback-day", "later-today");
+        open.Imported.Select(e => e.ExternalEntryId).Should()
+            .BeEquivalentTo(scheduled.Imported.Select(e => e.ExternalEntryId));
+    }
+
+    [Theory]
+    [MemberData(nameof(NoLowerBound.Shapes), MemberType = typeof(NoLowerBound))]
+    public async Task Sync_OfAWindowWithNoLowerBound_ImportsTheWholeDiaryUpToItsEnd(string shape)
+    {
+        var fixture = new Fixture(new FakeTimeProvider(Now),
+        [
+            ("years-back", "2019-03-01"),
+            ("lookback-day", "2026-07-14"),
+        ]);
+        fixture.State.Resume[MyFitnessPalConstants.FullWalkStamp] = Now.UtcDateTime;
+
+        await fixture.Service.SyncDataAsync(
+            NoLowerBound.Request(shape, Now.UtcDateTime, [SyncDataType.Food]), fixture.Config, CancellationToken.None);
+
+        fixture.Imported.Select(e => e.ExternalEntryId).Should()
+            .BeEquivalentTo("years-back", "lookback-day");
+        fixture.Imported.Single(e => e.ExternalEntryId == "years-back").MealName.Should().BeNull(
+            "a day past the naming budget arrives unnamed, which keeps the name already stored");
     }
 
     [Fact]
@@ -80,6 +124,10 @@ public class MyFitnessPalClockTests
 
         internal InMemoryConnectorStateStore State { get; }
 
+        internal ListLogger<MyFitnessPalConnectorService> Logger { get; } = new();
+
+        internal Mock<IConnectorConfigurationService> ConfigService { get; } = new();
+
         /// <param name="publisher">
         ///     The publisher the service writes to; when null, one that records the imports in
         ///     <see cref="Imported"/> and keeps state in a fresh <see cref="State"/>.
@@ -89,7 +137,9 @@ public class MyFitnessPalClockTests
             TimeProvider clock,
             IReadOnlyList<(string Id, string Date)> entries,
             IConnectorPublisher? publisher = null,
-            HttpMessageHandler? source = null)
+            HttpMessageHandler? source = null,
+            ITherapySettingsResolver? therapySettings = null,
+            ITimezoneTimelineService? timezoneTimeline = null)
         {
             var http = new HttpClient(source ?? new DiaryHandler(entries));
             var tenant = ResolvedTenant.Accessor();
@@ -104,12 +154,15 @@ public class MyFitnessPalClockTests
                 Mock.Of<IRetryDelayStrategy>(),
                 clock);
 
-            var configService = new Mock<IConnectorConfigurationService>();
+            var configService = ConfigService;
             configService
                 .Setup(s => s.GetSecretsAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new Dictionary<string, string>());
 
             var metadata = new Mock<IMetadataPublisher>();
+            metadata.Setup(p => p.GetFoodEntriesByIdAsync(
+                    It.IsAny<IReadOnlyCollection<string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync([]);
             metadata
                 .Setup(p => p.PublishConnectorFoodEntriesAsync(
                     It.IsAny<IEnumerable<ConnectorFoodEntryImport>>(),
@@ -119,6 +172,14 @@ public class MyFitnessPalClockTests
                 .Callback((IEnumerable<ConnectorFoodEntryImport> batch, string _, WriteOrigin _, CancellationToken _) =>
                     Imported.AddRange(batch))
                 .ReturnsAsync(new List<ConnectorFoodEntry>());
+            metadata
+                .Setup(p => p.FindMissingConnectorFoodEntriesAsync(
+                    It.IsAny<IEnumerable<string>>(),
+                    It.IsAny<DateTimeOffset>(),
+                    It.IsAny<DateTimeOffset>(),
+                    It.IsAny<string>(),
+                    It.IsAny<CancellationToken>()))
+                .ReturnsAsync([]);
 
             State = publisher?.State as InMemoryConnectorStateStore ?? new InMemoryConnectorStateStore();
             var recording = new Mock<IConnectorPublisher>();
@@ -129,12 +190,14 @@ public class MyFitnessPalClockTests
             Service = new MyFitnessPalConnectorService(
                 http,
                 resolver,
-                NullLogger<MyFitnessPalConnectorService>.Instance,
+                Logger,
                 Mock.Of<IRetryDelayStrategy>(),
                 TokenProvider,
                 configService.Object,
+                clock,
                 publisher ?? recording.Object,
-                clock);
+                therapySettings,
+                timezoneTimeline);
         }
     }
 
@@ -143,6 +206,9 @@ public class MyFitnessPalClockTests
         IReadOnlyList<(string Id, string Date)> entries,
         (HttpStatusCode Status, string Body)? tokenAnswer = null) : HttpMessageHandler
     {
+        /// <summary>The days whose meal names were asked for.</summary>
+        internal List<string> NamedDays { get; } = [];
+
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -156,6 +222,10 @@ public class MyFitnessPalClockTests
             if (path == MyFitnessPalConstants.Endpoints.GraphQl)
                 return Task.FromResult(Json(DiaryPage()));
 
+            const string day = "?entry_date=";
+            if (path == MyFitnessPalConstants.Endpoints.Diary && request.RequestUri.Query.StartsWith(day, StringComparison.Ordinal))
+                NamedDays.Add(request.RequestUri.Query[day.Length..]);
+
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
         }
 
@@ -168,7 +238,8 @@ public class MyFitnessPalClockTests
                     "id": "{{e.Id}}",
                     "date": "{{e.Date}}",
                     "consumedAt": "12:00:00",
-                    "quantity": 1
+                    "quantity": 1,
+                    "consumedNutrientSet": { "totalCarbohydrates": 15 }
                   },
                   "syncEdgeInfo": { "operation": "UPSERT" }
                 }

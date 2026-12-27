@@ -20,7 +20,7 @@ namespace Nocturne.API.Tests.Integration;
 /// Integration tests for Treatment CRUD operations against the API running in-process on real PostgreSQL.
 /// Tests the complete request/response cycle for v1 treatment endpoints.
 /// </summary>
-[Collection(ApiIntegrationShards.Four)]
+[Collection(ApiIntegrationShards.Eight)]
 [Trait("Category", "Integration")]
 [Parity]
 public class TreatmentsIntegrationTests : ApiIntegrationTestBase
@@ -51,6 +51,40 @@ public class TreatmentsIntegrationTests : ApiIntegrationTestBase
     }
 
     #region POST /api/v1/treatments
+
+    [Theory]
+    [InlineData("Carb Correction", 0, 0, 10, 15)]
+    [InlineData("Carb Correction", 20, 0, 0, 0)]
+    [InlineData("Meal Bolus", 0, 2, 12, 8)]
+    [InlineData("Correction Bolus", 0, 2, 12, 8)]
+    public async Task LegacyMeal_KeepsUploadedFatAndProtein(string eventType, int carbs, int insulin, int fat, int protein)
+    {
+        var client = CreateAuthenticatedClient();
+        var at = DistinctTime();
+        var meal = new Dictionary<string, object>
+        {
+            ["eventType"] = eventType,
+            ["enteredBy"] = "Trio",
+            ["created_at"] = at,
+            ["carbs"] = carbs,
+            ["fat"] = fat,
+            ["protein"] = protein,
+        };
+        if (insulin > 0)
+            meal["insulin"] = insulin;
+
+        (await client.PostAsJsonAsync("/api/v1/treatments.json", new[] { meal }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var v1 = await client.GetFromJsonAsync<JsonElement>($"/api/v1/treatments.json?find[created_at][$eq]={at}");
+        var v3 = V3Result(await client.GetFromJsonAsync<JsonElement>($"/api/v3/treatments?created_at$eq={at}"));
+        foreach (var rows in new[] { v1, v3 })
+        {
+            var served = rows.EnumerateArray().Single();
+            served.GetProperty("fat").GetDouble().Should().Be(fat);
+            served.GetProperty("protein").GetDouble().Should().Be(protein);
+        }
+    }
 
     [Fact]
     public async Task PostTreatment_Single_ShouldCreateAndReturnTreatment()
@@ -97,6 +131,34 @@ public class TreatmentsIntegrationTests : ApiIntegrationTestBase
     }
 
     [Fact]
+    public async Task PostTreatments_NumberAndBooleanInFreeTextFields_StoresEveryTreatment()
+    {
+        var client = CreateAuthenticatedClient();
+        var at = DateTimeOffset.UtcNow.AddMinutes(-30);
+        var body = $$"""
+            [
+              {"eventType":"Note","notes":5,"created_at":"{{at:yyyy-MM-ddTHH:mm:ss.fffZ}}"},
+              {"eventType":"Note","notes":"after","reason":true,"created_at":"{{at.AddMinutes(1):yyyy-MM-ddTHH:mm:ss.fffZ}}"}
+            ]
+            """;
+
+        var response = await client.PostAsync(
+            "/api/v1/treatments",
+            new StringContent(body, System.Text.Encoding.UTF8, "application/json")
+        );
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        var echoed = (await response.Content.ReadFromJsonAsync<JsonElement>()).EnumerateArray().ToList();
+        echoed.Should().HaveCount(2);
+        echoed[0].GetProperty("notes").GetString().Should().Be("5");
+        echoed[1].GetProperty("reason").GetString().Should().Be("true");
+
+        var stored = await client.GetFromJsonAsync<JsonElement>("/api/v1/treatments?count=10");
+        stored.EnumerateArray().Select(t => t.GetProperty("notes").GetString())
+            .Should().Contain(["5", "after"]);
+    }
+
+    [Fact]
     public async Task PostTreatment_WithoutAuth_ShouldReturnUnauthorized()
     {
         // Arrange - use unauthenticated client
@@ -108,6 +170,34 @@ public class TreatmentsIntegrationTests : ApiIntegrationTestBase
         // Assert
         response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
         Log("POST without auth correctly returned Unauthorized");
+    }
+
+    [Theory]
+    [InlineData("Announcement", 7.5)]
+    [InlineData("Note", 30d)]
+    [InlineData("Announcement", null)]
+    public async Task Announcement_KeepsTheUploadedDuration(string eventType, double? duration)
+    {
+        var client = CreateAuthenticatedClient();
+        var at = DistinctTime();
+        var alarm = new Dictionary<string, object>
+        {
+            ["eventType"] = eventType,
+            ["enteredBy"] = "Trio",
+            ["notes"] = "Pump alarm",
+            ["created_at"] = at,
+        };
+        if (eventType == "Note")
+            alarm["isAnnouncement"] = true;
+        if (duration.HasValue)
+            alarm["duration"] = duration.Value;
+        (await client.PostAsJsonAsync("/api/v1/treatments.json", new[] { alarm }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
+
+        var v1 = await client.GetFromJsonAsync<JsonElement>($"/api/v1/treatments.json?find[created_at][$eq]={at}");
+        var v3 = V3Result(await client.GetFromJsonAsync<JsonElement>($"/api/v3/treatments?created_at$eq={at}"));
+        foreach (var rows in new[] { v1, v3 })
+            rows.EnumerateArray().Single().GetProperty("duration").GetDouble().Should().Be(duration ?? 0);
     }
 
     #endregion
@@ -678,7 +768,7 @@ public class TreatmentsIntegrationTests : ApiIntegrationTestBase
     }
 
     [Fact]
-    public async Task LoopDose_IdAnOlderReleaseEchoedForAHexSyncIdentifier_StillDeletes()
+    public async Task LoopDose_IdAnOlderReleaseEchoedForAHexSyncIdentifier_StillDeletesAndIsGoneAfter()
     {
         var client = CreateAuthenticatedClient();
         var createdAt = DistinctTime();
@@ -692,18 +782,23 @@ public class TreatmentsIntegrationTests : ApiIntegrationTestBase
             ["created_at"] = createdAt,
         });
 
-        var delete = await client.DeleteAsync($"/api/v1/treatments/{MongoObjectId.Coerce(syncIdentifier)}");
+        var cached = MongoObjectId.Coerce(syncIdentifier);
+
+        var delete = await client.DeleteAsync($"/api/v1/treatments/{cached}");
 
         delete.IsSuccessStatusCode.Should().BeTrue(await delete.Content.ReadAsStringAsync());
         (await TreatmentsAtAsync(createdAt)).Should().BeEmpty();
+        (await client.GetAsync($"/api/v3/treatments/{cached}")).StatusCode.Should().Be(HttpStatusCode.Gone);
     }
 
     #endregion
 
     #region v3 identifier
 
-    private static JsonElement V3Result(JsonElement body) =>
-        body.ValueKind == JsonValueKind.Object && body.TryGetProperty("result", out var result) ? result : body;
+    private static JsonElement V3Result(JsonElement body) => body.GetProperty("result");
+
+    private static async Task<string> CreatedIdentifierAsync(HttpResponseMessage post) =>
+        (await post.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("identifier").GetString()!;
 
     private static bool CarriesIdentifier(JsonElement treatments, string identifier) =>
         treatments.EnumerateArray().Any(t => t.GetProperty("identifier").GetString() == identifier);
@@ -721,7 +816,7 @@ public class TreatmentsIntegrationTests : ApiIntegrationTestBase
             ["app"] = "AAPS",
         });
         post.StatusCode.Should().Be(HttpStatusCode.Created, await post.Content.ReadAsStringAsync());
-        var identifier = V3Result(await post.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("identifier").GetString()!;
+        var identifier = await CreatedIdentifierAsync(post);
 
         (await client.GetAsync($"/api/v3/treatments/{identifier}")).StatusCode.Should().Be(HttpStatusCode.OK);
 
@@ -738,18 +833,66 @@ public class TreatmentsIntegrationTests : ApiIntegrationTestBase
         patched.GetProperty("carbs").GetDouble().Should().Be(18);
 
         (await client.DeleteAsync($"/api/v3/treatments/{identifier}")).IsSuccessStatusCode.Should().BeTrue();
-        (await client.GetAsync($"/api/v3/treatments/{identifier}")).StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await client.GetAsync($"/api/v3/treatments/{identifier}")).StatusCode.Should().Be(HttpStatusCode.Gone);
+    }
+
+    [Fact]
+    public async Task V3PermanentDelete_ErasesTheDocumentFromReadsAndHistoryAndBlocksItsRepost()
+    {
+        var client = CreateAuthenticatedClient();
+        var document = new Dictionary<string, object>
+        {
+            ["eventType"] = "Carb Correction",
+            ["carbs"] = 14,
+            ["created_at"] = DistinctTime(),
+            ["app"] = "AAPS",
+        };
+        var post = await client.PostAsJsonAsync("/api/v3/treatments", document);
+        post.StatusCode.Should().Be(HttpStatusCode.Created, await post.Content.ReadAsStringAsync());
+        var identifier = await CreatedIdentifierAsync(post);
+
+        (await client.DeleteAsync($"/api/v3/treatments/{identifier}?permanent=true")).StatusCode.Should().Be(HttpStatusCode.OK);
+
+        (await client.GetAsync($"/api/v3/treatments/{identifier}")).StatusCode
+            .Should().Be(HttpStatusCode.NotFound, "an erased document is no longer stored");
+        (await client.DeleteAsync($"/api/v3/treatments/{identifier}")).StatusCode.Should().Be(HttpStatusCode.NotFound);
+        await SettleHistoryAsync();
+        CarriesIdentifier(V3Result(await client.GetFromJsonAsync<JsonElement>("/api/v3/treatments/history/0")), identifier)
+            .Should().BeFalse("history never reports an erased document again");
+
+        document["identifier"] = identifier;
+        await client.PostAsJsonAsync("/api/v3/treatments", document);
+        (await client.GetAsync($"/api/v3/treatments/{identifier}")).StatusCode
+            .Should().Be(HttpStatusCode.NotFound, "the erasure's block keeps a re-upload from re-creating it");
     }
 
 
+    [Fact]
+    public async Task V4BolusAtATimeBelowTheMillisecond_ResolvesOnV3ById()
+    {
+        var client = CreateAuthenticatedClient();
+        var createdAt = DistinctTime();
+        var post = await client.PostAsJsonAsync("/api/v4/insulin/boluses", new
+        {
+            timestamp = createdAt.Replace("Z", "4567Z"),
+            insulin = 1.37,
+        });
+        post.IsSuccessStatusCode.Should().BeTrue(await post.Content.ReadAsStringAsync());
+        var bolus = await post.Content.ReadFromJsonAsync<JsonElement>();
+        bolus.GetProperty("timestamp").GetDateTimeOffset().Should().Be(DateTimeOffset.Parse(createdAt));
+
+        var read = await client.GetAsync($"/api/v3/treatments/{bolus.GetProperty("id").GetString()}");
+        read.StatusCode.Should().Be(HttpStatusCode.OK, await read.Content.ReadAsStringAsync());
+        V3Result(await read.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("date").GetInt64()
+            .Should().Be(DateTimeOffset.Parse(createdAt).ToUnixTimeMilliseconds());
+    }
+
     /// <summary>
-    /// AAPS's temp basal lifecycle: POST at start, then PATCH by the identifier the create returned
-    /// when the pump cuts it short, then PATCH again by the identifier the first PATCH returned.
-    /// AAPS stores the identifier from every response, so a PATCH that answers with a different
-    /// identifier than the create re-keys the client to it for every later edit.
+    /// AAPS's temp basal lifecycle: POST at start, then PATCH twice by the identifier the create
+    /// returned when the pump cuts it short. The record keeps that identifier through both edits.
     /// </summary>
     [Fact]
-    public async Task AapsTempBasal_PatchByTheIdentifierTheFirstPatchReturned_UpdatesInPlace()
+    public async Task AapsTempBasal_PatchedTwiceByTheCreatedIdentifier_UpdatesInPlace()
     {
         var client = CreateAuthenticatedClient();
         var createdAt = DistinctTime();
@@ -778,39 +921,57 @@ public class TreatmentsIntegrationTests : ApiIntegrationTestBase
             if (identifier is not null)
             {
                 body["identifier"] = identifier;
-                body["srvCreated"] = mills;
-                body["srvModified"] = mills + 5_000;
             }
             return body;
         }
 
         var post = await client.PostAsJsonAsync("/api/v3/treatments", TempBasal(30 * 60_000));
         post.StatusCode.Should().Be(HttpStatusCode.Created, await post.Content.ReadAsStringAsync());
-        var created = V3Result(await post.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("identifier").GetString()!;
+        var created = await CreatedIdentifierAsync(post);
 
         var first = await client.PatchAsJsonAsync($"/api/v3/treatments/{created}", TempBasal(4_250, created));
         first.StatusCode.Should().Be(HttpStatusCode.OK, await first.Content.ReadAsStringAsync());
-        var firstBody = await first.Content.ReadFromJsonAsync<JsonElement>();
-        var firstIdentifier = firstBody.GetProperty("identifier").GetString()!;
-        firstIdentifier.Should().Be(created, "a PATCH answers with the identifier the record is served under");
-        V3Result(firstBody).GetProperty("identifier").GetString().Should().Be(created);
+        (await first.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("status").GetInt32().Should().Be(200);
+        V3Result(await client.GetFromJsonAsync<JsonElement>($"/api/v3/treatments/{created}"))
+            .GetProperty("identifier").GetString().Should().Be(created, "the record is still served under the identifier the create returned");
 
-        var second = await client.PatchAsJsonAsync($"/api/v3/treatments/{firstIdentifier}", TempBasal(4_250, firstIdentifier));
+        var second = await client.PatchAsJsonAsync($"/api/v3/treatments/{created}", TempBasal(4_250, created));
         second.StatusCode.Should().Be(HttpStatusCode.OK, await second.Content.ReadAsStringAsync());
 
         // An AAPS that already holds the temp basal as a bolus (see Treatment.Insulin) edits it as one
         var phantom = await client.PatchAsJsonAsync($"/api/v3/treatments/{created}", new Dictionary<string, object>
         {
-            ["eventType"] = "Meal Bolus", ["insulin"] = 1.25 * 4_250 / 3_600_000, ["type"] = "NORMAL",
-            ["date"] = mills, ["app"] = "AAPS", ["identifier"] = created,
+            ["eventType"] = "Meal Bolus",
+            ["insulin"] = 1.25 * 4_250 / 3_600_000,
+            ["type"] = "NORMAL",
+            ["date"] = mills,
+            ["app"] = "AAPS",
+            ["identifier"] = created,
         });
         phantom.StatusCode.Should().Be(HttpStatusCode.OK, await phantom.Content.ReadAsStringAsync());
 
-        V3Result(await client.GetFromJsonAsync<JsonElement>($"/api/v3/treatments/{created}"))
-            .GetProperty("eventType").GetString().Should().Be("Temp Basal");
+        var note = await client.PatchAsJsonAsync($"/api/v3/treatments/{created}", new Dictionary<string, object>
+        {
+            ["eventType"] = "Note",
+            ["notes"] = "x",
+            ["identifier"] = created,
+        });
+        note.StatusCode.Should().Be(HttpStatusCode.OK, await note.Content.ReadAsStringAsync());
+
+        var replacedAsNote = TempBasal(60_000, created);
+        replacedAsNote["eventType"] = "Note";
+        replacedAsNote["notes"] = "x";
+        var put = await client.PutAsJsonAsync($"/api/v3/treatments/{created}", replacedAsNote);
+        put.StatusCode.Should().Be(HttpStatusCode.OK, await put.Content.ReadAsStringAsync());
+
+        var served = V3Result(await client.GetFromJsonAsync<JsonElement>($"/api/v3/treatments/{created}"));
+        served.GetProperty("eventType").GetString().Should().Be("Temp Basal");
+        served.TryGetProperty("notes", out var notes).Should().BeFalse("no edit naming another event type is written: {0}", notes);
         var stored = (await TreatmentsAtAsync(createdAt)).Should().ContainSingle().Which;
         stored.EventType.Should().Be("Temp Basal");
-        stored.Duration.Should().BeApproximately(4_250 / 60_000.0, 1e-6, "both PATCHes cut the temp basal to 4.25 s");
+        stored.Notes.Should().BeNull();
+        stored.Duration.Should().Be(0, "AAPS cuts the minutes to whole ones, and reads back what it sent");
+        stored.DurationInMilliseconds.Should().Be(4_250, "both PATCHes cut the temp basal to 4.25 s");
     }
 
     /// <summary>The reads AAPS takes a temp basal from; see <see cref="Treatment.Insulin"/>.</summary>
@@ -832,14 +993,12 @@ public class TreatmentsIntegrationTests : ApiIntegrationTestBase
             ["type"] = "NORMAL",
         });
         post.StatusCode.Should().Be(HttpStatusCode.Created, await post.Content.ReadAsStringAsync());
-        var createdBody = V3Result(await post.Content.ReadFromJsonAsync<JsonElement>());
-        var identifier = createdBody.GetProperty("identifier").GetString()!;
+        var identifier = await CreatedIdentifierAsync(post);
 
         static void CarriesNoInsulin(JsonElement treatment, string read) =>
             (treatment.TryGetProperty("insulin", out var insulin) && insulin.ValueKind != JsonValueKind.Null)
                 .Should().BeFalse("{0} served insulin {1} on a temp basal", read, treatment);
 
-        CarriesNoInsulin(createdBody, "create");
         CarriesNoInsulin(V3Result(await client.GetFromJsonAsync<JsonElement>($"/api/v3/treatments/{identifier}")), "get");
 
         var search = V3Result(await client.GetFromJsonAsync<JsonElement>($"/api/v3/treatments?date$eq={mills}"));
@@ -877,15 +1036,17 @@ public class TreatmentsIntegrationTests : ApiIntegrationTestBase
 
         var resend = await client.PatchAsJsonAsync($"/api/v3/treatments/{identifier}", new Dictionary<string, object>
         {
-            ["eventType"] = "Meal Bolus", ["carbs"] = 65, ["app"] = "AAPS", ["identifier"] = identifier,
+            ["eventType"] = "Meal Bolus",
+            ["carbs"] = 65,
+            ["app"] = "AAPS",
+            ["identifier"] = identifier,
         });
         resend.StatusCode.Should().Be(HttpStatusCode.OK, await resend.Content.ReadAsStringAsync());
 
         var served = (await TreatmentsAtAsync(createdAt)).Should().ContainSingle().Which;
         served.Carbs.Should().Be(65);
         (served.Insulin ?? 0).Should().Be(0);
-        var answered = V3Result(await resend.Content.ReadFromJsonAsync<JsonElement>());
-        answered.GetProperty("carbs").GetDouble().Should().Be(65, "the PATCH answers with the record that survived");
+        (await resend.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("status").GetInt32().Should().Be(200);
     }
 
     #endregion

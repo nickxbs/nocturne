@@ -107,14 +107,7 @@ public partial class TeamRepository
         if (teamId is not { } id)
             return (Refused(TeamAccessRefusal.NotFound), null);
 
-        var locked = (await StaffSubjectsAsync(db, id, ct)).Append(approver.SubjectId).ToHashSet();
-        await db.LockSubjectRowsSharedAsync(locked, ct);
-        await db.LockTenantOwnersAsync(grant.TenantId, ct);
-        await db.LockTeamManagersAsync(id, ct);
-        await db.LockTeamAccessAsync(grant.TenantId, ct);
-
-        var staffSubjects = await StaffSubjectsAsync(db, id, ct);
-        if (!locked.IsSupersetOf(staffSubjects))
+        if (await LockTeamAtSiteAsync(db, grant.TenantId, id, [approver.SubjectId], ct) is not { } staffSubjects)
             return null;
 
         var link = await db.TeamAccessLinks.FirstOrDefaultAsync(l => l.TokenHash == tokenHash, ct);
@@ -139,16 +132,34 @@ public partial class TeamRepository
             return (Refused(narrowing), null);
 
         link.UseCount++;
+        var teamName = await db.Teams.Where(t => t.Id == id).Select(t => t.Name).FirstAsync(ct);
+        var access = await StageAccessAsync(
+            db, id, teamName, grant, roles.Select(r => (r.Id, r.Slug)).ToList(), approver.SubjectId, link.Id, ct);
+        await db.SaveChangesAsync(ct);
+        return (new TeamAccessApproval(access.Id, null), (await TeamReasonChanges.SyncAsync(
+            unit, staffSubjects.Select(subjectId => (grant.TenantId, subjectId)), now, ct)).WithStaffNotices(id, [grant.TenantId]));
+    }
+
+    /// <summary>
+    /// Stages the team's access to <see cref="TeamAccessGrant.TenantId"/> as <paramref name="grant"/> gives it, with
+    /// <paramref name="roles"/>, a <c>team_site_staff</c> row for each of the team's staff, and its row in the site's
+    /// history with the owner who approved it and the link it was approved from, or neither for access the instance
+    /// provisioned. The caller saves, and syncs the staff's team reasons at the site.
+    /// </summary>
+    private static async Task<TeamTenantAccessEntity> StageAccessAsync(
+        NocturneDbContext db, Guid teamId, string teamName, TeamAccessGrant grant, IReadOnlyList<(Guid Id, string Slug)> roles,
+        Guid? approverSubjectId, Guid? linkId, CancellationToken ct)
+    {
         var access = new TeamTenantAccessEntity
         {
             Id = Guid.CreateVersion7(),
-            TeamId = id,
+            TeamId = teamId,
             TenantId = grant.TenantId,
             LimitTo24Hours = grant.LimitTo24Hours,
             AccessEndsAt = grant.AccessEndsAt,
-            ApprovedBySubjectId = approver.SubjectId,
-            CreatedFromLinkId = link.Id,
-            TeamManagesStaff = grant.TeamManagesStaff,
+            ApprovedBySubjectId = approverSubjectId,
+            CreatedFromLinkId = linkId,
+            StaffRule = grant.StaffRule,
             AccessRoles = roles.Select(role => new TeamTenantAccessRoleEntity
             {
                 Id = Guid.CreateVersion7(),
@@ -158,17 +169,14 @@ public partial class TeamRepository
         db.TeamTenantAccess.Add(access);
 
         var staff = await db.TeamMembers.AsNoTracking()
-            .Where(m => m.TeamId == id && m.Kind == TeamMemberKind.Staff)
+            .Where(m => m.TeamId == teamId && m.Kind == TeamMemberKind.Staff)
             .Select(m => new { m.Id, m.SubjectId })
             .ToListAsync(ct);
         foreach (var member in staff)
-            db.TeamSiteStaff.Add(await NewSiteStaffAsync(db, access.Id, member.Id, member.SubjectId, grant.TeamManagesStaff, ct));
+            db.TeamSiteStaff.Add(await NewSiteStaffAsync(db, access.Id, member.Id, member.SubjectId, grant.StaffRule, ct));
 
-        var teamName = await db.Teams.Where(t => t.Id == id).Select(t => t.Name).FirstAsync(ct);
         TeamAudit.StageAccessGiven(db, access, teamName, roles.Select(r => r.Slug));
-        await db.SaveChangesAsync(ct);
-        return (new TeamAccessApproval(access.Id, null), (await TeamReasonChanges.SyncAsync(
-            unit, staffSubjects.Select(subjectId => (grant.TenantId, subjectId)), now, ct)).WithStaffNotices(id, [grant.TenantId]));
+        return access;
     }
 
     /// <summary>
@@ -189,9 +197,11 @@ public partial class TeamRepository
     {
         var membership = await db.TenantMembers.AsNoTracking()
             .LiveAt(now)
-            .Where(m => m.TenantId == tenantId && m.SubjectId == subjectId && m.Tenant!.IsActive)
+            .Where(m => m.TenantId == tenantId && m.SubjectId == subjectId && m.Tenant!.IsActive
+                && AccountOfThisServer.Is(m.Subject!.Kind))
             .Select(m => new
             {
+                m.Subject!.Kind,
                 m.AccessEndsAt,
                 m.LimitTo24Hours,
                 m.DirectPermissions,
@@ -203,13 +213,13 @@ public partial class TeamRepository
             return (OwnerDecision.NotOwner, null);
 
         var row = new TenantMemberAccess(
-            MemberPermissions.Effective(membership.Roles.Select(r => r.Permissions), membership.DirectPermissions).ToHashSet(),
+            MemberPermissions.Effective(membership.Roles.Select(r => r.Permissions), membership.DirectPermissions, membership.Kind).ToHashSet(),
             membership.LimitTo24Hours,
             membership.AccessEndsAt);
-        if (MembershipReasonColumns.DirectAccess(membership.Reasons, row, now) is not { } direct)
+        if (MembershipReasonColumns.DirectAccess(membership.Reasons, row, membership.Kind, now) is not { } direct)
             return (OwnerDecision.AccessFromTeam, null);
 
-        return membership.Roles.Any(r => r.Slug == RoleSeeds.Owner)
+        return TenantOwnership.Holds(membership.Kind, membership.Roles.Select(r => r.Slug))
             ? (OwnerDecision.Decided, direct)
             : (OwnerDecision.NotOwner, null);
     }
@@ -223,7 +233,7 @@ public partial class TeamRepository
     /// <remarks>
     /// Bounded as an approval is (<see cref="LockAccessApprovalAsync"/>), by the editor's direct reason and
     /// credential and never by the link the access was made from, since an edit can give the team more. It
-    /// leaves each staff member's decision and the switch as they are, so it sends no one back to waiting.
+    /// leaves each staff member's decision and the rule as they are, so it sends no one back to waiting.
     /// Takes the rows of the team's staff, the site's owners lock, the team's manager lock and the site's team
     /// access lock (<see cref="MembershipLock"/>). Null, writing nothing, when a staff member joined between
     /// the read of the staff and those locks: the caller runs it again.
@@ -233,14 +243,7 @@ public partial class TeamRepository
         CancellationToken ct)
     {
         var db = unit.Context;
-        var locked = (await StaffSubjectsAsync(db, teamId, ct)).ToHashSet();
-        await db.LockSubjectRowsSharedAsync(locked, ct);
-        await db.LockTenantOwnersAsync(tenantId, ct);
-        await db.LockTeamManagersAsync(teamId, ct);
-        await db.LockTeamAccessAsync(tenantId, ct);
-
-        var staff = await StaffSubjectsAsync(db, teamId, ct);
-        if (!locked.IsSupersetOf(staff))
+        if (await LockTeamAtSiteAsync(db, tenantId, teamId, [], ct) is not { } staff)
             return null;
 
         var (owner, direct) = await DirectOwnerAsync(db, tenantId, editor.SubjectId, now, ct);
@@ -313,6 +316,21 @@ public partial class TeamRepository
             : (roles, limited, null);
     }
 
+    /// <summary>
+    /// Takes the rows of the team's staff and of <paramref name="alsoLock"/>, the site's owners lock, the team's
+    /// manager lock and the site's team access lock, and returns the staff read under them; null as
+    /// <see cref="StaffRows.ReadAgainAsync"/> says.
+    /// </summary>
+    private static async Task<List<Guid>?> LockTeamAtSiteAsync(
+        NocturneDbContext db, Guid tenantId, Guid teamId, IEnumerable<Guid> alsoLock, CancellationToken ct)
+    {
+        var rows = await StaffRows.LockAsync(db, () => StaffSubjectsAsync(db, teamId, ct), alsoLock, ct);
+        await db.LockTenantOwnersAsync(tenantId, ct);
+        await db.LockTeamManagersAsync(teamId, ct);
+        await db.LockTeamAccessAsync(tenantId, ct);
+        return await rows.ReadAgainAsync();
+    }
+
     private static Task<List<Guid>> StaffSubjectsAsync(NocturneDbContext db, Guid teamId, CancellationToken ct) =>
         db.TeamMembers.AsNoTracking()
             .Where(m => m.TeamId == teamId && m.Kind == TeamMemberKind.Staff)
@@ -341,7 +359,8 @@ public partial class TeamRepository
                 a.ApprovedBySubjectId,
                 ApprovedByName = a.ApprovedBy == null ? null : a.ApprovedBy.Name,
                 a.SysCreatedAt,
-                a.TeamManagesStaff,
+                a.StaffRule,
+                StaffReach = a.Team!.StaffReach,
                 Staff = db.TeamSiteStaff
                     .Where(s => s.TeamTenantAccessId == a.Id && s.TeamMember!.Kind == TeamMemberKind.Staff)
                     .OrderBy(s => s.Status != TeamSiteStaffStatus.Pending)
@@ -349,6 +368,7 @@ public partial class TeamRepository
                     .ThenBy(s => s.TeamMemberId)
                     .Select(s => new
                     {
+                        s.Id,
                         s.TeamMember!.SubjectId,
                         DisplayName = s.TeamMember.Subject!.Name,
                         s.Status,
@@ -359,6 +379,19 @@ public partial class TeamRepository
                     .ToList(),
             })
             .ToListAsync(ct);
+        var blocked = (await db.TeamSiteStaff.AsNoTracking()
+                .Where(s => s.TeamTenantAccess!.TenantId == tenantId)
+                .Where(TeamReasons.Blocked)
+                .Select(s => s.TeamMember!.SubjectId)
+                .Distinct()
+                .ToListAsync(ct))
+            .ToHashSet();
+        var inGroup = (await db.TeamSiteStaff.AsNoTracking()
+                .Where(s => s.TeamTenantAccess!.TenantId == tenantId)
+                .Where(TeamReasons.SharesGroup)
+                .Select(s => s.Id)
+                .ToListAsync(ct))
+            .ToHashSet();
         return rows.Select(r => new TenantTeamAccess(
             r.TeamId,
             r.TeamName,
@@ -369,14 +402,38 @@ public partial class TeamRepository
             r.ApprovedBySubjectId,
             r.ApprovedByName,
             DateTime.SpecifyKind(r.SysCreatedAt, DateTimeKind.Utc),
-            r.TeamManagesStaff,
+            r.StaffRule,
+            r.StaffReach,
             r.Staff.Select(s => new TenantTeamStaff(
                 s.SubjectId,
                 s.DisplayName,
                 s.Status,
                 new TeamStaffNarrowing(s.RoleCeilingSlug, s.LimitTo24Hours, Utc(s.EndsAt)),
                 MembershipLiveness.HasEnded(s.EndsAt, now),
-                TeamSuggestableRoles.NameOf(s.RoleCeilingSlug))).ToList())).ToList();
+                TeamSuggestableRoles.NameOf(s.RoleCeilingSlug),
+                blocked.Contains(s.SubjectId),
+                r.StaffReach != TeamStaffReach.EveryPerson && !inGroup.Contains(s.Id))).ToList())).ToList();
+    }
+
+    /// <inheritdoc/>
+    public virtual async Task<IReadOnlyList<TenantTeamStaffBlock>> ListStaffBlocksOfTenantAsync(Guid tenantId, CancellationToken ct)
+    {
+        await using var db = await contexts.CreateForTenantAsync(tenantId, ct);
+        var blocks = await db.TeamSiteBlocks.AsNoTracking()
+            .Where(b => b.TenantId == tenantId)
+            .OrderByDescending(b => b.SysCreatedAt)
+            .ThenBy(b => b.SubjectId)
+            .Select(b => new
+            {
+                b.SubjectId,
+                b.Subject!.Name,
+                b.SysCreatedAt,
+                b.CreatedBySubjectId,
+                CreatedByName = b.CreatedBy == null ? null : b.CreatedBy.Name,
+            })
+            .ToListAsync(ct);
+        return blocks.Select(b => new TenantTeamStaffBlock(
+            b.SubjectId, b.Name, DateTime.SpecifyKind(b.SysCreatedAt, DateTimeKind.Utc), b.CreatedBySubjectId, b.CreatedByName)).ToList();
     }
 
     /// <inheritdoc/>
@@ -408,7 +465,7 @@ public partial class TeamRepository
             await unit.Context.LockTeamStaffNoticesAsync(tenantId, teamId, token);
             var access = await unit.Context.TeamTenantAccess.AsNoTracking()
                 .Where(a => a.TenantId == tenantId && a.TeamId == teamId)
-                .Select(a => new { a.Id, TeamName = a.Team!.Name, a.AccessEndsAt })
+                .Select(a => new { a.Id, TeamName = a.Team!.Name, a.AccessEndsAt, a.StaffRule })
                 .FirstOrDefaultAsync(token);
             if (access is null)
             {
@@ -419,13 +476,13 @@ public partial class TeamRepository
             var waiting = MembershipLiveness.HasEnded(access.AccessEndsAt, now)
                 ? []
                 : await unit.Context.TeamSiteStaff.AsNoTracking()
+                    .Where(TeamReasons.Waits)
                     .Where(s => s.TeamTenantAccessId == access.Id
-                        && s.Status == TeamSiteStaffStatus.Pending
                         && s.TeamMember!.Kind == TeamMemberKind.Staff
                         && (s.TeamMember.EndsAt == null || s.TeamMember.EndsAt > now))
                     .Select(s => s.TeamMember!.SubjectId)
                     .ToListAsync(token);
-            await work(new TeamStaffWaiting(access.TeamName, waiting));
+            await work(new TeamStaffWaiting(access.TeamName, waiting, access.StaffRule == TeamStaffRule.TeamTrusted));
         }, ct);
     }
 
@@ -500,16 +557,16 @@ public partial class TeamRepository
                 a.LimitTo24Hours,
                 a.AccessEndsAt,
                 a.SysCreatedAt,
-                a.TeamManagesStaff,
-                Pending = db.TeamSiteStaff.Count(s => s.TeamTenantAccessId == a.Id && s.Status == TeamSiteStaffStatus.Pending),
-                Declined = db.TeamSiteStaff.Count(s => s.TeamTenantAccessId == a.Id && s.Status == TeamSiteStaffStatus.Declined),
+                a.StaffRule,
+                Pending = db.TeamSiteStaff.Where(s => s.TeamTenantAccessId == a.Id).Count(TeamReasons.Waits),
+                Declined = db.TeamSiteStaff.Where(s => s.TeamTenantAccessId == a.Id).Count(TeamReasons.DeclineApplies),
             })
             .ToListAsync(ct);
         return sites.Select(s => new TeamSiteAccess(
             s.TenantId, s.DisplayName, s.RoleNames, s.LimitTo24Hours, Utc(s.AccessEndsAt),
             MembershipLiveness.HasEnded(s.AccessEndsAt, now),
             DateTime.SpecifyKind(s.SysCreatedAt, DateTimeKind.Utc),
-            s.TeamManagesStaff, s.Pending, s.Declined)).ToList();
+            s.StaffRule, s.Pending, s.Declined)).ToList();
     }
 
     /// <summary>

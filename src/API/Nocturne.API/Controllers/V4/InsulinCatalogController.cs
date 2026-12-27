@@ -23,13 +23,24 @@ namespace Nocturne.API.Controllers.V4;
 public class InsulinCatalogController : ControllerBase
 {
     /// <summary>
-    /// Get all known insulin formulations.
+    /// Get the insulin formulations a person can pick.
     /// </summary>
     [HttpGet("catalog")]
     [RemoteQuery]
     public ActionResult<IReadOnlyList<InsulinFormulation>> GetCatalog()
     {
         return Ok(InsulinCatalog.GetAll());
+    }
+
+    /// <summary>
+    /// Get the catalogue formulation a typed insulin name holds, if any.
+    /// </summary>
+    /// <param name="name">The name a person typed, such as "Humalog" or "NovoLog KwikPen".</param>
+    [HttpGet("catalog/match")]
+    [RemoteQuery]
+    public ActionResult<InsulinNameMatch> GetNameMatch([FromQuery] string? name)
+    {
+        return Ok(new InsulinNameMatch { Formulation = InsulinCatalog.MatchName(name) });
     }
 
     /// <summary>

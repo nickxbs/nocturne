@@ -1,3 +1,4 @@
+using System.Runtime.Serialization;
 using System.Text.Json.Serialization;
 using Nocturne.Core.Models;
 
@@ -26,6 +27,13 @@ internal sealed record ReportResult
     /// </summary>
     public string? TimeZone { get; init; }
 
+    /// <summary>
+    /// Why the report has no <see cref="TimeZone"/>: none is set, the stored one is not recognised, or the lookup
+    /// failed; null when it has one. A host page says what that changes, as its own reports do.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public Nocturne.Core.Models.TimeZoneUnavailableReason? TimeZoneUnavailableReason { get; init; }
+
     public required IReadOnlyList<ReportPanelResult> Panels { get; init; }
 
     /// <summary>Every panel's summary, joined.</summary>
@@ -44,19 +52,19 @@ internal sealed record ReportResult
 internal enum ReportPanelStatus
 {
     /// <summary>Read and resolved.</summary>
-    [JsonStringEnumMemberName("ok")]
+    [EnumMember(Value = "ok"), JsonStringEnumMemberName("ok")]
     Ok,
 
     /// <summary>Not read: the token lacks the scope of the dataset, or of a field or a source the layer needs.</summary>
-    [JsonStringEnumMemberName("not_permitted")]
+    [EnumMember(Value = "not_permitted"), JsonStringEnumMemberName("not_permitted")]
     NotPermitted,
 
     /// <summary>Not finished within the report's time limit.</summary>
-    [JsonStringEnumMemberName("timed_out")]
+    [EnumMember(Value = "timed_out"), JsonStringEnumMemberName("timed_out")]
     TimedOut,
 
     /// <summary>The dataset failed; the other panels and layers are still drawn.</summary>
-    [JsonStringEnumMemberName("failed")]
+    [EnumMember(Value = "failed"), JsonStringEnumMemberName("failed")]
     Failed,
 }
 
@@ -76,6 +84,10 @@ internal sealed record ReportPanelResult
 
     /// <summary>The resolved range, Unix milliseconds.</summary>
     public required ReportWindow Window { get; init; }
+
+    /// <summary>The separate periods the panel's figures cover, where <see cref="Window"/> also holds time between them; empty where none was read, null for one period.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<ReportWindow>? Periods { get; init; }
 
     /// <summary>A figures, table or comparison panel's dataset; null for a chart.</summary>
     public string? Dataset { get; init; }
@@ -140,25 +152,31 @@ internal sealed record ReportPanelResult
 }
 
 /// <summary>One track of a chart: its layers over its horizontal axis.</summary>
+/// <param name="Id">The track's id in the spec.</param>
+/// <param name="Title">
+/// The title the spec gives it. For a track without one, the names of the layers it draws on an axis when the chart has
+/// several tracks, else null.
+/// </param>
 /// <param name="Height">The track's share of the chart's height.</param>
 /// <param name="XKind">
 /// The axis every layer of the track is drawn along (<see cref="ReportAxes"/>); a layer along days on a track along time
 /// covers each day from its midnight.
 /// </param>
+/// <param name="Layers">The track's layers in the spec's order, one that could not be shown included.</param>
 internal sealed record ReportTrackResult(string Id, string? Title, double Height, ReportXKind XKind, IReadOnlyList<ReportLayerResult> Layers);
 
 /// <summary>Which vertical axis a layer is drawn on.</summary>
 [JsonConverter(typeof(JsonStringEnumConverter<ReportAxisSide>))]
 internal enum ReportAxisSide
 {
-    [JsonStringEnumMemberName("left")]
+    [EnumMember(Value = "left"), JsonStringEnumMemberName("left")]
     Left,
 
-    [JsonStringEnumMemberName("right")]
+    [EnumMember(Value = "right"), JsonStringEnumMemberName("right")]
     Right,
 
     /// <summary>Markers and spans: drawn with no axis.</summary>
-    [JsonStringEnumMemberName("none")]
+    [EnumMember(Value = "none"), JsonStringEnumMemberName("none")]
     None,
 }
 

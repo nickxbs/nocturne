@@ -11,7 +11,7 @@ using Nocturne.API.Multitenancy;
 using Nocturne.API.Services.Alerts;
 using Nocturne.API.Services.Alerts.Engines;
 using Nocturne.API.Services.Audit;
-using Nocturne.API.Tests.TestDoubles;
+using Nocturne.Tests.Shared.Logging;
 using Nocturne.Core.Contracts.Alerts;
 using Nocturne.Core.Contracts.Audit;
 using Nocturne.Core.Contracts.Glucose;
@@ -46,22 +46,9 @@ public class LostEvaluationPostgresTests(LostEvaluationPostgresTests.Database da
     private static readonly TimeSpan PastGrace = AlertSweepJob.LostEvaluationGrace + TimeSpan.FromSeconds(1);
     private const string LostWarning = "No evaluation of the reading";
     private const string FirstRecord = "no evaluation was recorded for the tenant before";
-    private const string Low = """{"direction":"below","value":70}""";
+    private const string Low = """{"schema_version":2,"operator":"<","value":70}""";
 
-    public sealed class Database : IAsyncLifetime
-    {
-        public string AppConnectionString { get; private set; } = string.Empty;
-        public string MigratorConnectionString { get; private set; } = string.Empty;
-
-        public async Task InitializeAsync()
-        {
-            var database = await SharedPostgres.CreateMigratedDatabaseAsync("lost_evaluation");
-            AppConnectionString = database.AppConnectionString;
-            MigratorConnectionString = database.MigratorConnectionString;
-        }
-
-        public Task DisposeAsync() => Task.CompletedTask;
-    }
+    public sealed class Database() : MigratedDatabase("lost_evaluation");
 
     /// <summary>
     /// An engine that can fail the next evaluation, or hold every evaluation until released, as a
@@ -73,11 +60,18 @@ public class LostEvaluationPostgresTests(LostEvaluationPostgresTests.Database da
             AlertRuleSnapshot rule, SensorContext context, AlertEngineOptions options, CancellationToken ct)
         {
             if (tenant.Hold is { } hold)
+            {
+                Interlocked.Increment(ref tenant.Held);
                 await hold.Task.WaitAsync(ct);
+            }
+
             if (tenant.AlwaysThrow || Interlocked.Exchange(ref tenant.ThrowNext, 0) == 1)
                 throw new InvalidOperationException("The engine failed");
             return await inner.EvaluateRuleAsync(rule, context, options, ct);
         }
+
+        public Task<bool> HoldsAsync(AlertRuleSnapshot rule, SensorContext context, CancellationToken ct) =>
+            inner.HoldsAsync(rule, context, ct);
 
         public Task<bool> EvaluateSnoozeAsync(Guid ruleId, JsonElement conditions, SensorContext context, CancellationToken ct) =>
             inner.EvaluateSnoozeAsync(ruleId, conditions, context, ct);
@@ -91,11 +85,11 @@ public class LostEvaluationPostgresTests(LostEvaluationPostgresTests.Database da
     {
         public Task<AlertPassOutcome> EvaluateRulesAsync(
             IReadOnlyList<AlertRuleSnapshot> rules, IReadOnlySet<Guid> enabledRuleIds, SensorContext context,
-            long? readAt, CancellationToken ct)
+            long readAt, bool runsAgain, CancellationToken ct)
         {
             lock (tenant.Passes)
                 tenant.Passes.Add(context.LatestTimestamp);
-            return inner.EvaluateRulesAsync(rules, enabledRuleIds, context, readAt, ct);
+            return inner.EvaluateRulesAsync(rules, enabledRuleIds, context, readAt, runsAgain, ct);
         }
     }
 
@@ -131,6 +125,9 @@ public class LostEvaluationPostgresTests(LostEvaluationPostgresTests.Database da
         public bool AlwaysThrow;
         public TaskCompletionSource? Hold;
 
+        /// <summary>How many evaluations have reached <see cref="Hold"/>.</summary>
+        public int Held;
+
         public Tenant()
         {
             Canonical
@@ -140,6 +137,7 @@ public class LostEvaluationPostgresTests(LostEvaluationPostgresTests.Database da
                 .Setup(c => c.GetLatestAsync(It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync((DateTime notAfter, CancellationToken _) =>
                     Readings.Where(r => r.Timestamp <= notAfter).MaxBy(r => r.Timestamp));
+            Canonical.LooksBackOver(() => Readings);
             Canonical
                 .Setup(c => c.GetRecentAsync(It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync((DateTime since, CancellationToken _) =>
@@ -214,7 +212,7 @@ public class LostEvaluationPostgresTests(LostEvaluationPostgresTests.Database da
             var opened = new Mock<IExcursionOpenedHandler>();
             opened
                 .Setup(h => h.HandleOpenedAsync(
-                    It.IsAny<AlertRuleSnapshot>(), It.IsAny<Guid>(), It.IsAny<SensorContext>(), It.IsAny<Guid>(),
+                    It.IsAny<AlertRuleSnapshot>(), It.IsAny<Guid>(), It.IsAny<DateTime>(), It.IsAny<SensorContext>(), It.IsAny<Guid>(),
                     It.IsAny<bool>(), It.IsAny<IReadOnlyList<AlertMetPoint>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
                 .Callback(() => Interlocked.Increment(ref tenant.Openings))
                 .Returns(Task.CompletedTask);
@@ -238,10 +236,7 @@ public class LostEvaluationPostgresTests(LostEvaluationPostgresTests.Database da
             services.AddSingleton(enricher.Object);
             services.AddSingleton(opened.Object);
             services.AddSingleton(Mock.Of<IExcursionResolutionHandler>());
-            services.AddSingleton(Mock.Of<IUnevaluableRuleNotice>());
-            services.AddSingleton(Mock.Of<IClockAnomalyNotice>());
-            services.AddSingleton(Mock.Of<IAlertChannelNotice>());
-            services.AddSingleton(NoHeldRules.Notice());
+            services.AddSweepServices();
             services.AddSingleton<AlertEngineErrors>();
             services.AddSingleton<ConditionVersionLog>();
             services.AddSingleton<NotTrueRecordingFloor>();
@@ -285,14 +280,7 @@ public class LostEvaluationPostgresTests(LostEvaluationPostgresTests.Database da
         await using (var conn = new NpgsqlConnection(database.MigratorConnectionString))
         {
             await conn.OpenAsync();
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-                VALUES (@id, @slug, 'lost-evaluation', true, now(), now())
-                """;
-            cmd.Parameters.Add(new NpgsqlParameter("@id", tenant));
-            cmd.Parameters.Add(new NpgsqlParameter("@slug", $"lost-{tenant:N}"));
-            await cmd.ExecuteNonQueryAsync();
+            await conn.SeedTenantAsync(tenant, $"lost-{tenant:N}", "lost-evaluation");
         }
 
         var rule = Guid.CreateVersion7();
@@ -323,6 +311,47 @@ public class LostEvaluationPostgresTests(LostEvaluationPostgresTests.Database da
         e.Level == LogLevel.Information && e.Message.Contains(FirstRecord));
 
     private static int LostLogs(Tenant tenant) => Warnings(tenant) + FirstRecords(tenant);
+
+    /// <summary>
+    /// A connector stores the last reading of a pump that fell silent six hours ago, a low one
+    /// (<see cref="StoredAfterSilence"/>). It opens no alert at its write nor in a sweep, and the next low
+    /// that is current opens one. A rule that takes readings up to a day old does the same. Any other late
+    /// reading is judged as it arrives.
+    /// </summary>
+    [NativeTheory]
+    [InlineData(true, null)]
+    [InlineData(true, 1440)]
+    [InlineData(false, null)]
+    public async Task A_low_reading_of_a_silent_pump_opens_no_alert_and_the_next_current_low_does(bool silent, int? freshness)
+    {
+        var tenant = await SeedAsync();
+        await using (var db = Context(tenant.Id))
+        {
+            (await db.AlertRules.SingleAsync(r => r.Id == tenant.RuleId)).GlucoseFreshnessMinutes = freshness;
+            await db.SaveChangesAsync();
+        }
+
+        var process = tenant.Process();
+        var old = tenant.Store(mgdl: 55, at: Stored.AddHours(-6));
+        if (silent)
+            StoredAfterSilence.Mark(old);
+
+        await process.WriteEvaluationAsync();
+        await process.SweepAsync(Stored + PastGrace);
+
+        tenant.PassesOf(old).Should().BeGreaterThan(0);
+        tenant.Openings.Should().Be(silent ? 0 : 1);
+        if (!silent)
+            return;
+
+        var next = Stored.AddMinutes(5);
+        tenant.Time.SetUtcNow(next);
+        tenant.Store(mgdl: 60, storedAt: next);
+        await process.WriteEvaluationAsync();
+
+        tenant.Openings.Should().Be(1);
+        (await tenant.ExcursionsAsync()).Should().Be(1);
+    }
 
     [NativeFact]
     public async Task An_evaluation_lost_before_it_ran_is_made_good_by_the_first_sweep_past_the_grace()
@@ -418,7 +447,7 @@ public class LostEvaluationPostgresTests(LostEvaluationPostgresTests.Database da
         tenant.Hold = hold;
 
         var write = writer.WriteEvaluationAsync();
-        await WaitForPassAsync(tenant, low);
+        await WaitForHeldPassAsync(tenant);
         tenant.Hold = null;
         await sweeper.SweepAsync(Stored + PastGrace);
         tenant.Openings.Should().Be(1);
@@ -459,7 +488,7 @@ public class LostEvaluationPostgresTests(LostEvaluationPostgresTests.Database da
         using var abandon = new CancellationTokenSource();
 
         var write = process.WriteEvaluationAsync(abandon.Token);
-        await WaitForPassAsync(tenant, low);
+        await WaitForHeldPassAsync(tenant);
         tenant.Hold = null;
         await abandon.CancelAsync();
         await write.Awaiting(t => t).Should().ThrowAsync<OperationCanceledException>("the shutdown stops the pass");
@@ -604,7 +633,7 @@ public class LostEvaluationPostgresTests(LostEvaluationPostgresTests.Database da
     public async Task A_trend_rate_corrected_at_the_same_timestamp_whose_evaluation_was_lost_is_evaluated_by_the_sweep()
     {
         var tenant = await SeedAsync(
-            condition: AlertConditionType.RateOfChange, conditionParams: """{"direction":"falling","rate":2}""");
+            condition: AlertConditionType.RateOfChange, conditionParams: """{"schema_version":2,"operator":"<=","value":-2}""");
         var reading = tenant.Store(mgdl: 100, trendRate: -0.5);
         var process = tenant.Process();
         await process.WriteEvaluationAsync();
@@ -628,7 +657,7 @@ public class LostEvaluationPostgresTests(LostEvaluationPostgresTests.Database da
         tenant.Hold = hold;
 
         var write = process.WriteEvaluationAsync();
-        await WaitForPassAsync(tenant, low);
+        await WaitForHeldPassAsync(tenant);
 
         await process.WriteEvaluationAsync();
         tenant.PassesOf(low).Should().Be(1, "the repeat is refused the claim");
@@ -658,7 +687,7 @@ public class LostEvaluationPostgresTests(LostEvaluationPostgresTests.Database da
         tenant.Hold = hold;
 
         var write = process.WriteEvaluationAsync();
-        await WaitForPassAsync(tenant, low);
+        await WaitForHeldPassAsync(tenant);
         await process.SweepAsync(Stored + PastGrace);
         LostLogs(tenant).Should().Be(0, "the write's pass still holds the claim, so the sweep evaluated nothing");
 
@@ -758,15 +787,51 @@ public class LostEvaluationPostgresTests(LostEvaluationPostgresTests.Database da
     {
         await using var conn = new NpgsqlConnection(database.MigratorConnectionString);
         await conn.OpenAsync();
+        await conn.PinTenantAsync(tenant.Id);
         await using var cmd = conn.CreateCommand();
         cmd.CommandText = $"""
-            SELECT set_config('app.current_tenant_id', '{tenant.Id}', false);
             UPDATE alert_rules SET {column} = @value WHERE id = '{tenant.RuleId}';
             """;
         cmd.Parameters.Add(new NpgsqlParameter("@value", value));
         await cmd.ExecuteNonQueryAsync();
     }
 
-    private static Task WaitForPassAsync(Tenant tenant, SensorGlucose reading) =>
-        Eventually.UntilAsync("the write's pass to begin", () => tenant.PassesOf(reading) > 0);
+    /// <summary>
+    /// Waits until the write's pass is held in the engine. A pass that has only begun has not read
+    /// <see cref="Tenant.Hold"/> yet, and would run on through one cleared before it does.
+    /// </summary>
+    private static Task WaitForHeldPassAsync(Tenant tenant) =>
+        Eventually.UntilAsync("the write's pass to be held", () => Volatile.Read(ref tenant.Held) > 0);
+
+    /// <summary>
+    /// While the primary CGM reads 84 the other CGM's low opens nothing. Nothing is written when the primary falls
+    /// silent, so the sweep is what evaluates the reading alerts fall back to.
+    /// </summary>
+    [NativeFact]
+    public async Task A_low_of_another_cgm_opens_by_the_first_sweep_after_the_primary_stopped_sending()
+    {
+        var tenant = await SeedAsync();
+        var dexcom = tenant.Store(mgdl: 84);
+        tenant.Canonical
+            .Setup(c => c.GetPrimaryAsync(It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((DateTime now, CancellationToken _) => now - dexcom.Timestamp <= TimeSpan.FromMinutes(12) ? dexcom : null);
+        var process = tenant.Process();
+        var libre = tenant.Store(mgdl: 62, storedAt: Stored.AddMinutes(10));
+
+        tenant.Time.SetUtcNow(new DateTimeOffset(Stored.AddMinutes(10)));
+        await process.WriteEvaluationAsync();
+        await process.SweepAsync(Stored.AddMinutes(12));
+        tenant.Openings.Should().Be(0);
+        tenant.PassesOf(libre).Should().Be(0);
+
+        await process.SweepAsync(Stored.AddMinutes(12.5));
+        tenant.PassesOf(libre).Should().Be(1);
+        tenant.Openings.Should().Be(1);
+
+        // A reading of the primary dated before the other's is the current one again.
+        dexcom = tenant.Store(mgdl: 82, storedAt: Stored.AddMinutes(13), at: Stored.AddMinutes(9));
+        tenant.Time.SetUtcNow(new DateTimeOffset(Stored.AddMinutes(13)));
+        await process.WriteEvaluationAsync();
+        tenant.PassesOf(dexcom).Should().Be(1);
+    }
 }

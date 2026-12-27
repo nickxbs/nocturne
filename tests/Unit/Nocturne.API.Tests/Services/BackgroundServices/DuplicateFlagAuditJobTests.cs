@@ -3,7 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Nocturne.API.Services.BackgroundServices;
-using Nocturne.API.Tests.TestDoubles;
+using Nocturne.Tests.Shared.Logging;
 using Nocturne.Core.Contracts.Infrastructure;
 using Nocturne.Core.Contracts.Jobs;
 using Nocturne.Core.Contracts.Multitenancy;
@@ -30,7 +30,7 @@ public class DuplicateFlagAuditJobTests
         var outcome = await RunAsync(active: true);
 
         _logger.Warnings.Should().HaveCount(2);
-        _logger.Warnings.Should().ContainSingle(m => m.Contains("SensorGlucose")
+        _logger.Warnings.Should().ContainSingle(m => m.Contains("tenant t in SensorGlucose")
             && m.Contains("3 flagged with no non-primary link") && m.Contains("5 with a non-primary link not flagged")
             && m.Contains("8 repaired"));
         _logger.Warnings.Should().ContainSingle(m => m.Contains("StateSpan") && m.Contains("0 repaired"));
@@ -45,17 +45,14 @@ public class DuplicateFlagAuditJobTests
         var outcome = await RunAsync(active: true);
 
         _logger.Entries.Should().OnlyContain(e => e.Level <= LogLevel.Debug);
+        _logger.Messages.Should().ContainSingle().Which.Should().Contain("agree with their links for tenant t");
         outcome.Should().Be(JobOutcome.Resume(null, Now + TimeSpan.FromDays(1)));
     }
 
+    /// <summary>An inactive tenant's row is left to the scheduler, which does not claim it.</summary>
     [Fact]
-    public async Task An_inactive_tenant_is_parked_without_an_audit()
-    {
-        var outcome = await RunAsync(active: false);
-
-        _dedup.VerifyNoOtherCalls();
-        outcome.Should().Be(JobOutcome.Resume(null, Now + IScheduledJob.InactiveTenantRecheck));
-    }
+    public void An_inactive_tenants_row_is_not_claimed() =>
+        new DuplicateFlagAuditJob(_logger).SkipsInactiveTenants.Should().BeTrue();
 
     [Fact]
     public void The_audit_is_enrolled_per_tenant_and_spread_over_its_day()
@@ -72,8 +69,8 @@ public class DuplicateFlagAuditJobTests
     private async Task<JobOutcome> RunAsync(bool active)
     {
         await using var services = new ServiceCollection().AddSingleton(_dedup.Object).BuildServiceProvider();
-        var tenant = new TenantContext(Guid.CreateVersion7(), "t", "T", active, IsDemo: false);
+        var context = new TenantContext(Guid.CreateVersion7(), "t", "T", active, IsDemo: false);
         return await new DuplicateFlagAuditJob(_logger)
-            .RunAsync(new JobRun(tenant, null, 0, services, Now), CancellationToken.None);
+            .RunAsync(new JobRun(context, null, 0, services, Now), CancellationToken.None);
     }
 }

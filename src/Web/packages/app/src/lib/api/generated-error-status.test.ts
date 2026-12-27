@@ -1,19 +1,22 @@
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, it, expect } from "vitest";
-import { transformWithEsbuild } from "vite";
-import { error, isHttpError, isRedirect, redirect } from "@sveltejs/kit";
-import config from "../../../../../remote-codegen.config";
+import { error, isHttpError } from "@sveltejs/kit";
+import config from "@nocturne/web-test-sources/remote-codegen-config";
 import {
   describeSubmitError,
   errorCode,
+  errorFields,
   errorIssues,
   errorMessage,
   errorStatus,
 } from "../forms/submit-error";
 import { missingItemError, rateLimitedError } from "../forms/submit-messages.svelte";
 import { remoteErrorMessage } from "./remote-error";
-import { parseCode, parseErrorBody, parseIssues } from "./error-body";
+import { isApiOutage } from "#lib/api/api-outage.js";
+import { compileArm } from "#lib/test-utils/compile-arm.js";
+import { signInLocals } from "#lib/test-utils/sign-in-locals.js";
+import { parseCode, parseErrorBody, parseFieldErrors, parseIssues } from "./error-body";
 import {
   EmailConfirmationClient,
   TotpSetupFailure,
@@ -22,42 +25,48 @@ import {
 import {
   describeTotpSetupError,
   describeTotpSetupStartError,
-  TOTP_SETUP_FALLBACK,
-  TOTP_SETUP_START_FALLBACK,
-} from "../components/account/totp-errors";
+  totpSetupFallback,
+  totpSetupStartFallback,
+} from "../components/account/totp-errors.svelte";
+
+type FlattenArm = (
+  err: unknown,
+  status: unknown,
+  error: typeof import("@sveltejs/kit").error,
+  parseErrorBody: typeof import("./error-body").parseErrorBody,
+  parseIssues: typeof import("./error-body").parseIssues,
+  parseCode: typeof import("./error-body").parseCode,
+  parseFieldErrors: typeof import("./error-body").parseFieldErrors,
+  logged: unknown[]
+) => never;
+
+const flatten = await compileArm<FlattenArm>(
+  "err, status, error, parseErrorBody, parseIssues, parseCode, parseFieldErrors, logged",
+  config.errorHandling.on500("get invite info", "logged.push(status)")
+);
 
 /**
  * What a failed API call looks like by the time a page sees it.
  *
- * Every generated remote function ends in the catch block
- * openapi-remote-codegen 0.5.0 writes: the status is read off the thrown value,
- * 401 and 403 get a line each, and everything else falls to
- * {@link config.errorHandling.on500} — which is ours. A status `on500` does not
- * name is flattened to a 500 and never reaches the browser, so a page cannot
- * tell "you were throttled" from "this failed". These run the real `on500`
- * source, compiled the way the build compiles the generated file, over the
- * shape NSwag actually throws — not a hand-built `{ status }`.
+ * Every generated remote function ends in the catch block openapi-remote-codegen writes: the status
+ * is read off the thrown value, 401 and 403 get a line each, and everything else falls to
+ * {@link config.errorHandling.on500}, which is ours. A 5xx or a failure with no status is flattened
+ * to a 500 and never reaches the browser, so a page that got one cannot tell "you were throttled"
+ * from "this failed". These run the real `on500` source, compiled the way the build compiles the
+ * generated file, over the shape NSwag actually throws, not a hand-built `{ status }`.
  */
-async function crossTheBoundary(thrown: unknown): Promise<unknown> {
-  const compiled = await transformWithEsbuild(
-    `(err, status, error, parseErrorBody, parseIssues, parseCode) => { ${config.errorHandling.on500("get invite info")}; }`,
-    "on500.ts",
-    { loader: "ts" }
-  );
-  const source = compiled.code.trim().replace(/;$/, "");
-
-  // The helpers are passed in because the real arm reaches them by import.
-  const flatten: (
-    err: unknown,
-    status: unknown,
-    error: typeof import("@sveltejs/kit").error,
-    parseErrorBody: typeof import("./error-body").parseErrorBody,
-    parseIssues: typeof import("./error-body").parseIssues,
-    parseCode: typeof import("./error-body").parseCode
-  ) => never = new Function(`return ${source}`)();
-
+async function crossTheBoundary(thrown: unknown, logged: unknown[] = []): Promise<unknown> {
   try {
-    flatten(thrown, errorStatus(thrown), error, parseErrorBody, parseIssues, parseCode);
+    flatten(
+      thrown,
+      errorStatus(thrown),
+      error,
+      parseErrorBody,
+      parseIssues,
+      parseCode,
+      parseFieldErrors,
+      logged
+    );
   } catch (crossed) {
     return crossed;
   }
@@ -66,25 +75,20 @@ async function crossTheBoundary(thrown: unknown): Promise<unknown> {
 }
 
 /**
- * The two messages the generated client puts on an `ApiException`: the first
- * for a status the operation declares no response type for, and the second for
- * one it declares but whose body came back empty or unparsed, as a bare
- * `NotFound()` does. The rate limiter's 429 reads the first on an operation that
- * declares none, and is thrown as the parsed problem document on one that
- * declares `ProblemDetails`.
+ * The two messages the generated client puts on an `ApiException`: the first for a status the
+ * operation declares no response type for, and the second for one it declares but whose body came
+ * back empty or unparsed, as a bare `NotFound()` does. The rate limiter's 429 reads the first on an
+ * operation that declares none, and is thrown as the parsed problem document on one that declares
+ * `ProblemDetails`.
  */
 const UNDECLARED_STATUS_MESSAGE = "An unexpected server error occurred.";
 const DECLARED_STATUS_MESSAGE = "A server side error occurred.";
 
 /**
- * NSwag's ApiException. The body arrives as unparsed text on `response`, and
- * the message is NSwag's own rather than anything the server wrote.
+ * NSwag's ApiException. The body arrives as unparsed text on `response`, and the message is NSwag's
+ * own rather than anything the server wrote.
  */
-function nswagApiException(
-  status: number,
-  body: string,
-  message = UNDECLARED_STATUS_MESSAGE
-) {
+function nswagApiException(status: number, body: string, message = UNDECLARED_STATUS_MESSAGE) {
   return Object.assign(new Error(message), {
     status,
     response: body,
@@ -93,9 +97,9 @@ function nswagApiException(
 }
 
 /**
- * An RFC-7807 body, which NSwag throws as the parsed object itself when the
- * operation declares a typed error response. `title` is the status phrase;
- * `detail` is the sentence saying what went wrong.
+ * An RFC-7807 body, which NSwag throws as the parsed object itself when the operation declares a
+ * typed error response. `title` is the status phrase; `detail` is the sentence saying what went
+ * wrong.
  */
 function problemDetails(status: number, detail: string, title = "Not Found") {
   return {
@@ -107,9 +111,8 @@ function problemDetails(status: number, detail: string, title = "Not Found") {
 }
 
 /**
- * A SvelteKit `HttpError`, which is what the refresh of an invalidated query
- * throws from inside the same `try` as the client call. Its reason lives on
- * `body.message` and nowhere else.
+ * A SvelteKit `HttpError`, which is what the refresh of an invalidated query throws from inside the
+ * same `try` as the client call. Its reason lives on `body.message` and nowhere else.
  */
 function refusal(status: number, message: string): unknown {
   try {
@@ -146,14 +149,12 @@ describe("the status a generated remote function lets through", () => {
           headers: { "content-type": "application/problem+json" },
         }),
     };
-    const thrown = await new EmailConfirmationClient("http://api.test", http)
-      .send()
-      .then(
-        () => {
-          throw new Error("send resolved for a 429");
-        },
-        (err: unknown) => err
-      );
+    const thrown = await new EmailConfirmationClient("http://api.test", http).send().then(
+      () => {
+        throw new Error("send resolved for a 429");
+      },
+      (err: unknown) => err
+    );
 
     expect(errorStatus(thrown)).toBe(429);
 
@@ -173,57 +174,98 @@ describe("the status a generated remote function lets through", () => {
   it("reads as throttled on the invite page, not as a dead invite", async () => {
     const crossed = await crossTheBoundary(nswagApiException(429, RATE_LIMIT_BODY));
 
-    expect(
-      describeSubmitError(
-        crossed,
-        "This invite link is invalid or has expired."
-      )
-    ).toBe(rateLimitedError());
+    expect(describeSubmitError(crossed, "This invite link is invalid or has expired.")).toBe(
+      rateLimitedError()
+    );
   });
 
   it("reads as throttled where a scope refusal would name a permission", async () => {
     const crossed = await crossTheBoundary(nswagApiException(429, RATE_LIMIT_BODY));
 
-    expect(remoteErrorMessage(crossed, "You need alerts.readwrite.")).toBe(
-      rateLimitedError()
-    );
+    expect(remoteErrorMessage(crossed, "You need alerts.readwrite.")).toBe(rateLimitedError());
+  });
+
+  it("logs only an error it flattens to a 500, not a status it forwards", async () => {
+    const forwarded: unknown[] = [];
+    for (const status of [400, 404, 409, 410, 422, 429])
+      await crossTheBoundary(problemDetails(status, "Refused"), forwarded);
+    expect(forwarded).toEqual([]);
+
+    const flattened: unknown[] = [];
+    await crossTheBoundary(nswagApiException(500, ""), flattened);
+    await crossTheBoundary(nswagApiException(503, ""), flattened);
+    await crossTheBoundary(new TypeError("fetch failed"), flattened);
+    expect(flattened).toEqual([500, 503, undefined]);
+  });
+
+  it.each([410, 422, 499])(
+    "forwards a %i it does not name with its own status, not as an outage",
+    async (status) => {
+      const crossed = await crossTheBoundary(
+        problemDetails(status, "This share link has ended.", "Gone")
+      );
+
+      expect(isHttpError(crossed) && crossed.status).toBe(status);
+      expect(isApiOutage(crossed)).toBe(false);
+    }
+  );
+
+  it("carries the reason and code of a 4xx it does not name", async () => {
+    const crossed = await crossTheBoundary({
+      ...problemDetails(410, "This share link has ended.", "Gone"),
+      code: "share_link_ended",
+    });
+
+    expect(errorMessage(crossed)).toBe("This share link has ended.");
+    expect(errorCode(crossed)).toBe("share_link_ended");
+  });
+
+  it("gives a 4xx it does not name a message of its own when the body carries none", async () => {
+    const crossed = await crossTheBoundary({ status: 410 });
+
+    expect(errorStatus(crossed)).toBe(410);
+    expect(errorMessage(crossed)).toBe("Request failed (410)");
+  });
+
+  it.each([
+    ["a 500", nswagApiException(500, "")],
+    ["a 503", nswagApiException(503, "")],
+    ["a 302", { status: 302 }],
+    ["an unreachable API", new TypeError("fetch failed")],
+  ])("flattens %s to a 500 that reads as an outage", async (_name, thrown) => {
+    const crossed = await crossTheBoundary(thrown);
+
+    expect(errorStatus(crossed)).toBe(500);
+    expect(isApiOutage(crossed)).toBe(true);
   });
 
   it("forwards a 404 rather than flattening it to a 500", async () => {
-    const crossed = await crossTheBoundary(
-      problemDetails(404, "Data source not found: dexcom")
-    );
+    const crossed = await crossTheBoundary(problemDetails(404, "Data source not found: dexcom"));
 
     expect(isHttpError(crossed) && crossed.status).toBe(404);
   });
 
   it("forwards a 404 whose body is empty, as `NotFound()` sends it", async () => {
-    const crossed = await crossTheBoundary(
-      nswagApiException(404, "", DECLARED_STATUS_MESSAGE)
-    );
+    const crossed = await crossTheBoundary(nswagApiException(404, "", DECLARED_STATUS_MESSAGE));
 
     expect(isHttpError(crossed) && crossed.status).toBe(404);
     expect(JSON.stringify(crossed)).not.toContain("error occurred");
   });
 
   it("leaves a dialog its own wording for a resource that is already gone", async () => {
-    const crossed = await crossTheBoundary(
-      nswagApiException(404, "", DECLARED_STATUS_MESSAGE)
-    );
+    const crossed = await crossTheBoundary(nswagApiException(404, "", DECLARED_STATUS_MESSAGE));
 
-    expect(
-      describeSubmitError(crossed, "This data source is already gone.")
-    ).toBe("This data source is already gone.");
+    expect(describeSubmitError(crossed, "This data source is already gone.")).toBe(
+      "This data source is already gone."
+    );
   });
 
   it("does not read as a missing permission when an id is stale", async () => {
-    const crossed = await crossTheBoundary(
-      nswagApiException(404, "", DECLARED_STATUS_MESSAGE)
-    );
+    const crossed = await crossTheBoundary(nswagApiException(404, "", DECLARED_STATUS_MESSAGE));
 
-    expect(
-      remoteErrorMessage(crossed, "Changing alerts requires alerts.readwrite.")
-    ).toBe(missingItemError());
+    expect(remoteErrorMessage(crossed, "Changing alerts requires alerts.readwrite.")).toBe(
+      missingItemError()
+    );
   });
 
   it("keeps a 404 detail that echoes back an id out of what it forwards", async () => {
@@ -247,11 +289,7 @@ describe("the status a generated remote function lets through", () => {
 
   it("names the field a validation failure came from, not the summary above it", async () => {
     const crossed = await crossTheBoundary({
-      ...problemDetails(
-        400,
-        "One or more validation errors occurred.",
-        "Bad Request"
-      ),
+      ...problemDetails(400, "One or more validation errors occurred.", "Bad Request"),
       errors: { ids: ["The ids field is required."] },
     });
 
@@ -261,9 +299,7 @@ describe("the status a generated remote function lets through", () => {
   });
 
   it("forwards the message when an invalidated query's refresh is what failed", async () => {
-    const crossed = await crossTheBoundary(
-      refusal(409, "Another device changed this entry.")
-    );
+    const crossed = await crossTheBoundary(refusal(409, "Another device changed this entry."));
 
     expect(describeSubmitError(crossed, "Couldn't save your changes.")).toBe(
       "Another device changed this entry."
@@ -273,16 +309,11 @@ describe("the status a generated remote function lets through", () => {
   it("recovers the reason from a body NSwag left unparsed", async () => {
     // The reason exists only as raw text on `response`; see `#lib/api/error-body.js`.
     const crossed = await crossTheBoundary(
-      nswagApiException(
-        409,
-        JSON.stringify(problemDetails(409, "Already redeemed.", "Conflict"))
-      )
+      nswagApiException(409, JSON.stringify(problemDetails(409, "Already redeemed.", "Conflict")))
     );
 
     expect(errorStatus(crossed)).toBe(409);
-    expect(describeSubmitError(crossed, "Couldn't save your changes.")).toBe(
-      "Already redeemed."
-    );
+    expect(describeSubmitError(crossed, "Couldn't save your changes.")).toBe("Already redeemed.");
   });
 
   it("recovers the validation map from a body NSwag left unparsed", async () => {
@@ -377,8 +408,46 @@ describe("the problem code a generated remote function forwards", () => {
     expect(errorCode(crossed)).toBe("github_rate_limited");
   });
 
+  it("forwards the messages of each refused field on a 400, beside the flattened message", async () => {
+    const crossed = await crossTheBoundary({
+      status: 400,
+      title: "One or more validation errors occurred.",
+      errors: {
+        value: ["Send a value of Time in range from 0 to 100."],
+        days: ["Send the last N days.", 7],
+        bad: 3,
+      },
+    });
+
+    expect(errorStatus(crossed)).toBe(400);
+    expect(errorFields(crossed)).toEqual({
+      value: ["Send a value of Time in range from 0 to 100."],
+      days: ["Send the last N days."],
+    });
+    expect(errorMessage(crossed)).toContain("Send a value of Time in range from 0 to 100.");
+  });
+
+  it("forwards the refused fields of a body NSwag left unparsed, and none where the body has none", async () => {
+    const unparsed = await crossTheBoundary({
+      status: 400,
+      message: UNDECLARED_STATUS_MESSAGE,
+      response: JSON.stringify({ errors: { field: ["CV is a value as it is now."] } }),
+    });
+    const coded = await crossTheBoundary({
+      status: 409,
+      detail: "This fact already has a goal in force.",
+      code: "goal_active_for_fact",
+    });
+
+    expect(errorFields(unparsed)).toEqual({ field: ["CV is a value as it is now."] });
+    expect(errorFields(coded)).toBeUndefined();
+    expect(errorFields(new Error("offline"))).toBeUndefined();
+  });
+
   it("keeps the issues beside the code on a 400", async () => {
-    const issues = [{ scope: "condition", path: "root", reason: "list_empty", field: "conditions" }];
+    const issues = [
+      { scope: "condition", path: "root", reason: "list_empty", field: "conditions" },
+    ];
     const crossed = await crossTheBoundary({
       ...problemDetails(400, "Invalid.", "Bad Request"),
       issues,
@@ -390,35 +459,34 @@ describe("the problem code a generated remote function forwards", () => {
   });
 });
 
+type OperationKind = "query" | "command" | "form";
+type UnauthorizedArm = (getRequestEvent: () => { locals: object }, err: typeof error) => never;
+
+const compile401 = (kind: OperationKind) =>
+  compileArm<UnauthorizedArm>("getRequestEvent, error", config.errorHandling.on401(kind));
+const unauthorizedArms: Record<OperationKind, UnauthorizedArm> = {
+  query: await compile401("query"),
+  command: await compile401("command"),
+  form: await compile401("form"),
+};
+
 /**
- * What a generated query answers a 401 with. The event carries only what the
- * hooks leave on it, so the arm has to take the share-host decision from
- * `locals` rather than reading the host again.
+ * What a generated function's 401 arm does, run the way the build compiles it, with the locals the
+ * hooks leave on a signed-out request to the given host, from a browser whose guest link has ended
+ * or not.
  */
-async function queryAnswerTo401(isShareHost: boolean): Promise<unknown> {
-  const compiled = await transformWithEsbuild(
-    `(getRequestEvent, error, redirect) => { ${config.errorHandling.on401("query")}; }`,
-    "on401.ts",
-    { loader: "ts" }
-  );
-  const source = compiled.code.trim().replace(/;$/, "");
-
-  const answer: (
-    getRequestEvent: () => { locals: { isShareHost: boolean }; url: URL },
-    error: typeof import("@sveltejs/kit").error,
-    redirect: typeof import("@sveltejs/kit").redirect
-  ) => never = new Function(`return ${source}`)();
-
-  const event = {
-    locals: { isShareHost },
-    // SvelteKit throws here inside a query.
-    get url(): never {
-      throw new Error("a query cannot read event.url");
-    },
-  };
-
+async function answerTo401(
+  kind: OperationKind,
+  isShareHost: boolean,
+  guestLinkExpired = false
+): Promise<unknown> {
   try {
-    answer(() => event, error, redirect);
+    unauthorizedArms[kind](
+      () => ({
+        locals: signInLocals(isShareHost, "/people/wall", guestLinkExpired),
+      }),
+      error
+    );
   } catch (thrown) {
     return thrown;
   }
@@ -426,54 +494,66 @@ async function queryAnswerTo401(isShareHost: boolean): Promise<unknown> {
   throw new Error("the 401 arm returned without throwing");
 }
 
-describe("a generated query refused as unauthenticated", () => {
-  it("fails on a share host rather than sending the viewer to sign in", async () => {
-    const answer = await queryAnswerTo401(true);
-
-    expect(isHttpError(answer) && answer.status).toBe(401);
-    expect(answer).not.toHaveProperty("location");
-  });
-
-  it("sends an expired session to the login route", async () => {
-    const answer = await queryAnswerTo401(false);
-
-    expect(isRedirect(answer)).toBe(true);
-    expect(answer).toMatchObject({
+describe("a generated function refused as unauthenticated", () => {
+  it("sends a query's expired session to sign in, returning to the page", async () => {
+    expect(await answerTo401("query", false)).toMatchObject({
       status: 302,
-      location: "/auth/login",
+      location: "/auth/login?returnUrl=%2Fpeople%2Fwall",
     });
   });
+
+  it("fails a query on a share host rather than sending the viewer to sign in", async () => {
+    const thrown = await answerTo401("query", true);
+
+    expect(isHttpError(thrown) && thrown.status).toBe(401);
+    expect(thrown).not.toHaveProperty("location");
+  });
+
+  it.each(["command", "form"] as const)(
+    "fails a %s with a plain 401 for the browser to send the person to sign in",
+    async (kind) => {
+      const thrown = await answerTo401(kind, false);
+
+      expect(isHttpError(thrown) && thrown.status).toBe(401);
+      expect(thrown).not.toHaveProperty("location");
+    }
+  );
+
+  it.each(["query", "command", "form"] as const)(
+    "tells a browser whose guest link has ended that it expired, from a %s",
+    async (kind) => {
+      const thrown = await answerTo401(kind, false, true);
+
+      expect(thrown).toMatchObject({
+        status: 401,
+        body: { code: "guest_link_expired" },
+      });
+      expect(thrown).not.toHaveProperty("location");
+    }
+  );
 });
 
 /** The settings page calls this with no fallback of its own, so the default is what ships. */
 const describeAsThePageDoes = (err: unknown) => describeTotpSetupError(err);
 
 async function wordingFor(detail: string): Promise<string> {
-  return describeAsThePageDoes(
-    await crossTheBoundary(problemDetails(400, detail, "Bad Request"))
-  );
+  return describeAsThePageDoes(await crossTheBoundary(problemDetails(400, detail, "Bad Request")));
 }
 
 describe("a refused authenticator setup", () => {
   it("turns each failure the server can raise into its own wording", async () => {
-    const wordings = await Promise.all(
-      Object.values(TotpSetupFailure).map(wordingFor)
-    );
+    const wordings = await Promise.all(Object.values(TotpSetupFailure).map(wordingFor));
 
-    expect(wordings).not.toContain(TOTP_SETUP_FALLBACK);
+    expect(wordings).not.toContain(totpSetupFallback());
     expect(new Set(wordings).size).toBe(Object.values(TotpSetupFailure).length);
   });
 
   it("names the expiry rather than the generic refusal", async () => {
-    expect(await wordingFor(TotpSetupFailure.ChallengeExpired)).toContain(
-      "took too long"
-    );
+    expect(await wordingFor(TotpSetupFailure.ChallengeExpired)).toContain("took too long");
   });
 
   it("shows no failure value to the user", async () => {
-    const wordings = await Promise.all(
-      Object.values(TotpSetupFailure).map(wordingFor)
-    );
+    const wordings = await Promise.all(Object.values(TotpSetupFailure).map(wordingFor));
 
     for (const failure of Object.values(TotpSetupFailure)) {
       expect(wordings.join(" ")).not.toContain(failure);
@@ -481,25 +561,25 @@ describe("a refused authenticator setup", () => {
   });
 
   it("falls back rather than showing a failure this build does not know", async () => {
-    expect(await wordingFor("SomethingAddedLater")).toBe(TOTP_SETUP_FALLBACK);
+    expect(await wordingFor("SomethingAddedLater")).toBe(totpSetupFallback());
   });
 
   /**
-   * `Object.prototype` answers to these; a lookup that walked the chain would hand
-   * back a function where the page expects a sentence.
+   * `Object.prototype` answers to these; a lookup that walked the chain would hand back a function
+   * where the page expects a sentence.
    */
   it.each(["toString", "constructor", "hasOwnProperty"])(
     "does not mistake %s for a failure it has copy for",
     async (inherited) => {
-      expect(await wordingFor(inherited)).toBe(TOTP_SETUP_FALLBACK);
+      expect(await wordingFor(inherited)).toBe(totpSetupFallback());
     }
   );
 
   it("still says something when the request failed for another reason", async () => {
     const crossed = await crossTheBoundary(nswagApiException(503, "unavailable"));
 
-    expect(describeAsThePageDoes(crossed)).toBe(TOTP_SETUP_FALLBACK);
-    expect(TOTP_SETUP_FALLBACK.trim()).not.toBe("");
+    expect(describeAsThePageDoes(crossed)).toBe(totpSetupFallback());
+    expect(totpSetupFallback().trim()).not.toBe("");
   });
 });
 
@@ -519,27 +599,25 @@ describe("an authenticator setup that was refused before it started", () => {
       problemDetails(400, TotpSetupFailure.NoPrimaryFactor, "Bad Request")
     );
 
-    expect(describeTotpSetupStartError(crossed)).not.toBe(TOTP_SETUP_FALLBACK);
+    expect(describeTotpSetupStartError(crossed)).not.toBe(totpSetupFallback());
   });
 
   it("falls back on its own wording, not the verify step's", async () => {
     const crossed = await crossTheBoundary(nswagApiException(503, "unavailable"));
 
-    expect(describeTotpSetupStartError(crossed)).toBe(TOTP_SETUP_START_FALLBACK);
-    expect(TOTP_SETUP_START_FALLBACK.trim()).not.toBe("");
+    expect(describeTotpSetupStartError(crossed)).toBe(totpSetupStartFallback());
+    expect(totpSetupStartFallback().trim()).not.toBe("");
   });
 });
 
 /**
- * The 409 the alert-rule delete sends when other rules point at the target, as
- * NSwag throws it: the parsed body itself, because the operation declares a
- * typed schema for that status.
+ * The 409 the alert-rule delete sends when other rules point at the target, as NSwag throws it: the
+ * parsed body itself, because the operation declares a typed schema for that status.
  */
 const referencingRules: ReferencingRulesResponse = {
   referencingRuleIds: ["3f2a0000-0000-0000-0000-000000000000"],
   status: 409,
-  message:
-    "Another alert rule's condition refers to this one. Update that rule first.",
+  message: "Another alert rule's condition refers to this one. Update that rule first.",
 };
 
 describe("an error body that is not RFC-7807", () => {
@@ -552,9 +630,9 @@ describe("an error body that is not RFC-7807", () => {
   it("says which rules are in the way rather than that the delete failed", async () => {
     const crossed = await crossTheBoundary(referencingRules);
 
-    expect(
-      describeSubmitError(crossed, "Failed to delete the alert rule.")
-    ).toBe(referencingRules.message);
+    expect(describeSubmitError(crossed, "Failed to delete the alert rule.")).toBe(
+      referencingRules.message
+    );
   });
 
   it("flattens to a 500 when it declares no status of its own", async () => {
@@ -567,8 +645,8 @@ describe("an error body that is not RFC-7807", () => {
 });
 
 /**
- * The issues a rejected rule save carries, as the API roots them on the
- * ProblemDetails: beside the flattened `errors` map the status arm already reads.
+ * The issues a rejected rule save carries, as the API roots them on the ProblemDetails: beside the
+ * flattened `errors` map the status arm already reads.
  */
 const conditionIssues = [
   { scope: "condition", path: "root", reason: "list_empty", field: null },
@@ -590,11 +668,7 @@ function crossedBody(err: unknown): Record<string, unknown> {
 describe("a rejected rule save that carries issues", () => {
   it("forwards them on the 400 it throws", async () => {
     const crossed = await crossTheBoundary({
-      ...problemDetails(
-        400,
-        "The rule's conditions cannot be saved.",
-        "Bad Request"
-      ),
+      ...problemDetails(400, "The rule's conditions cannot be saved.", "Bad Request"),
       errors: { "condition:root": ["list_empty"] },
       issues: conditionIssues,
     });
@@ -605,11 +679,7 @@ describe("a rejected rule save that carries issues", () => {
 
   it("leaves the message the arm already derived unchanged", async () => {
     const crossed = await crossTheBoundary({
-      ...problemDetails(
-        400,
-        "The rule's conditions cannot be saved.",
-        "Bad Request"
-      ),
+      ...problemDetails(400, "The rule's conditions cannot be saved.", "Bad Request"),
       errors: { "condition:root": ["list_empty"] },
       issues: conditionIssues,
     });
@@ -619,11 +689,7 @@ describe("a rejected rule save that carries issues", () => {
 
   it("forwards them on the 409 it throws", async () => {
     const crossed = await crossTheBoundary({
-      ...problemDetails(
-        409,
-        "The rule's conditions cannot be saved.",
-        "Conflict"
-      ),
+      ...problemDetails(409, "The rule's conditions cannot be saved.", "Conflict"),
       issues: conditionIssues,
     });
 
@@ -637,11 +703,7 @@ describe("a rejected rule save that carries issues", () => {
       nswagApiException(
         409,
         JSON.stringify({
-          ...problemDetails(
-            409,
-            "The rule's conditions cannot be saved.",
-            "Conflict"
-          ),
+          ...problemDetails(409, "The rule's conditions cannot be saved.", "Conflict"),
           issues: conditionIssues,
         })
       )
@@ -653,11 +715,7 @@ describe("a rejected rule save that carries issues", () => {
 
   it("drops issues holding a malformed entry, keeping the derived message", async () => {
     const crossed = await crossTheBoundary({
-      ...problemDetails(
-        400,
-        "The rule's conditions cannot be saved.",
-        "Bad Request"
-      ),
+      ...problemDetails(400, "The rule's conditions cannot be saved.", "Bad Request"),
       errors: { "condition:root": ["list_empty"] },
       issues: [{ reason: "list_empty" }, "boom"],
     });
@@ -686,17 +744,15 @@ describe("a rejected rule save that carries issues", () => {
 });
 
 /**
- * The status arms read `err.status`, so a typed error body that declares no
- * `status` of its own is flattened to a 500 no matter what the response said.
- * Only a remote operation is covered: a status arm is the only thing that reads
- * these, and an endpoint the codegen does not wrap is answered by whatever
- * calls it directly.
+ * The status arms read `err.status`, so a typed error body that declares no `status` of its own is
+ * flattened to a 500 no matter what the response said. Only a remote operation is covered: a status
+ * arm is the only thing that reads these, and an endpoint the codegen does not wrap is answered by
+ * whatever calls it directly.
  *
- * This guards the DECLARED spec only. The generated client casts the raw wire
- * body (`typeStyle: "Interface"`, no DTO wrapping), so an action whose real
- * body diverges from its declaration — an anonymous `BadRequest(new { error })`
- * under an autofilled `ProblemDetails` declaration, or an undeclared status —
- * passes here and still flattens at runtime. Keeping declarations truthful is
+ * This guards the DECLARED spec only. The generated client casts the raw wire body (`typeStyle:
+ * "Interface"`, no DTO wrapping), so an action whose real body diverges from its declaration — an
+ * anonymous `BadRequest(new { error })` under an autofilled `ProblemDetails` declaration, or an
+ * undeclared status — passes here and still flattens at runtime. Keeping declarations truthful is
  * on the controller and its tests.
  */
 describe("every typed error body a remote operation declares", () => {
@@ -713,10 +769,7 @@ describe("every typed error body a remote operation declares", () => {
 
   type RemoteOperation = {
     "x-remote-type"?: string;
-    responses?: Record<
-      string,
-      { content?: Record<string, { schema?: { $ref?: string } }> }
-    >;
+    responses?: Record<string, { content?: Record<string, { schema?: { $ref?: string } }> }>;
   };
 
   /** 401 and 403 have arms of their own that never read a body's status. */
@@ -730,9 +783,7 @@ describe("every typed error body a remote operation declares", () => {
       for (const [method, operation] of Object.entries(methods)) {
         if (!operation?.["x-remote-type"]) continue;
 
-        for (const [code, response] of Object.entries(
-          operation.responses ?? {}
-        )) {
+        for (const [code, response] of Object.entries(operation.responses ?? {})) {
           if (!READ_BY_A_STATUS_ARM(code)) continue;
 
           const ref = response.content?.["application/json"]?.schema?.$ref;
@@ -757,10 +808,7 @@ describe("every typed error body a remote operation declares", () => {
     expect(bodies.length).toBeGreaterThan(0);
 
     const missing = bodies
-      .filter(
-        ({ schema }) =>
-          !("status" in (spec.components.schemas[schema]?.properties ?? {}))
-      )
+      .filter(({ schema }) => !("status" in (spec.components.schemas[schema]?.properties ?? {})))
       .map(({ where, schema }) => `${where} -> ${schema}`);
 
     expect(missing).toEqual([]);

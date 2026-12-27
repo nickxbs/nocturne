@@ -11,14 +11,16 @@ namespace Nocturne.API.Services.Analytics;
 
 /// <summary>
 /// The records <see cref="AidSystemMetrics"/> is assembled from, read for one window; the glucose
-/// readings are the canonical ones (<see cref="GlucoseStreams.Canonical"/>).
+/// readings are the canonical ones (<see cref="GlucoseStreams.Canonical"/>). Device events or glucose
+/// left unread are null, and the figures read from them (the site changes, the CGM active time) are
+/// left out.
 /// </summary>
 public sealed record AidSystemMetricsRecords(
     IReadOnlyList<PatientDevice> Devices,
     IReadOnlyList<ApsLoopCycle> LoopCycles,
     IReadOnlyList<TempBasal> TempBasals,
-    IReadOnlyList<DeviceEvent> DeviceEvents,
-    IReadOnlyList<SensorGlucose> Glucose,
+    IReadOnlyList<DeviceEvent>? DeviceEvents,
+    IReadOnlyList<SensorGlucose>? Glucose,
     double? TargetLow,
     double? TargetHigh);
 
@@ -40,67 +42,75 @@ public sealed class AidSystemMetricsReader(
     ITempBasalRepository tempBasalRepository,
     IDeviceEventRepository deviceEventRepository,
     ISensorGlucoseRepository sensorGlucoseRepository,
-    ITargetRangeScheduleRepository targetRangeScheduleRepository,
-    IActiveProfileResolver activeProfileResolver,
+    ITargetRangeResolver targetRanges,
     IStatisticsService statisticsService,
     IAidMetricsService aidMetricsService,
     DeviceDateClockResolver deviceDates,
-    TimeProvider timeProvider)
+    ILogger<AidSystemMetricsReader> logger)
 {
     /// <summary>
     /// Every collection is read uncapped, for the reason given on
-    /// <see cref="InsulinDeliveryReader.ReadRecordsAsync"/>. The target range is the active
-    /// profile's now (<see cref="ActiveTargetRange"/>) and is left out if it cannot be read.
+    /// <see cref="InsulinDeliveryReader.ReadRecordsAsync"/>. The target range is the one in force at the
+    /// window's end (<see cref="ITargetRangeResolver.FindPermanentScheduleAsync"/>) and is left out if it cannot be read.
     /// </summary>
     public async Task<AidSystemMetrics> ReadAsync(DateTime start, DateTime end, CancellationToken ct)
+    {
+        var (records, clock) = await ReadRecordsAsync(start, end, aidUseOnly: false, ct);
+        var metrics = Calculate(records, start, end, clock);
+        metrics.TimeZoneUnavailableReason = clock.Reason;
+        return metrics;
+    }
+
+    /// <summary>
+    /// The records <see cref="ReadAsync"/> reads, and the clock their device dates are placed by. With
+    /// <paramref name="aidUseOnly"/>, only what the AID use is measured from: the devices, the loop cycles and
+    /// the temp basals, with no device event, glucose or target range.
+    /// </summary>
+    public async Task<(AidSystemMetricsRecords Records, DeviceDateClock Clock)> ReadRecordsAsync(
+        DateTime start, DateTime end, bool aidUseOnly, CancellationToken ct)
     {
         var clock = await deviceDates.ResolveAsync(ct);
         var devices = await patientDeviceRepository.GetByDateRangeAsync(start, end, ct: ct);
 
         var apsTask = apsSnapshotRepository.GetLoopCyclesAsync(start, end, ct);
         var basalTask = tempBasalRepository.GetAsync(StatisticsService.TempBasalReadStart(start), end, null, null, int.MaxValue, descending: false, ct: ct);
+        if (aidUseOnly)
+        {
+            await Task.WhenAll(apsTask, basalTask);
+            return (new AidSystemMetricsRecords([.. devices], [.. await apsTask], [.. await basalTask], null, null, null, null), clock);
+        }
+
         var eventTask = deviceEventRepository.GetAsync(start, end, null, null, int.MaxValue, descending: false, ct: ct);
         var glucoseTask = sensorGlucoseRepository.GetForAnalyticsAsync(start, end, null, null, int.MaxValue, descending: false, ct: ct, streams: GlucoseStreams.Canonical);
 
         await Task.WhenAll(apsTask, basalTask, eventTask, glucoseTask);
 
-        var glucose = (await glucoseTask).ToList();
-
+        var activeSchedule = await RangeAnalyticsReader.ReadScheduleFromAsync(targetRanges, logger, end, ct);
         double? targetLow = null;
         double? targetHigh = null;
-        try
+        if (activeSchedule?.Entries.Count > 0)
         {
-            var activeSchedule = await ActiveTargetRange.ScheduleAsync(activeProfileResolver, targetRangeScheduleRepository, timeProvider, ct);
-            if (activeSchedule?.Entries.Count > 0)
-            {
-                targetLow = activeSchedule.Entries.Min(e => e.Low);
-                targetHigh = activeSchedule.Entries.Max(e => e.High);
-            }
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
+            targetLow = activeSchedule.Entries.Min(e => e.Low);
+            targetHigh = activeSchedule.Entries.Max(e => e.High);
         }
 
-        var metrics = Calculate(
+        return (
             new AidSystemMetricsRecords(
                 [.. devices],
                 [.. await apsTask],
                 [.. await basalTask],
                 [.. await eventTask],
-                glucose,
+                [.. await glucoseTask],
                 targetLow,
                 targetHigh),
-            start,
-            end,
             clock);
-        metrics.TimeZoneUnavailableReason = clock.Reason;
-        return metrics;
     }
 
     public AidSystemMetrics Calculate(
         AidSystemMetricsRecords records, DateTime start, DateTime end, DeviceDateClock deviceDates)
     {
-        var deviceSegments = records.Devices
+        var devices = PatientDeviceUsage.InUse(records.Devices, start, end, deviceDates).ToList();
+        var deviceSegments = devices
             .Where(d => d.DeviceCategory == DeviceCategory.InsulinPump && d.AidAlgorithm.HasValue)
             .Select(d =>
             {
@@ -114,9 +124,9 @@ public sealed class AidSystemMetricsReader(
             })
             .ToList();
 
-        var siteChangeCount = records.DeviceEvents.Count(e => e.EventType == DeviceEventType.SiteChange);
+        var siteChangeCount = DeviceChanges.Of(LegacyConsumableKind.Site, records.DeviceEvents ?? []).Count;
 
-        var cgmDevices = records.Devices.Where(d => d.DeviceCategory == DeviceCategory.CGM).ToList();
+        var cgmDevices = devices.Where(d => d.DeviceCategory == DeviceCategory.CGM).ToList();
         var cgmDeviceNames = cgmDevices.Count > 0
             ? string.Join(", ", cgmDevices
                 .Select(d => d.CatalogId != null ? DeviceCatalog.GetById(d.CatalogId)?.Name : null)
@@ -124,7 +134,7 @@ public sealed class AidSystemMetricsReader(
                 .DefaultIfEmpty(cgmDevices.First().Model ?? cgmDevices.First().Manufacturer))
             : null;
 
-        var pumpDevices = records.Devices.Where(d => d.DeviceCategory == DeviceCategory.InsulinPump).ToList();
+        var pumpDevices = devices.Where(d => d.DeviceCategory == DeviceCategory.InsulinPump).ToList();
         var pumpCatalogNames = pumpDevices
             .Select(d => d.CatalogId != null ? DeviceCatalog.GetById(d.CatalogId)?.Name : null)
             .Where(n => !string.IsNullOrWhiteSpace(n))
@@ -136,7 +146,7 @@ public sealed class AidSystemMetricsReader(
                 .Select(d => !string.IsNullOrWhiteSpace(d.Model) ? d.Model : d.Manufacturer)
                 .FirstOrDefault(n => !string.IsNullOrWhiteSpace(n));
 
-        var cgmActivePercent = statisticsService.CalculateCgmActivePercent(
+        var cgmActivePercent = records.Glucose is null ? null : statisticsService.CalculateCgmActivePercent(
             records.Glucose,
             start,
             end,
@@ -152,7 +162,7 @@ public sealed class AidSystemMetricsReader(
                 })
                 .ToList());
 
-        return aidMetricsService.Calculate(
+        var metrics = aidMetricsService.Calculate(
             deviceSegments,
             records.LoopCycles,
             records.TempBasals,
@@ -164,13 +174,16 @@ public sealed class AidSystemMetricsReader(
             records.TargetHigh,
             start,
             end);
+        if (records.DeviceEvents is null)
+            metrics.SiteChangeCount = null;
+        return metrics;
     }
 
     private static (DateTime? From, DateTime? To) DeviceBounds(PatientDevice device, DeviceDateClock deviceDates)
     {
-        var window = deviceDates.Window(device.StartDate, device.EndDate, openEnd: 0);
+        var window = deviceDates.Window(device.StartDate, device.EndDate, openEnd: long.MaxValue);
         return (
-            device.StartDate.HasValue ? window.Start.ToUtcDateTime() : null,
-            device.EndDate.HasValue ? window.End.ToUtcDateTime() : null);
+            window.Start == long.MinValue ? null : window.Start.ToUtcDateTime(),
+            window.End == long.MaxValue ? null : window.End.ToUtcDateTime());
     }
 }

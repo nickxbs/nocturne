@@ -1,39 +1,61 @@
+using System.ComponentModel;
 using System.Globalization;
+using System.Runtime.Serialization;
+using System.Text.Json.Serialization;
 using Nocturne.API.Reports.Derived;
 using Nocturne.Core.Clinical.LoopAnalysis;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.LoopAnalysis;
+using Nocturne.Core.Models.V4;
+using static Nocturne.API.Reports.Datasets.EventListDataset;
 using static Nocturne.API.Reports.Datasets.LoopAnalysisDatasetRun;
 
 namespace Nocturne.API.Reports.Datasets;
 
-/// <summary>One figure of each event: its field, words and unit, and how it is read off the event in the display unit.</summary>
-internal sealed record EventOutcomeInfo(EventOutcome Outcome, string Label, string Unit, string Description, Func<EventMetrics, double?> Get, bool Insulin = false)
+/// <summary>
+/// One figure of each event: its field, words and unit, and how it is read off the event in the display unit. A reading
+/// has the side of the sensor's range it was past (<see cref="SideOf"/>), and a change in glucose whether it starts or
+/// ends at such a reading (<see cref="EstimateOf"/>).
+/// </summary>
+internal sealed record EventOutcomeInfo(EventOutcome Outcome, string Label, string Unit, string Description, Func<EventMetrics, double?> Get, bool Insulin = false,
+    Func<EventMetrics, SensorRangeSide?>? SideOf = null, Func<EventMetrics, bool>? EstimateOf = null)
 {
-    public string Name => ReportWire.Name(Outcome);
+    public string Name => EnumWireNames<EventOutcome>.Of(Outcome);
 
     public bool IsGlucose => Unit == ReportField.GlucoseUnit;
 
     public double? Value(EventResponseEvent e, bool useMmol) =>
         Get(e.Metrics) is { } v ? IsGlucose ? Glucose(v, useMmol) : v : null;
 
+    /// <summary>The figure is, or is taken from, a reading past the sensor's range.</summary>
+    public bool IsEstimate(EventResponseEvent e) => Get(e.Metrics) is not null
+        && (SideOf?.Invoke(e.Metrics) is not null || EstimateOf?.Invoke(e.Metrics) == true);
+
+    /// <summary>The spread of the figure over <paramref name="events"/>, in the display unit; null when none has it.</summary>
+    public LoopAnalysisAggregate? Spread(IEnumerable<EventResponseEvent> events, bool useMmol) => SlotSummary.OfFigure(
+        events, e => Value(e, useMmol),
+        SideOf is { } side ? e => side(e.Metrics) : null,
+        EstimateOf is { } estimate ? e => estimate(e.Metrics) : null);
+
     public string UnitIn(bool useMmol) => IsGlucose ? ReportFacts.GlucoseUnit(useMmol) : Unit;
 
     public string Format(double value, bool useMmol) =>
-        Number(value, IsGlucose ? useMmol ? "0.0" : "0" : "0.##");
+        Number(value, NumberFormat(useMmol));
+
+    public string NumberFormat(bool useMmol) => IsGlucose ? ReportFacts.GlucoseFormat(useMmol) : "0.##";
 
     public static readonly IReadOnlyList<EventOutcomeInfo> All =
     [
-        new(EventOutcome.PeakRise, "Peak rise", ReportField.GlucoseUnit, "The highest reading after the event minus the glucose at the event.", m => m.PeakRise),
+        new(EventOutcome.PeakRise, "Peak rise", ReportField.GlucoseUnit, "The highest reading after the event minus the glucose at the event.", m => m.PeakRise, EstimateOf: m => m.PeakRiseIsEstimate),
         new(EventOutcome.MinutesToPeak, "Time to peak", "min", "Minutes from the event to the highest reading.", m => m.MinutesToPeak),
         new(EventOutcome.MinutesBackToStart, "Back to start", "min",
             "Minutes until glucose came back near the start; empty when it had not by the window's end.", m => m.MinutesBackToStart),
-        new(EventOutcome.Drop, "Drop", ReportField.GlucoseUnit, "The glucose at the event minus the reading at the window's end.", m => m.Drop),
-        new(EventOutcome.Nadir, "Lowest", ReportField.GlucoseUnit, "The lowest reading after the event.", m => m.Nadir),
+        new(EventOutcome.Drop, "Drop", ReportField.GlucoseUnit, "The glucose at the event minus the reading at the window's end.", m => m.Drop, EstimateOf: m => m.DropIsEstimate),
+        new(EventOutcome.Nadir, "Lowest", ReportField.GlucoseUnit, "The lowest reading after the event.", m => m.Nadir, SideOf: m => m.NadirOutsideSensorRange),
         new(EventOutcome.MinutesToNadir, "Time to lowest", "min", "Minutes from the event to the lowest reading.", m => m.MinutesToNadir),
-        new(EventOutcome.GlucoseAt2Hours, "Glucose at 2 hours", ReportField.GlucoseUnit, "The reading nearest two hours after the event.", m => m.GlucoseAt2Hours),
-        new(EventOutcome.StartGlucose, "Glucose at the event", ReportField.GlucoseUnit, "The reading nearest the event, within 5 minutes.", m => m.StartGlucose),
+        new(EventOutcome.GlucoseAt2Hours, "Glucose at 2 hours", ReportField.GlucoseUnit, "The reading nearest two hours after the event.", m => m.GlucoseAt2Hours, SideOf: m => m.At2HoursOutsideSensorRange),
+        new(EventOutcome.StartGlucose, "Glucose at the event", ReportField.GlucoseUnit, "The reading nearest the event, within 5 minutes.", m => m.StartGlucose, SideOf: m => m.StartOutsideSensorRange),
         new(EventOutcome.NetInsulin, "Net insulin", "U", "Insulin above the basal schedule over the window.", m => m.NetInsulin, Insulin: true),
         new(EventOutcome.GramsPerUnit, "Carbs per unit", "g/U", "An isolated meal's carbs over its net insulin.", m => m.GramsPerUnit, Insulin: true),
     ];
@@ -52,11 +74,20 @@ internal static class EventFigures
     private static readonly IReadOnlyDictionary<string, Func<EventAnchorKind, bool>> AppliesTo =
         new Dictionary<string, Func<EventAnchorKind, bool>>
         {
-            ["peakRise"] = Rise, ["minutesToPeak"] = Rise, ["minutesBackToStart"] = Rise,
-            ["drop"] = Fall, ["nadir"] = Fall, ["minutesToNadir"] = Fall,
-            ["glucoseAt2Hours"] = Any, ["startGlucose"] = Any, ["netInsulin"] = Any,
-            ["gramsPerUnit"] = Meal, ["grams"] = Meal,
-            ["minutesSinceMeal"] = Any, ["iobAtEvent"] = Any, ["timeOfDay"] = Any,
+            ["peakRise"] = Rise,
+            ["minutesToPeak"] = Rise,
+            ["minutesBackToStart"] = Rise,
+            ["drop"] = Fall,
+            ["nadir"] = Fall,
+            ["minutesToNadir"] = Fall,
+            ["glucoseAt2Hours"] = Any,
+            ["startGlucose"] = Any,
+            ["netInsulin"] = Any,
+            ["gramsPerUnit"] = Meal,
+            ["grams"] = Meal,
+            ["minutesSinceMeal"] = Any,
+            ["iobAtEvent"] = Any,
+            ["timeOfDay"] = Any,
         };
 
     private static bool Rise(EventAnchorKind a) => EventAnchors.ResponseOf(a) == EventResponseKind.Rise;
@@ -76,7 +107,7 @@ internal static class EventFigures
         EventAnchorKind.Meal => "A carb entry; entries at the same instant are one meal.",
         EventAnchorKind.CorrectionBolus => "A manual bolus with no carbs logged from 30 minutes before it to an hour after it.",
         EventAnchorKind.SensorStart => "A CGM sensor start or change; records within two hours are one new sensor.",
-        EventAnchorKind.ExerciseStart => "The start of an exercise span.",
+        EventAnchorKind.ExerciseStart => "The start of an exercise span, or of a temporary target or override marked as exercise.",
         EventAnchorKind.OverrideStart => "The start of an override.",
         EventAnchorKind.TemporaryTargetStart => "The start of a temporary target.",
         EventAnchorKind.UnannouncedRise => "A meal-like glucose rise with no carbs logged near it.",
@@ -122,49 +153,23 @@ internal static class EventFigures
 /// time, so the endpoint lists it only with <c>treatments.read</c>; without it these datasets draw nothing.
 /// The comparison range's events are not listed, so it takes none.
 /// </summary>
-internal abstract class EventListDataset : IReportDataset
+internal abstract class EventListDataset<TParameters> : ReportDataset<TParameters>
+    where TParameters : EventListParameters
 {
-    public abstract string Name { get; }
+    public override string RequiredScope => Scope.GlucoseRead;
 
-    public abstract string Label { get; }
+    public override IReadOnlyList<ReportPanelKind> PanelKinds { get; } = [];
 
-    public abstract string Description { get; }
+    public override string? SharedRead(TParameters parameters) => EventResponseDataset.SharedReadKey(parameters);
 
-    public abstract Type ParametersType { get; }
+    public override TimeSpan DefaultRange => TimeSpan.FromDays(30);
 
-    public string RequiredScope => Scope.GlucoseRead;
+    public override TimeSpan MaxRange => LoopAnalysisDatasetRun.MaxRange;
 
-    public abstract IReadOnlyList<ReportField> Fields { get; }
+    public override int PointBudget => EventResponseDataset.MaxEvents;
 
-    public IReadOnlyList<ReportPanelKind> PanelKinds { get; } = [];
-
-    public abstract IReadOnlyList<ReportMark> Marks { get; }
-
-    public abstract ReportLayerBindings? DefaultBindings(ReportMark mark);
-
-    public string? SharedRead(ReportDatasetParameters parameters) => EventResponseDataset.SharedReadKey((EventResponseParameters)parameters);
-
-    public virtual string? ReadVariant(ReportReadShape shape) => null;
-
-    public virtual IEnumerable<(string Field, string Message)> ValidateBindings(ReportLayerBindings bindings) => [];
-
-    public TimeSpan DefaultRange => TimeSpan.FromDays(30);
-
-    public TimeSpan MaxRange => LoopAnalysisDatasetRun.MaxRange;
-
-    public int PointBudget => EventResponseDataset.MaxEvents;
-
-    /// <summary>A count of the events of group <paramref name="group"/> (1 to the most groups), as a bar field.</summary>
-    internal static string EventsField(int group) => $"events{group}";
-
-    internal static IEnumerable<ReportField> EventCountFields(string what) =>
-        Enumerable.Range(1, EventResponseParameters.MaxGroups).Select(n => new ReportField(
-            EventsField(n), $"Group {n}", ReportFieldKind.Number, null, $"Events of group {n} {what}; empty for a group not asked for.",
-            Scope.TreatmentsRead, EventResponseDataset.GroupHue(n), Aggregate: ReportAggregate.Sum));
-
-    public virtual IEnumerable<(string Field, string Message)> Validate(ReportDatasetParameters parameters)
+    public override IEnumerable<(string Field, string Message)> Validate(TParameters p)
     {
-        var p = (EventListParameters)parameters;
         foreach (var error in new EventResponseDataset().Validate(p))
             yield return error;
         if (p.ComparisonRange is not null)
@@ -174,8 +179,18 @@ internal abstract class EventListDataset : IReportDataset
                 ? "There is one group. Send 1, or remove the group."
                 : $"Send a group number from 1 to {p.AppliedCohorts.Count}.");
     }
+}
 
-    public abstract Task<ReportDatasetOutput> RunAsync(ReportDatasetRequest request, CancellationToken cancellationToken);
+/// <summary>What the event list datasets share, whatever their parameters (<see cref="EventListDataset{TParameters}"/>).</summary>
+internal static class EventListDataset
+{
+    /// <summary>A count of the events of group <paramref name="group"/> (1 to the most groups), as a bar field.</summary>
+    internal static string EventsField(int group) => $"events{group}";
+
+    internal static IEnumerable<ReportField> EventCountFields(string what) =>
+        Enumerable.Range(1, EventResponseParameters.MaxGroups).Select(n => new ReportField(
+            EventsField(n), $"Group {n}", ReportFieldKind.Number, null, $"Events of group {n} {what}; empty for a group not asked for.",
+            Scope.TreatmentsRead, EventResponseDataset.GroupHue(n), Aggregate: ReportAggregate.Sum));
 
     /// <summary>The groups drawn, by their number as asked: every group shown, or the one <see cref="EventListParameters.Group"/> names.</summary>
     internal static IReadOnlyList<int> Shown(EventResponseDataset.EventRun run, EventListParameters parameters) =>
@@ -221,19 +236,25 @@ internal abstract class EventListDataset : IReportDataset
     private static ReportDatasetOutput Shown(
         EventResponseDataset.EventRun run, IReadOnlyList<IReadOnlyDictionary<string, object?>> rows, string summary,
         IReadOnlyList<ReportFact> facts, string sentence, IReadOnlyList<ReportField> fields, int counted) => new()
-    {
-        Rows = rows,
-        Summary = summary,
-        Facts = facts,
-        Sentence = NoTimeZone(run.Report, "Meals & events") ?? sentence,
-        Context = ContextLine(run.Report, ReportFacts.Plural(counted, "event"), run.Clock),
-        Omitted = run.Report.WithheldSeries.Contains(LoopAnalysisSeries.EventList)
-            ? [.. fields.Where(f => f.Scope == Scope.TreatmentsRead).Select(f => new ReportOmittedField(f.Name, Scope.TreatmentsRead))]
-            : [],
-        Window = Window(run.Report),
-        Cohorts = run.Cohorts!,
-        FieldLabels = Enumerable.Range(1, run.AskedLabels.Count).ToDictionary(EventsField, n => run.AskedLabels[n - 1]),
-    };
+        {
+            Rows = rows,
+            Summary = summary,
+            Facts = facts,
+            Sentence = NoTimeZone(run.Report, "Meals & events") ?? sentence,
+            Context = ContextLine(run.Report, ReportFacts.Plural(counted, "event"), run.Clock),
+            Omitted = run.Report.WithheldSeries.Contains(LoopAnalysisSeries.EventList)
+                ? [.. fields.Where(f => f.Scope == Scope.TreatmentsRead).Select(f => new ReportOmittedField(f.Name, Scope.TreatmentsRead))]
+                : [],
+            Window = Window(run.Report),
+            Cohorts = run.Cohorts!,
+            FieldLabels = Enumerable.Range(1, run.AskedLabels.Count).ToDictionary(EventsField, n => run.AskedLabels[n - 1]),
+        };
+}
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+internal sealed record EventOutcomesParameters : EventListParameters
+{
+    public new const string Name = "event_outcomes";
 }
 
 /// <summary>
@@ -245,17 +266,13 @@ internal abstract class EventListDataset : IReportDataset
 /// events, not five-minute slots from them, so its fields, marks and default bindings differ, and a
 /// derived source of Meals and events keeps reading slots.
 /// </remarks>
-internal sealed class EventOutcomesDataset : EventListDataset
+internal sealed class EventOutcomesDataset : EventListDataset<EventOutcomesParameters>
 {
-    public override string Name => EventOutcomesParameters.Name;
-
     public override string Label => "Each event";
 
     public override string Description =>
         "Each event of the Meals and events groups as a point: a figure such as the peak rise against the glucose, carbs, IOB, "
         + "minutes since the last carbs or time of day at the event, with a least-squares line.";
-
-    public override Type ParametersType => typeof(EventOutcomesParameters);
 
     /// <summary>The outcomes a point may show; the glucose at the event lies along the axis instead.</summary>
     internal static readonly IReadOnlyList<EventOutcomeInfo> Outcomes = [.. EventOutcomeInfo.All.Where(o => o.Outcome != EventOutcome.StartGlucose)];
@@ -280,7 +297,8 @@ internal sealed class EventOutcomesDataset : EventListDataset
 
     internal static readonly IReadOnlyList<ReportField> AxisFields =
     [
-        new("startGlucose", "Glucose at the event", ReportFieldKind.Value, ReportField.GlucoseUnit, "The reading nearest the event, within 5 minutes.", Scope.TreatmentsRead),
+        new("startGlucose", "Glucose at the event", ReportFieldKind.Value, ReportField.GlucoseUnit, "The reading nearest the event, within 5 minutes.", Scope.TreatmentsRead,
+            WordField: ReportField.SensorRangeWordOf("startGlucose")),
         new("grams", "Carbs", ReportFieldKind.Value, "g", "A meal's carbs; empty for other events.", Scope.TreatmentsRead),
         new("minutesSinceMeal", "Minutes since carbs", ReportFieldKind.Value, "min",
             "Minutes from the last carbs logged before the event; empty where none were read.", Scope.TreatmentsRead),
@@ -292,7 +310,8 @@ internal sealed class EventOutcomesDataset : EventListDataset
     [
         .. AxisFields,
         .. Outcomes.Select(o => new ReportField(o.Name, o.Label, ReportFieldKind.Number, o.Unit, o.Description, Scope.TreatmentsRead,
-            o.Insulin ? ChartColor.InsulinBolus : null, Aggregate: ReportAggregate.Mean,
+            o.Insulin ? ChartColor.InsulinBolus : null,
+            WordField: o.SideOf is null ? null : ReportField.SensorRangeWordOf(o.Name), Aggregate: ReportAggregate.Mean,
             Setting: o.Insulin ? ReportSetting.ProfileRelative : ReportSetting.None)),
         .. Outcomes.Select(o => new ReportField(FitField(o), $"{o.Label}: least-squares line", ReportFieldKind.Number, o.Unit,
             $"The least-squares line of {o.Label.ToLowerInvariant()} on the value the chart lies along, at the event; none along the time of day, "
@@ -308,9 +327,8 @@ internal sealed class EventOutcomesDataset : EventListDataset
     public override ReportLayerBindings? DefaultBindings(ReportMark mark) =>
         mark == ReportMark.Points ? new ReportLayerBindings { X = "startGlucose", Y = ["peakRise"], Fit = "peakRiseFit" } : null;
 
-    public override async Task<ReportDatasetOutput> RunAsync(ReportDatasetRequest request, CancellationToken cancellationToken)
+    public override async Task<ReportDatasetOutput> RunAsync(EventOutcomesParameters parameters, ReportDatasetRequest request, CancellationToken cancellationToken)
     {
-        var parameters = (EventOutcomesParameters)request.Parameters;
         var useMmol = request.UseMmol;
         var run = await EventResponseDataset.ComputeAsync(request, parameters, cancellationToken);
         var shown = Shown(run, parameters);
@@ -323,26 +341,34 @@ internal sealed class EventOutcomesDataset : EventListDataset
         var x = AxisFields.FirstOrDefault(f => f.Name == request.X);
         var bound = Outcomes.FirstOrDefault(o => request.Fields?.Contains(o.Name) ?? o.Outcome == EventOutcome.PeakRise) ?? Outcomes[0];
         string? fitSentence = null;
+        var fitted = false;
         var facts = new List<ReportFact>();
         if (x is not null)
         {
             var missing = rows.Count(r => r[x.Name] is null);
-            rows = [.. rows.Where(r => r[x.Name] is not null).OrderBy(r => Convert.ToDouble(r[x.Name], CultureInfo.InvariantCulture))];
+            rows = [.. rows.Where(r => r[x.Name] is not null).OrderBy(r => SourceNumber.Of(r[x.Name]))];
             if (missing > 0)
                 lines.Add(MissingNote(x, missing, run.Report.HistoryClamped));
             foreach (var outcome in x.Name == WrappingAxis ? [] : Outcomes)
             {
                 var line = Fit(rows, x.Name, outcome, out var pairs, out var r);
                 foreach (var row in rows)
-                    row[FitField(outcome)] = line is null ? null : ScaledRounding.Round(line.At(Convert.ToDouble(row[x.Name], CultureInfo.InvariantCulture)), 4);
+                    row[FitField(outcome)] = line is not null && SourceNumber.Of(row[x.Name]) is { } at ? ScaledRounding.Round(line.At(at), 4) : null;
                 if (outcome == bound)
                 {
+                    fitted = line is not null && r is not null;
                     fitSentence = FitSentence(outcome, x.ResolveUnit(useMmol), line, r, pairs, useMmol, facts);
                     facts = [.. facts.Select(f => f.Of(outcome.Name, x.Name))];
                     lines.Add(fitSentence);
                 }
             }
         }
+
+        var estimates = events.Any(e => bound.IsEstimate(e.Event) || (x?.Name == "startGlucose" && e.Event.Metrics.StartOutsideSensorRange is not null))
+            ? $"The sensor showed LOW or HIGH in some events, so {(fitted ? "some points and the line" : "some points")} are estimates."
+            : null;
+        if (estimates is not null)
+            lines.Add(estimates);
 
         foreach (var group in shown.Take(ReportFacts.Max - facts.Count))
             facts.Add(ReportFacts.Count(run.AskedLabels[group - 1], events.Count(e => e.Groups.Contains(group)), "events")
@@ -351,7 +377,7 @@ internal sealed class EventOutcomesDataset : EventListDataset
             lines.Add($"The chart shows the first {EventResponseDataset.MaxEvents} of {events.Count} events.");
 
         return Output(run, [.. rows], Summary(run, useMmol, lines), facts,
-            fitSentence ?? $"{ReportFacts.Plural(events.Count, "event")}, each drawn as a point.", Fields, events.Count) with
+            (fitSentence ?? $"{ReportFacts.Plural(events.Count, "event")}, each drawn as a point.") + (estimates is null ? "" : " " + estimates), Fields, events.Count) with
         {
             Color = parameters.Group is { } only ? EventResponseDataset.GroupHue(only) : null,
             Name = run.NameOf(parameters.Group),
@@ -373,16 +399,21 @@ internal sealed class EventOutcomesDataset : EventListDataset
         };
         foreach (var outcome in Outcomes)
             row[outcome.Name] = Round(outcome.Value(e, useMmol), 2);
+        foreach (var reading in EventOutcomeInfo.All.Where(o => o.SideOf is not null))
+            row[ReportField.SensorRangeWordOf(reading.Name)] = reading.SideOf!(e.Metrics)?.ToShownText();
         return row;
     }
 
-    private static DerivedMath.Line? Fit(
+    internal static DerivedMath.Line? Fit(
         IEnumerable<Dictionary<string, object?>> rows, string x, EventOutcomeInfo outcome, out int pairs, out double? r)
     {
         List<(double X, double Y)> points =
         [
-            .. rows.Where(row => row[x] is not null && row[outcome.Name] is not null)
-                .Select(row => (Convert.ToDouble(row[x], CultureInfo.InvariantCulture), Convert.ToDouble(row[outcome.Name], CultureInfo.InvariantCulture))),
+            .. from row in rows
+               let across = SourceNumber.Of(row[x])
+               let up = SourceNumber.Of(row[outcome.Name])
+               where across is not null && up is not null
+               select (across.Value, up.Value),
         ];
         pairs = points.Count;
         r = DerivedMath.Pearson(points);
@@ -418,31 +449,55 @@ internal sealed class EventOutcomesDataset : EventListDataset
         if (r is not { } rValue || line is null)
             return $"{words}: a line needs at least {DerivedMath.MinPairs} events that vary; there {(pairs == 1 ? "is" : "are")} {ReportFacts.Plural(pairs, "event")} with both.";
         var slopeUnit = ReportDerivedOps.RatioUnit(unit, x.Unit);
-        facts.Insert(0, new ReportFact("r", ReportDerivedOps.N(rValue, "0.00")));
-        facts.Add(new ReportFact("Slope", ReportDerivedOps.N(line.Slope, "0.###"), slopeUnit));
+        facts.Insert(0, ReportFacts.Figure("r", rValue, format: "0.00"));
+        facts.Add(ReportFacts.Figure("Slope", line.Slope, slopeUnit, "0.###"));
         return $"{words}: r = {ReportDerivedOps.N(rValue, "0.00")} over {ReportFacts.Plural(pairs, "event")}. "
             + $"The least-squares line has a slope of {ReportDerivedOps.WithUnit(line.Slope, slopeUnit, "0.###")} "
             + $"and an intercept of {ReportDerivedOps.WithUnit(line.Intercept, unit)}.";
     }
 }
 
+/// <summary>A figure of each event, as the spread of a group counts it.</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<EventOutcome>))]
+internal enum EventOutcome
+{
+    [EnumMember(Value = "peakRise"), JsonStringEnumMemberName("peakRise")] PeakRise,
+    [EnumMember(Value = "minutesToPeak"), JsonStringEnumMemberName("minutesToPeak")] MinutesToPeak,
+    [EnumMember(Value = "minutesBackToStart"), JsonStringEnumMemberName("minutesBackToStart")] MinutesBackToStart,
+    [EnumMember(Value = "drop"), JsonStringEnumMemberName("drop")] Drop,
+    [EnumMember(Value = "nadir"), JsonStringEnumMemberName("nadir")][Description("Lowest reading")] Nadir,
+    [EnumMember(Value = "minutesToNadir"), JsonStringEnumMemberName("minutesToNadir")][Description("Minutes to lowest")] MinutesToNadir,
+    [EnumMember(Value = "glucoseAt2Hours"), JsonStringEnumMemberName("glucoseAt2Hours")][Description("Glucose 2 hours after")] GlucoseAt2Hours,
+    [EnumMember(Value = "startGlucose"), JsonStringEnumMemberName("startGlucose")][Description("Glucose at the event")] StartGlucose,
+    [EnumMember(Value = "netInsulin"), JsonStringEnumMemberName("netInsulin")] NetInsulin,
+    [EnumMember(Value = "gramsPerUnit"), JsonStringEnumMemberName("gramsPerUnit")][Description("Carbs per unit")] GramsPerUnit,
+}
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+internal sealed record EventOutcomeSpreadParameters : EventListParameters
+{
+    public new const string Name = "event_outcome_spread";
+
+    [Description(
+        "The figure to count. Peak rise, minutes to peak and minutes back to the start are figures of meals, unannounced "
+        + "rises, sensor starts and high starts; drop, lowest reading and minutes to lowest of the other events.")]
+    [DisplayName("Figure")]
+    public EventOutcome Outcome { get; init; } = EventOutcome.PeakRise;
+}
+
 /// <summary>
 /// The spread of one figure in each group: the events counted in equal ranges of the figure, a bar
 /// per group in each range, with each group's median and middle half as its figures.
 /// </summary>
-internal sealed class EventOutcomeSpreadDataset : EventListDataset
+internal sealed class EventOutcomeSpreadDataset : EventListDataset<EventOutcomeSpreadParameters>
 {
     /// <summary>The most ranges the figure is cut into; the width is a round number that keeps them under it.</summary>
     public const int MaxBins = 12;
-
-    public override string Name => EventOutcomeSpreadParameters.Name;
 
     public override string Label => "Event outcome spread";
 
     public override string Description =>
         "How one figure of each event, such as the peak rise, is spread in each Meals and events group: events counted in ranges of the figure.";
-
-    public override Type ParametersType => typeof(EventOutcomeSpreadParameters);
 
     public override IReadOnlyList<ReportField> Fields { get; } =
     [
@@ -458,9 +513,8 @@ internal sealed class EventOutcomeSpreadDataset : EventListDataset
             ? new ReportLayerBindings { X = "range", Y = [.. Enumerable.Range(1, EventResponseParameters.MaxGroups).Select(EventsField)] }
             : null;
 
-    public override async Task<ReportDatasetOutput> RunAsync(ReportDatasetRequest request, CancellationToken cancellationToken)
+    public override async Task<ReportDatasetOutput> RunAsync(EventOutcomeSpreadParameters parameters, ReportDatasetRequest request, CancellationToken cancellationToken)
     {
-        var parameters = (EventOutcomeSpreadParameters)request.Parameters;
         var useMmol = request.UseMmol;
         var outcome = EventOutcomeInfo.Of(parameters.Outcome);
         var run = await EventResponseDataset.ComputeAsync(request, parameters, cancellationToken);
@@ -480,16 +534,22 @@ internal sealed class EventOutcomeSpreadDataset : EventListDataset
         foreach (var group in shown.Take(ReportFacts.Max))
         {
             var label = run.AskedLabels[group - 1];
-            if (SlotSummary.Of(values[group]) is not { } spread)
+            if (outcome.Spread(events.Where(e => e.Groups.Contains(group)).Select(e => e.Event), useMmol) is not { } spread)
             {
                 facts.Add(ReportFacts.Count(label, 0, "events").Of(EventsField(group)));
                 sentences.Add($"{label}: no event with a {outcome.Label.ToLowerInvariant()}.");
                 continue;
             }
-            string F(double v) => outcome.Format(v, useMmol);
-            var note = $"middle half {F(spread.P25)} to {F(spread.P75)} {unit}, {ReportFacts.Plural(spread.N, "event")}";
-            facts.Add(new ReportFact(label, F(spread.P50), unit, "median, " + note).Of(EventsField(group)));
-            sentences.Add($"{label}: median {F(spread.P50)} {unit}, {note}.");
+            var format = outcome.NumberFormat(useMmol);
+            var sides = spread.OutsideSensorRange;
+            var about = EventResponseDataset.About(spread.PercentilesAreEstimates);
+            var middle = GlucoseSummary.Between(
+                new ReportNumber(spread.P25, format), sides?.P25, new ReportNumber(spread.P75, format), sides?.P75, unit);
+            ReportText note = $"middle half {about}{middle}, {ReportFacts.Counted(spread.N, "event")}";
+            facts.Add((sides?.P50 is { } median
+                ? new ReportFact(label, ReportText.Words(median.ToShownText()), null, $"median, {note}")
+                : ReportFacts.Figure(label, spread.P50, unit, format, $"median{(about.Length > 0 ? " (estimate)" : "")}, {note}")).Of(EventsField(group)));
+            sentences.Add($"{label}: median {about}{sides?.P50?.ToShownText() ?? $"{outcome.Format(spread.P50, useMmol)} {unit}"}, {note}.");
         }
         var sentence = $"{outcome.Label} of each event. {string.Join(' ', sentences)}";
         lines.Add(sentence);
@@ -549,16 +609,18 @@ internal sealed class EventOutcomeSpreadDataset : EventListDataset
     }
 }
 
-/// <summary>When the events of each group happen: counted by local hour of the day or, along the weekday, by local weekday.</summary>
-internal sealed class EventOccurrenceDataset : EventListDataset
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+internal sealed record EventOccurrenceParameters : EventListParameters
 {
-    public override string Name => EventOccurrenceParameters.Name;
+    public new const string Name = "event_occurrence";
+}
 
+/// <summary>When the events of each group happen: counted by local hour of the day or, along the weekday, by local weekday.</summary>
+internal sealed class EventOccurrenceDataset : EventListDataset<EventOccurrenceParameters>
+{
     public override string Label => "When events happen";
 
     public override string Description => "The events of each Meals and events group counted by local hour of the day, or by local weekday.";
-
-    public override Type ParametersType => typeof(EventOccurrenceParameters);
 
     private static readonly string[] Weekdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
@@ -577,9 +639,8 @@ internal sealed class EventOccurrenceDataset : EventListDataset
             ? new ReportLayerBindings { X = "hour", Y = [.. Enumerable.Range(1, EventResponseParameters.MaxGroups).Select(EventsField)] }
             : null;
 
-    public override async Task<ReportDatasetOutput> RunAsync(ReportDatasetRequest request, CancellationToken cancellationToken)
+    public override async Task<ReportDatasetOutput> RunAsync(EventOccurrenceParameters parameters, ReportDatasetRequest request, CancellationToken cancellationToken)
     {
-        var parameters = (EventOccurrenceParameters)request.Parameters;
         var run = await EventResponseDataset.ComputeAsync(request, parameters, cancellationToken);
         var shown = Shown(run, parameters);
         var events = Events(run, shown);

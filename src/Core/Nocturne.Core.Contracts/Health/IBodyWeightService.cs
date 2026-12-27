@@ -1,3 +1,4 @@
+using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Models;
 
 namespace Nocturne.Core.Contracts.Health;
@@ -18,9 +19,13 @@ public interface IBodyWeightService
     /// <summary>Returns a single body weight record by ID, or null if not found.</summary>
     Task<BodyWeight?> GetBodyWeightByIdAsync(string id, CancellationToken cancellationToken = default);
 
-    /// <summary>Creates one or more body weight records and returns the created entries.</summary>
+    /// <summary>
+    /// Creates one or more body weight records and returns the created entries. A
+    /// <see cref="WriteOrigin.Backfill"/> create is not broadcast.
+    /// </summary>
     Task<IEnumerable<BodyWeight>> CreateBodyWeightsAsync(
         IEnumerable<BodyWeight> bodyWeights,
+        WriteOrigin origin,
         CancellationToken cancellationToken = default
     );
 
@@ -33,4 +38,11 @@ public interface IBodyWeightService
 
     /// <summary>Deletes a body weight record by ID and returns whether it existed.</summary>
     Task<bool> DeleteBodyWeightAsync(string id, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Soft-deletes the live body weights of <paramref name="source"/> under <paramref name="ids"/>, which it deleted, as a
+    /// system delete, so a later sync may store them again.
+    /// </summary>
+    /// <returns>How many were deleted.</returns>
+    Task<int> WithdrawAsync(string source, IReadOnlyCollection<string> ids, CancellationToken cancellationToken = default);
 }

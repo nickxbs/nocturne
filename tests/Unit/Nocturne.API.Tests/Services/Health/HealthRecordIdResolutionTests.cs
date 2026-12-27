@@ -4,7 +4,9 @@ using Moq;
 using Nocturne.API.Services.Health;
 using Nocturne.Infrastructure.Data.Repositories.Health;
 using Nocturne.API.Services.Realtime;
+using Nocturne.API.Tests.TestDoubles;
 using Nocturne.Core.Contracts.Legacy;
+using Nocturne.Core.Contracts.V4;
 using Nocturne.Core.Models;
 using Nocturne.Infrastructure.Data;
 using Nocturne.Tests.Shared.Infrastructure;
@@ -50,7 +52,7 @@ public class HealthRecordIdResolutionTests
             new HeartRateService(
                 new HeartRateRepository(context.AsFactory(), TimeProvider.System),
                 PassThrough<HeartRate>(),
-                Mock.Of<ISignalRBroadcastService>()),
+                Mock.Of<ISignalRBroadcastService>(), new NoHiddenSources()),
             context);
     }
 
@@ -61,7 +63,7 @@ public class HealthRecordIdResolutionTests
             new StepCountService(
                 new StepCountRepository(context.AsFactory(), TimeProvider.System),
                 PassThrough<StepCount>(),
-                Mock.Of<ISignalRBroadcastService>()),
+                Mock.Of<ISignalRBroadcastService>(), new NoHiddenSources()),
             context);
     }
 
@@ -80,7 +82,7 @@ public class HealthRecordIdResolutionTests
     public async Task Heart_rate_resolves_by_the_mongo_object_id_it_was_migrated_with()
     {
         var (service, _) = HeartRates();
-        await service.CreateHeartRatesAsync([new HeartRate { Id = MongoId, Timestamp = Taken, Bpm = 61 }]);
+        await service.CreateHeartRatesAsync([new HeartRate { Id = MongoId, Timestamp = Taken, Bpm = 61 }], WriteOrigin.Live);
 
         var found = await service.GetHeartRateByIdAsync(MongoId);
 
@@ -92,7 +94,7 @@ public class HealthRecordIdResolutionTests
     public async Task Heart_rate_resolves_by_its_primary_key()
     {
         var (service, context) = HeartRates();
-        await service.CreateHeartRatesAsync([new HeartRate { Id = MongoId, Timestamp = Taken, Bpm = 61 }]);
+        await service.CreateHeartRatesAsync([new HeartRate { Id = MongoId, Timestamp = Taken, Bpm = 61 }], WriteOrigin.Live);
         var key = (await context.HeartRates.AsNoTracking().SingleAsync()).Id;
 
         var found = await service.GetHeartRateByIdAsync(key.ToString());
@@ -105,7 +107,7 @@ public class HealthRecordIdResolutionTests
     public async Task Step_count_resolves_by_the_mongo_object_id_it_was_migrated_with()
     {
         var (service, _) = StepCounts();
-        await service.CreateStepCountsAsync([new StepCount { Id = MongoId, Timestamp = Taken, Metric = 1200 }]);
+        await service.CreateStepCountsAsync([new StepCount { Id = MongoId, Timestamp = Taken, Metric = 1200 }], WriteOrigin.Live);
 
         (await service.GetStepCountByIdAsync(MongoId))!.Metric.Should().Be(1200);
     }
@@ -114,7 +116,7 @@ public class HealthRecordIdResolutionTests
     public async Task Body_weight_resolves_by_the_mongo_object_id_it_was_migrated_with()
     {
         var (service, _) = BodyWeights();
-        await service.CreateBodyWeightsAsync([new BodyWeight { Id = MongoId, Mills = 1_781_000_000_000, WeightKg = 80.5m }]);
+        await service.CreateBodyWeightsAsync([new BodyWeight { Id = MongoId, Mills = 1_781_000_000_000, WeightKg = 80.5m }], WriteOrigin.Live);
 
         (await service.GetBodyWeightByIdAsync(MongoId))!.WeightKg.Should().Be(80.5m);
     }
@@ -123,7 +125,7 @@ public class HealthRecordIdResolutionTests
     public async Task Update_by_the_mongo_object_id_writes_the_migrated_row()
     {
         var (service, context) = HeartRates();
-        await service.CreateHeartRatesAsync([new HeartRate { Id = MongoId, Timestamp = Taken, Bpm = 61 }]);
+        await service.CreateHeartRatesAsync([new HeartRate { Id = MongoId, Timestamp = Taken, Bpm = 61 }], WriteOrigin.Live);
 
         var updated = await service.UpdateHeartRateAsync(MongoId, new HeartRate { Timestamp = Taken, Bpm = 74 });
 
@@ -137,7 +139,7 @@ public class HealthRecordIdResolutionTests
     public async Task Delete_by_the_mongo_object_id_removes_the_migrated_row()
     {
         var (service, _) = HeartRates();
-        await service.CreateHeartRatesAsync([new HeartRate { Id = MongoId, Timestamp = Taken, Bpm = 61 }]);
+        await service.CreateHeartRatesAsync([new HeartRate { Id = MongoId, Timestamp = Taken, Bpm = 61 }], WriteOrigin.Live);
 
         (await service.DeleteHeartRateAsync(MongoId)).Should().BeTrue();
         (await service.GetHeartRateByIdAsync(MongoId)).Should().BeNull();
@@ -147,7 +149,7 @@ public class HealthRecordIdResolutionTests
     public async Task An_id_matching_no_row_resolves_to_null_whichever_shape_it_takes()
     {
         var (service, _) = HeartRates();
-        await service.CreateHeartRatesAsync([new HeartRate { Id = MongoId, Timestamp = Taken, Bpm = 61 }]);
+        await service.CreateHeartRatesAsync([new HeartRate { Id = MongoId, Timestamp = Taken, Bpm = 61 }], WriteOrigin.Live);
 
         (await service.GetHeartRateByIdAsync("507f1f77bcf86cd799439099")).Should().BeNull();
         (await service.GetHeartRateByIdAsync(Guid.NewGuid().ToString())).Should().BeNull();
@@ -162,7 +164,7 @@ public class HealthRecordIdResolutionTests
             new HeartRate { Timestamp = Taken.AddMinutes(-5), Bpm = 55 },
             new HeartRate { Timestamp = Taken, Bpm = 61 },
             new HeartRate { Timestamp = Taken.AddMinutes(5), Bpm = 74 },
-        ]);
+        ], WriteOrigin.Live);
 
         var range = (await service.GetHeartRatesByDateRangeAsync(Taken.AddMinutes(-5), Taken.AddMinutes(5))).ToList();
 
@@ -177,7 +179,7 @@ public class HealthRecordIdResolutionTests
             new HeartRate { Timestamp = Taken, Bpm = 61 },
             new HeartRate { Timestamp = Taken.AddMinutes(10), Bpm = 88 },
             new HeartRate { Timestamp = Taken.AddMinutes(-10), Bpm = 55 },
-        ]);
+        ], WriteOrigin.Live);
 
         var page = (await service.GetHeartRatesAsync(count: 3)).ToList();
 
@@ -193,7 +195,7 @@ public class HealthRecordIdResolutionTests
             new HeartRate { Timestamp = Taken.AddMinutes(-10), Bpm = 55 },
             new HeartRate { Timestamp = Taken, Bpm = 61 },
             new HeartRate { Timestamp = Taken.AddMinutes(10), Bpm = 88 },
-        ]);
+        ], WriteOrigin.Live);
 
         var range = (await service.GetHeartRatesByDateRangeAsync(
             Taken.AddMinutes(-10), Taken.AddMinutes(11), skip: 2)).ToList();
@@ -209,9 +211,9 @@ public class HealthRecordIdResolutionTests
             new HeartRate { Timestamp = Taken, Bpm = 61, DataSource = "prelude" },
             new HeartRate { Timestamp = Taken.AddMinutes(5), Bpm = 74, DataSource = "prelude" },
             new HeartRate { Timestamp = Taken.AddHours(1), Bpm = 88, DataSource = "other" },
-        ]);
+        ], WriteOrigin.Live);
 
-        (await service.GetLatestTimestampAsync("prelude")).Should().Be(Taken.AddMinutes(5));
-        (await service.GetLatestTimestampAsync("never-synced")).Should().BeNull();
+        (await service.GetLatestTimestampAsync("prelude", DateTime.MaxValue)).Should().Be(Taken.AddMinutes(5));
+        (await service.GetLatestTimestampAsync("never-synced", DateTime.MaxValue)).Should().BeNull();
     }
 }

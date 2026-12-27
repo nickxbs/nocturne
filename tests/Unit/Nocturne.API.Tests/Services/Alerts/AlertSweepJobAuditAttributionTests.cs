@@ -48,12 +48,7 @@ public class AlertSweepJobAuditAttributionTests
         var services = new ServiceCollection();
         services.AddSingleton(repository.Object);
         services.AddSingleton(Mock.Of<ICanonicalGlucoseService>());
-        services.AddSingleton(Mock.Of<IUnevaluableRuleNotice>());
-        services.AddSingleton(NoHeldRules.Notice());
-        services.AddSingleton(Mock.Of<IClockAnomalyNotice>());
-        services.AddSingleton(Mock.Of<IAlertChannelNotice>());
-        services.AddScoped<ITenantAccessor>(_ => Mock.Of<ITenantAccessor>());
-        services.AddScoped<IAuditContext, AuditContext>();
+        services.AddSweepServices();
         services.AddScoped(sp => new TenantReadContext(null, null, sp.GetRequiredService<IAuditContext>()));
         services.AddScoped<IAlertOrchestrator>(sp =>
         {
@@ -63,12 +58,14 @@ public class AlertSweepJobAuditAttributionTests
                     It.IsAny<IReadOnlyList<AlertRuleSnapshot>>(),
                     It.IsAny<IReadOnlySet<Guid>>(),
                     It.IsAny<SensorContext>(),
+                    It.IsAny<long>(),
+                    It.IsAny<bool>(),
                     It.IsAny<CancellationToken>()))
                 .Returns(() =>
                 {
                     scopeContextAudit = sp.GetRequiredService<TenantReadContext>().AuditContext;
                     ambientIsSystemMutation = sp.GetRequiredService<IAuditContext>().IsSystemMutation();
-                    return Task.CompletedTask;
+                    return Task.FromResult(AlertPassOutcome.Decided);
                 });
             return orchestrator.Object;
         });

@@ -13,7 +13,7 @@ namespace Nocturne.API.Tests.Integration.Monitoring;
 /// Integration tests for the v4 notification endpoints at
 /// <c>/api/v4/notifications</c>.
 /// </summary>
-[Collection(ApiIntegrationShards.One)]
+[Collection(ApiIntegrationShards.Eight)]
 [Trait("Category", "Integration")]
 public class NotificationsIntegrationTests : ApiIntegrationTestBase
 {
@@ -45,7 +45,7 @@ public class NotificationsIntegrationTests : ApiIntegrationTestBase
 
     private static object CreateNotificationPayload() => new
     {
-        type = "test_notification",
+        type = "data.rejected_uploads",
         title = "Integration Test Notification",
         category = "Informational",
         urgency = "Info",

@@ -1,9 +1,11 @@
+using System.ComponentModel.DataAnnotations;
 using Microsoft.AspNetCore.Mvc;
 using OpenApi.Remote.Attributes;
 using Nocturne.API.Attributes;
 using Nocturne.API.Controllers.V4.Base;
 using Nocturne.API.Authorization;
 using Nocturne.API.Extensions;
+using Nocturne.API.Services.ChartData;
 using Nocturne.Core.Contracts.Analytics;
 using Nocturne.Core.Models;
 using Nocturne.Core.Models.Authorization;
@@ -31,15 +33,12 @@ namespace Nocturne.API.Controllers.V4.Analytics;
 public class ChartDataController : ControllerBase
 {
     private readonly IChartDataService _chartDataService;
-    private readonly ILogger<ChartDataController> _logger;
+    private readonly IChartNotes _notes;
 
-    public ChartDataController(
-        IChartDataService chartDataService,
-        ILogger<ChartDataController> logger
-    )
+    public ChartDataController(IChartDataService chartDataService, IChartNotes notes)
     {
         _chartDataService = chartDataService;
-        _logger = logger;
+        _notes = notes;
     }
 
     /// <summary>
@@ -65,7 +64,8 @@ public class ChartDataController : ControllerBase
         Scope.TherapyRead,
         Scope.HeartRateRead,
         Scope.StepCountRead,
-        Scope.SleepRead)]
+        Scope.SleepRead,
+        Scope.FoodRead)]
     [ResponseCache(Duration = 60, Location = ResponseCacheLocation.Client)]
     [ProducesResponseType(typeof(DashboardChartData), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -74,19 +74,16 @@ public class ChartDataController : ControllerBase
     public async Task<ActionResult<DashboardChartData>> GetDashboardChartData(
         [FromQuery] long startTime,
         [FromQuery] long endTime,
-        [FromQuery] int intervalMinutes = 5,
+        [FromQuery, Range(AnalyticsIntervalBounds.MinMinutes, AnalyticsIntervalBounds.MaxMinutes)] int intervalMinutes = 5,
         [FromQuery] bool includeHealthSeries = true,
         CancellationToken cancellationToken = default
     )
     {
-        if (endTime <= startTime)
-            return Problem(detail: "endTime must be greater than startTime", statusCode: 400, title: "Bad Request");
+        if (this.RejectEmptyWindow(startTime, endTime) is { } empty)
+            return empty;
 
         if (this.RejectDateSpan(startTime, endTime) is { } overlong)
             return overlong;
-
-        if (intervalMinutes < 1 || intervalMinutes > 60)
-            return Problem(detail: "intervalMinutes must be between 1 and 60", statusCode: 400, title: "Bad Request");
 
         var result = await _chartDataService.GetDashboardChartDataAsync(
             startTime,
@@ -96,7 +93,11 @@ public class ChartDataController : ControllerBase
             cancellationToken
         );
 
-        var redacted = ChartDataReadScopeGuard.Redact(result, HttpContext.GetGrantedScopes());
+        var grantedScopes = HttpContext.GetGrantedScopes();
+        if (!DenyNoAccountViewerAttribute.Refuses(HttpContext) && Scope.Satisfies(grantedScopes, Scope.TreatmentsRead))
+            result.Notes = await _notes.ReadAsync(startTime, endTime, cancellationToken);
+
+        var redacted = ChartDataReadScopeGuard.Redact(result, grantedScopes);
         if (!TrackerReadAccess.Allows(HttpContext))
             redacted.TrackerMarkers = [];
 
@@ -112,30 +113,30 @@ public class ChartDataController : ControllerBase
     /// <param name="endTime">End of the requested window as a Unix timestamp in milliseconds.
     /// Must be greater than <paramref name="startTime"/>.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>A list of <see cref="BasalPoint"/> representing basal delivery over time.</returns>
+    /// <returns>The <see cref="BasalPoint"/>s of basal delivery over time and the upper limit of their axis.</returns>
     [HttpGet("basal-series")]
     [RemoteQuery]
     [RequireScope(Scope.TreatmentsRead)]
     [ResponseCache(Duration = 60, Location = ResponseCacheLocation.Client)]
-    [ProducesResponseType(typeof(List<BasalPoint>), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(BasalSeriesResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status500InternalServerError)]
     [ErrorEnvelope]
-    public async Task<ActionResult<List<BasalPoint>>> GetBasalSeries(
+    public async Task<ActionResult<BasalSeriesResponse>> GetBasalSeries(
         [FromQuery] long startTime,
         [FromQuery] long endTime,
         CancellationToken cancellationToken = default
     )
     {
-        if (endTime <= startTime)
-            return Problem(detail: "endTime must be greater than startTime", statusCode: 400, title: "Bad Request");
+        if (this.RejectEmptyWindow(startTime, endTime) is { } empty)
+            return empty;
 
         if (this.RejectDateSpan(startTime, endTime) is { } overlong)
             return overlong;
 
-        var basalSeries = await _chartDataService.GetBasalSeriesAsync(startTime, endTime, cancellationToken);
-
-        return Ok(basalSeries);
+        var response = await _chartDataService.GetBasalSeriesWithAxisAsync(startTime, endTime, cancellationToken);
+        response.Points = ChartDataReadScopeGuard.NarrowBasalSeries(response.Points, HttpContext.GetGrantedScopes());
+        return Ok(response);
     }
 
     /// <summary>
@@ -147,7 +148,6 @@ public class ChartDataController : ControllerBase
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Spans that overlap the window, unclipped: one that began before it is returned whole.</returns>
     [HttpGet("basal-delivery-spans")]
-    [RemoteQuery]
     [RequireScope(Scope.TreatmentsRead)]
     [ResponseCache(Duration = 60, Location = ResponseCacheLocation.Client)]
     [ProducesResponseType(typeof(List<BasalDeliverySpanDto>), StatusCodes.Status200OK)]
@@ -160,8 +160,8 @@ public class ChartDataController : ControllerBase
         CancellationToken cancellationToken = default
     )
     {
-        if (endTime <= startTime)
-            return Problem(detail: "endTime must be greater than startTime", statusCode: 400, title: "Bad Request");
+        if (this.RejectEmptyWindow(startTime, endTime) is { } empty)
+            return empty;
 
         if (this.RejectDateSpan(startTime, endTime) is { } overlong)
             return overlong;

@@ -21,14 +21,14 @@ public class SensorAlignedPollerTests
     private static readonly TimeSpan Cadence = TimeSpan.FromSeconds(300);
 
     [ConnectorRegistration("SensorTest", "sensor-test", "SENSORTEST", "SensorTest", Source,
-        SensorReadingIntervalSeconds = 300)]
+        SensorReadingIntervalSeconds = 300, Manufacturer = null, Relay = false)]
     private sealed class SensorConfig : BaseConnectorConfiguration;
 
-    [ConnectorRegistration("PlainTest", "plain-test", "PLAINTEST", "PlainTest", "plain-test-source")]
+    [ConnectorRegistration("PlainTest", "plain-test", "PLAINTEST", "PlainTest", "plain-test-source", Manufacturer = null, Relay = false)]
     private sealed class PlainConfig : BaseConnectorConfiguration;
 
     [ConnectorRegistration("SourcelessTest", "sourceless-test", "SOURCELESSTEST", "SourcelessTest",
-        SensorReadingIntervalSeconds = 300)]
+        SensorReadingIntervalSeconds = 300, Manufacturer = null, Relay = false)]
     private sealed class SourcelessConfig : BaseConnectorConfiguration;
 
     private sealed class ExposedPoller<TConfig>()
@@ -57,7 +57,7 @@ public class SensorAlignedPollerTests
     {
         var publisher = new Mock<IGlucosePublisher>(MockBehavior.Strict);
         publisher
-            .Setup(p => p.GetLatestSensorGlucoseTimestampAsync(Source, It.IsAny<CancellationToken>()))
+            .Setup(p => p.GetLatestSensorGlucoseTimestampAsync(Source, It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(latest);
         return publisher;
     }
@@ -75,7 +75,10 @@ public class SensorAlignedPollerTests
         var onTime = reading + Cadence + SensorSyncAlignment.PublishBuffer;
         next.Should().NotBeNull();
         next!.Value.Should().BeOnOrAfter(onTime).And.BeOnOrBefore(onTime + SensorSyncAlignment.JitterFor(Cadence));
-        publisher.Verify(p => p.GetLatestSensorGlucoseTimestampAsync(Source, It.IsAny<CancellationToken>()), Times.Once);
+        publisher.Verify(
+            p => p.GetLatestSensorGlucoseTimestampAsync(Source, DeviceClockSkew.LatestCredible(now), It.IsAny<CancellationToken>()),
+            Times.Once,
+            "a reading stamped after now and the tolerance says nothing about when the next one arrives");
     }
 
     /// <summary>A timestamp read back without a kind is the UTC it was stored as, not local time.</summary>
@@ -89,6 +92,19 @@ public class SensorAlignedPollerTests
         var next = await poller.AlignAsync(ScopeWith(PublisherReturning(reading)), now);
 
         var onTime = DateTime.SpecifyKind(reading, DateTimeKind.Utc) + Cadence + SensorSyncAlignment.PublishBuffer;
+        next!.Value.Should().BeOnOrAfter(onTime).And.BeOnOrBefore(onTime + SensorSyncAlignment.JitterFor(Cadence));
+    }
+
+    [Fact]
+    public async Task ALocalReading_IsTakenAtItsUtcInstant()
+    {
+        var now = DateTime.UtcNow;
+        var reading = now.AddMinutes(-2);
+        var poller = new ExposedPoller<SensorConfig>();
+
+        var next = await poller.AlignAsync(ScopeWith(PublisherReturning(reading.ToLocalTime())), now);
+
+        var onTime = reading + Cadence + SensorSyncAlignment.PublishBuffer;
         next!.Value.Should().BeOnOrAfter(onTime).And.BeOnOrBefore(onTime + SensorSyncAlignment.JitterFor(Cadence));
     }
 

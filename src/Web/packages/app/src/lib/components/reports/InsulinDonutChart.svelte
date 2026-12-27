@@ -16,11 +16,13 @@
     totalBolus: number;
     manualBolus: number;
     automaticBolus: number;
-    scheduledBasal: number;
-    additionalBasal: number;
+    scheduledBasal?: number | null;
+    additionalBasal?: number | null;
     totalInsulin: number;
     carbIntakes?: CarbIntake[];
     onBolusClick?: (bolus: Bolus) => void;
+    /** The zone its times are read in; the viewer's when not given. */
+    timeZone?: string;
   }
 
   let {
@@ -34,6 +36,7 @@
     totalInsulin,
     carbIntakes = [],
     onBolusClick,
+    timeZone,
   }: Props = $props();
 
   type Level = "all" | "basal" | "bolus" | "manual";
@@ -60,7 +63,11 @@
   ];
 
   const carbByCorrelation = $derived(
-    indexBy(carbIntakes, (c) => c.correlationId || null, (c) => c)
+    indexBy(
+      carbIntakes,
+      (c) => c.correlationId || null,
+      (c) => c
+    )
   );
 
   interface Slice {
@@ -70,6 +77,7 @@
     color: string;
     texture: TextureKey;
     drill?: Level;
+    note?: string;
     bolus?: Bolus;
     linkedCarbs?: number;
   }
@@ -87,7 +95,8 @@
   }
 
   function arcProps(slice: Slice): Record<string, unknown> {
-    const interactive = slice.drill !== undefined || (slice.bolus !== undefined && onBolusClick !== undefined);
+    const interactive =
+      slice.drill !== undefined || (slice.bolus !== undefined && onBolusClick !== undefined);
     // Per-datum props replace the chart-level arc class instead of merging, so the base class is repeated.
     const props: Record<string, unknown> = {
       class: cn("transition-opacity", patternClass(slice.texture), interactive && "cursor-pointer"),
@@ -114,40 +123,92 @@
     switch (current) {
       case "all":
         return [
-          { key: "basal", label: "Basal", value: totalBasal, color: "var(--insulin-basal)", texture: "insulin-scheduled-basal", drill: "basal" },
-          { key: "bolus", label: "Bolus", value: totalBolus, color: "var(--insulin-bolus)", texture: "insulin-bolus", drill: "bolus" },
+          {
+            key: "basal",
+            label: "Basal",
+            value: totalBasal,
+            color: "var(--insulin-basal)",
+            texture: "insulin-scheduled-basal",
+            ...(scheduledBasal != null && additionalBasal != null
+              ? { drill: "basal" as const }
+              : {
+                  note: "Part of this time has no basal schedule. Scheduled and additional basal are not known.",
+                }),
+          },
+          {
+            key: "bolus",
+            label: "Bolus",
+            value: totalBolus,
+            color: "var(--insulin-bolus)",
+            texture: "insulin-bolus",
+            drill: "bolus",
+          },
         ];
       case "basal":
+        if (scheduledBasal == null || additionalBasal == null) return [];
         return [
-          { key: "scheduled-basal", label: "Scheduled basal", value: scheduledBasal, color: "var(--insulin-scheduled-basal)", texture: "insulin-scheduled-basal" },
-          { key: "additional-basal", label: "Additional basal", value: additionalBasal, color: "var(--insulin-additional-basal)", texture: "insulin-temp-basal" },
+          {
+            key: "scheduled-basal",
+            label: "Scheduled basal",
+            value: scheduledBasal,
+            color: "var(--insulin-scheduled-basal)",
+            texture: "insulin-scheduled-basal",
+          },
+          {
+            key: "additional-basal",
+            label: "Additional basal",
+            value: additionalBasal,
+            color: "var(--insulin-additional-basal)",
+            texture: "insulin-temp-basal",
+          },
         ];
       case "bolus":
         return [
-          { key: "manual-bolus", label: "Manual bolus", value: manualBolus, color: "var(--insulin-bolus)", texture: "insulin-bolus", drill: "manual" },
-          { key: "automatic-bolus", label: "Automatic bolus", value: automaticBolus, color: "var(--iob-temporary)", texture: "insulin-automatic-bolus" },
+          {
+            key: "manual-bolus",
+            label: "Manual bolus",
+            value: manualBolus,
+            color: "var(--insulin-bolus)",
+            texture: "insulin-bolus",
+            drill: "manual",
+          },
+          {
+            key: "automatic-bolus",
+            label: "Automatic bolus",
+            value: automaticBolus,
+            color: "var(--iob-temporary)",
+            texture: "insulin-automatic-bolus",
+          },
         ];
       case "manual":
         if (boluses.length === 0) {
           return [
-            { key: "bolus-0", label: "Manual bolus", value: manualBolus, color: individualBolusShades[0], texture: "insulin-bolus" },
+            {
+              key: "bolus-0",
+              label: "Manual bolus",
+              value: manualBolus,
+              color: individualBolusShades[0],
+              texture: "insulin-bolus",
+            },
           ];
         }
-        return boluses.filter((bolus) => (bolus.insulin ?? 0) > 0).map((bolus, i) => {
-          const linkedCarb = bolus.correlationId
-            ? carbByCorrelation.get(bolus.correlationId)
-            : undefined;
-          const time = bolus.mills ? formatClock(bolus.mills) : undefined;
-          return {
-            key: `bolus-${i}`,
-            label: `Bolus${time ? ` @ ${time}` : ""}`,
-            value: bolus.insulin ?? 0,
-            color: individualBolusShades[i % individualBolusShades.length],
-            texture: "insulin-bolus",
-            bolus,
-            linkedCarbs: linkedCarb?.carbs ?? undefined,
-          };
-        });
+        return boluses
+          .filter((bolus) => (bolus.insulin ?? 0) > 0)
+          .map((bolus, i) => {
+            const linkedCarb = bolus.correlationId
+              ? carbByCorrelation.get(bolus.correlationId)
+              : undefined;
+            const time = bolus.mills ? formatClock(bolus.mills, { timeZone }) : undefined;
+            return {
+              key: `bolus-${i}`,
+              label: `Bolus${time ? ` @ ${time}` : ""}`,
+              value: bolus.insulin ?? 0,
+              color: individualBolusShades[i % individualBolusShades.length],
+              texture: "insulin-bolus",
+              bolus,
+              linkedCarbs: linkedCarb?.carbs ?? undefined,
+            };
+          });
     }
   }
 
@@ -251,14 +312,17 @@
                 <div class="font-semibold">{d.label}</div>
                 <div class="tabular-nums">{d.value.toFixed(2)}U</div>
                 {#if d.linkedCarbs}
-                  <div class="text-muted-foreground tabular-nums">
-                    {d.linkedCarbs}g carbs
+                  <div class="text-muted-foreground tabular-nums">{d.linkedCarbs}g carbs</div>
+                {/if}
+                {#if d.note}
+                  <div
+                    class="text-xs text-muted-foreground border-t border-border pt-1 mt-1 max-w-48"
+                  >
+                    {d.note}
                   </div>
                 {/if}
                 {#if d.bolus || d.drill}
-                  <div
-                    class="text-xs text-muted-foreground border-t border-border pt-1 mt-1"
-                  >
+                  <div class="text-xs text-muted-foreground border-t border-border pt-1 mt-1">
                     {d.bolus ? "Select to view" : "Select to expand"}
                   </div>
                 {/if}

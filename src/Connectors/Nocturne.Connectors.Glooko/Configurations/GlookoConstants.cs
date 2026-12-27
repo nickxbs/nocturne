@@ -1,3 +1,6 @@
+using Nocturne.Connectors.Core.Constants;
+using Nocturne.Connectors.Core.Models;
+
 namespace Nocturne.Connectors.Glooko.Configurations;
 
 /// <summary>
@@ -15,14 +18,77 @@ public static class GlookoConstants
     public const string RegionUS = "US";
 
     /// <summary>
+    ///     Not a server: the sign-in asks Glooko's region lookup which server holds the account
+    ///     (<see cref="RegionLookupUrl"/>), and falls back to <see cref="DefaultRegion"/> when it cannot tell.
+    /// </summary>
+    public const string RegionAuto = "Auto";
+
+    /// <summary>
     ///     All supported region codes (runtime list for validation).
     /// </summary>
     public static readonly string[] AllowedRegions = [RegionCA, RegionDEFR, RegionEU, RegionUS];
 
     /// <summary>
-    ///     Default region when none is configured.
+    ///     The server a sign-in uses when the region is <see cref="RegionAuto"/> and the lookup gives
+    ///     no known region, and when a configured region is not one of <see cref="AllowedRegions"/>.
     /// </summary>
     public const string DefaultRegion = RegionUS;
+
+    /// <summary>
+    ///     Glooko's region lookup. Takes <c>emailHash</c>, the lowercase hex SHA-256 of the trimmed,
+    ///     lowercased email, and answers <c>{ "urls": { "apiBase": "https://&lt;prefix&gt;.patient-api.glooko.com" } }</c>.
+    ///     An email Glooko does not know is answered with a region too, so the answer does not show
+    ///     that the account exists.
+    /// </summary>
+    public const string RegionLookupUrl = "https://global.api.glooko.com/api/v2/users/region";
+
+    /// <summary>
+    ///     How long a sign-in waits for the region lookup before it signs in on the fallback. The
+    ///     lookup is sent once, on its own client with no retries and no circuit breaker, so an
+    ///     outage of Glooko's global host neither delays a sign-in by the retry budget nor trips the
+    ///     breaker that guards the regional sign-ins.
+    /// </summary>
+    public static readonly TimeSpan RegionLookupTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    ///     The region of each host prefix the lookup answers with. The lookup names
+    ///     <c>patient-api</c> hosts, which the connector does not read from, so a prefix maps to the
+    ///     region's entry in <see cref="ServerMapping"/> rather than the connector adopting the host.
+    /// </summary>
+    private static readonly IReadOnlyDictionary<string, string> RegionByHostPrefix =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["ca"] = RegionCA,
+            ["de-fr"] = RegionDEFR,
+            ["eu"] = RegionEU,
+            ["us"] = RegionUS,
+        };
+
+    /// <summary>Whether a configured region asks for the lookup.</summary>
+    public static bool IsAutoRegion(string? server) =>
+        string.Equals(server?.Trim(), RegionAuto, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    ///     The region of an API base the lookup answered with, or null for a host this connector
+    ///     has no region for. A host without a prefix (<c>api.glooko.com</c>) is the US server.
+    /// </summary>
+    public static string? RegionForApiBase(string? apiBase)
+    {
+        if (!Uri.TryCreate(apiBase, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
+            return null;
+
+        var host = uri.Host.TrimEnd('.');
+        if (!host.EndsWith(".glooko.com", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        var labels = host[..^".glooko.com".Length].Split('.');
+        return labels switch
+        {
+            ["api" or "patient-api"] => RegionUS,
+            [var prefix, "api" or "patient-api"] => RegionByHostPrefix.GetValueOrDefault(prefix),
+            _ => null,
+        };
+    }
 
     // -- Server mapping -------------------------------------------------------
 
@@ -197,6 +263,24 @@ public static class GlookoConstants
     public const string Ssv2InitialLastUpdatedAt = "1970-01-01T00:00:00.000Z";
 
     /// <summary>
+    ///     The SSV2 feeds whose records are stored as more than one type, or that share a read with one. The cursor that
+    ///     an earlier version kept under the path of such a feed also moved while a type was switched off, so it is not
+    ///     used.
+    /// </summary>
+    private static readonly HashSet<string> Ssv2SharedFeeds = new(StringComparer.Ordinal)
+    {
+        NormalBolusesPath, ScheduledBasalsPath, TemporaryBasalsPath, SuspendBasalsPath, MeterReadingsPath, FoodsPath,
+        Ssv2InjectionBolusesPath, Ssv2InjectionBasalsPath, Ssv2InsulinEventsPath, Ssv2ExtendedBolusesPath,
+    };
+
+    /// <summary>
+    ///     Where the cursor is kept up to which the records of an SSV2 feed are stored as <paramref name="type"/>. Each
+    ///     type of a shared feed has its own, so one that is switched on gets what the feed was read for without it.
+    /// </summary>
+    public static string Ssv2CursorKey(string feed, SyncDataType type) =>
+        Ssv2SharedFeeds.Contains(feed) ? $"{feed}#{type}" : feed;
+
+    /// <summary>
     ///     Records requested per SSV2 page. The app uses a few hundred; this bounds memory per call.
     /// </summary>
     public const int Ssv2PageSize = 500;
@@ -229,6 +313,8 @@ public static class GlookoConstants
     /// <summary>
     ///     Pump mode series requested from the v3 graph/data endpoint.
     ///     Device-family-prefixed series covering CamAPS FX, Control-IQ, Omnipod 5, Basal-iQ, and generic pumps.
+    ///     <c>pumpCamapsNoCgmMode</c> is left out: it is a lost sensor, not a state of the pump, and the gap in the
+    ///     readings shows it.
     /// </summary>
     public static readonly string[] V3PumpModeSeries =
     [
@@ -236,7 +322,7 @@ public static class GlookoConstants
         "pumpCamapsAutomaticMode", "pumpCamapsManualMode", "pumpCamapsBoostMode",
         "pumpCamapsEaseOffMode", "pumpCamapsLibertyMode",
         "pumpCamapsPumpDeliverySuspendedMode",
-        "pumpCamapsNoPumpConnectivityMode", "pumpCamapsBluetoothTurnedOffMode", "pumpCamapsNoCgmMode",
+        "pumpCamapsNoPumpConnectivityMode", "pumpCamapsBluetoothTurnedOffMode",
         // Control-IQ
         "pumpControliqAutomaticMode", "pumpControliqManualMode",
         "pumpControliqSleepMode", "pumpControliqExerciseMode",
@@ -279,11 +365,20 @@ public static class GlookoConstants
     public static readonly TimeSpan SyncChunkSize = TimeSpan.FromDays(14);
 
     /// <summary>
+    ///     How much of the start of a V2 or SSV2 window may lack boluses that Glooko holds. <c>lastUpdatedAt</c> is the
+    ///     window start in local time written as UTC, and it is not known whether Glooko compares it with the real UTC
+    ///     time of an update (#6073). If it does, the answer lacks up to the UTC offset, 14 hours in the east, and of
+    ///     two boluses at one time it can hold only the one updated later. The end needs no margin: it cuts by the
+    ///     time of the bolus, which is the same for both.
+    /// </summary>
+    public static readonly TimeSpan UnsureWindowStart = TimeSpan.FromHours(14);
+
+    /// <summary>
     ///     How far back a full walk reads. Glooko posts pump data in batches, often days after the
     ///     fact, so a background sync cannot resume from the newest stored record; it re-reads a
     ///     short lookback every run and this whole span once per <see cref="FullWalkInterval"/>.
     /// </summary>
-    public const int FullWalkMonths = 6;
+    public const int FullWalkMonths = ConnectorRunLimits.DefaultInitialSyncMonths;
 
     /// <summary>
     ///     How far back a scheduled run reaches between lookback reads. Re-reading the whole
@@ -329,6 +424,54 @@ public static class GlookoConstants
     ///     the walk runs so a walk that never finishes still counts against the retry interval.
     /// </summary>
     public const string FullWalkAttemptStamp = "full-walk-attempt";
+
+    /// <summary>
+    ///     As <see cref="LookbackReadStamp"/>, <see cref="FullWalkStamp"/> and <see cref="FullWalkAttemptStamp"/>, for the
+    ///     pump modes of the SSV2 route. They have no cursor there, so they alone are read by window, and a stamp of the
+    ///     other routes says nothing about them.
+    /// </summary>
+    public const string PumpModeLookbackReadStamp = "pump-mode-lookback-read";
+
+    /// <inheritdoc cref="PumpModeLookbackReadStamp"/>
+    public const string PumpModeFullWalkStamp = "pump-mode-full-walk";
+
+    /// <inheritdoc cref="PumpModeLookbackReadStamp"/>
+    public const string PumpModeFullWalkAttemptStamp = "pump-mode-full-walk-attempt";
+
+    /// <summary>
+    ///     The vendor-state key for the profile zones (<see cref="Nocturne.Core.Contracts.Connectors.ConnectorProfileZone"/>) of the last full
+    ///     walk that read CGM readings in them. Until it is stored, a run may move stored readings.
+    /// </summary>
+    public const string GlucoseWalkZonesKey = "glucose-walk-zones";
+
+    /// <summary>
+    ///     As <see cref="GlucoseWalkZonesKey"/>, for the last full walk that read every type the tenant syncs.
+    ///     Until it is stored, a run moves the stored rows its publishes would skip.
+    /// </summary>
+    public const string RecordWalkZonesKey = "record-walk-zones";
+
+    /// <summary>
+    ///     As <see cref="RecordWalkZonesKey"/>, for an SSV2 run that read <see cref="Ssv2ZoneReread"/> again.
+    /// </summary>
+    public const string Ssv2ReadZonesKey = "ssv2-read-zones";
+
+    /// <summary>
+    ///     How far back an SSV2 run reads again when it first uses a profile zone. Its cursors read on from the
+    ///     last run, so without this the newest stored readings would stay at the hour they had before.
+    /// </summary>
+    public static readonly TimeSpan Ssv2ZoneReread = TimeSpan.FromHours(48);
+
+    /// <summary>
+    ///     How recent the stored insulin is that a run moves first, all types together: more than IOB reads back.
+    /// </summary>
+    public static readonly TimeSpan RecentInsulin = TimeSpan.FromHours(48);
+
+    /// <summary>
+    ///     How long after the first profile zone was seen an insulin feed Glooko does not answer for can keep a run
+    ///     from storing insulin. By then the feed's stored rows are older than IOB reads back, and insulin that
+    ///     never arrives does more harm than old rows at the hour they had.
+    /// </summary>
+    public static readonly TimeSpan UnreadInsulinHold = TimeSpan.FromHours(24);
 
     // -- Device information (sent during sign-in) -----------------------------
 

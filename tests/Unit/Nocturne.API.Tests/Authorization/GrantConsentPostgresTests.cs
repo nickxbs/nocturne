@@ -6,7 +6,7 @@ using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Nocturne.API.Services.Auth;
-using Nocturne.API.Services.Identity;
+using Nocturne.API.Tests.Services.Identity;
 using Nocturne.Core.Contracts.Auth;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.Identity;
@@ -37,48 +37,13 @@ public class GrantConsentPostgresTests(GrantConsentPostgresTests.Database databa
     private static readonly TimeSpan LockWait = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan DeadlockDetection = TimeSpan.FromSeconds(3);
 
-    public sealed class Database : IAsyncLifetime
-    {
-        public string AppConnectionString { get; private set; } = string.Empty;
-        public string MigratorConnectionString { get; private set; } = string.Empty;
+    public sealed class Database() : MigratedDatabase("grant_consent");
 
-        public async Task InitializeAsync()
-        {
-            var database = await SharedPostgres.CreateMigratedDatabaseAsync("grant_consent");
-            AppConnectionString = database.AppConnectionString;
-            MigratorConnectionString = database.MigratorConnectionString;
-        }
-
-        public Task DisposeAsync() => Task.CompletedTask;
-    }
-
-    /// <summary>Runs <paramref name="before"/> once, just before the first statement <paramref name="when"/> accepts.</summary>
-    private sealed class BeforeStatement(Func<DbCommand, bool> when, Func<Task> before) : DbCommandInterceptor
-    {
-        private int _fired;
-
-        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
-            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
-            CancellationToken cancellationToken = default)
-        {
-            await RunAsync(command);
-            return result;
-        }
-
-        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
-            DbCommand command, CommandEventData eventData, InterceptionResult<int> result,
-            CancellationToken cancellationToken = default)
-        {
-            await RunAsync(command);
-            return result;
-        }
-
-        private async Task RunAsync(DbCommand command)
-        {
-            if (when(command) && Interlocked.Exchange(ref _fired, 1) == 0)
-                await before();
-        }
-    }
+    /// <summary>
+    /// Runs <paramref name="before"/> once, just before the first statement <paramref name="when"/> accepts,
+    /// a <c>SaveChanges</c> batch and a read included.
+    /// </summary>
+    private static BeforeStatement Before(Func<DbCommand, bool> when, Func<Task> before) => new(when, 1, before, readers: true);
 
     /// <summary>Records every statement that failed, so a deadlock a retry hid is still seen.</summary>
     private sealed class FailureLog : DbCommandInterceptor
@@ -121,14 +86,7 @@ public class GrantConsentPostgresTests(GrantConsentPostgresTests.Database databa
         await using (var conn = new NpgsqlConnection(database.MigratorConnectionString))
         {
             await conn.OpenAsync();
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-                VALUES (@id, @slug, 'grant-consent-test', true, now(), now())
-                """;
-            cmd.Parameters.Add(new NpgsqlParameter("@id", tenant));
-            cmd.Parameters.Add(new NpgsqlParameter("@slug", $"consent-{tenant:N}"));
-            await cmd.ExecuteNonQueryAsync();
+            await conn.SeedTenantAsync(tenant, $"consent-{tenant:N}", "grant-consent-test");
         }
 
         var subject = Guid.CreateVersion7();
@@ -175,11 +133,9 @@ public class GrantConsentPostgresTests(GrantConsentPostgresTests.Database databa
     private static async Task RemoveMembershipAsync(SuppliedContextFactory contexts, Seeded seeded)
     {
         await using var unit = await DbUnitOfWork.OpenForTenantAsync(contexts, seeded.Tenant);
-        var members = new TenantMembershipRepository(unit, AccountLinkRoutes.Off);
-        var member = (await members.FindMemberAsync(seeded.Tenant, seeded.Subject, CancellationToken.None))!;
-        var revocation = new GrantRevocationService(new GuestSessionCacheService(new MemoryCache(new MemoryCacheOptions())));
-        await unit.CommitAsync(token => MembershipRemoval.StageAsync(
-            unit, members, revocation, seeded.Tenant, member, MembershipEndHow.Removed, DateTime.UtcNow, token));
+        var revocation = new GrantRevocationService(new GuestSessionCacheService(new MemoryCache(new MemoryCacheOptions())), new MemoryCache(new MemoryCacheOptions()));
+        await unit.CommitAsync(token => MembershipRemovals.StageAsync(
+            unit, revocation, seeded.Tenant, seeded.Subject, DateTime.UtcNow, token));
     }
 
     private async Task<List<OAuthGrantEntity>> GrantsAsync(Seeded seeded)
@@ -195,7 +151,7 @@ public class GrantConsentPostgresTests(GrantConsentPostgresTests.Database databa
         var firstIsAboutToCreate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var first = new SuppliedContextFactory(
-            () => Context(seeded.Tenant, new BeforeStatement(WritesGrant, () =>
+            () => Context(seeded.Tenant, Before(WritesGrant, () =>
             {
                 firstIsAboutToCreate.SetResult();
                 return releaseFirst.Task.WaitAsync(Eventually.DefaultPatience);
@@ -225,7 +181,7 @@ public class GrantConsentPostgresTests(GrantConsentPostgresTests.Database databa
         var revokedAt = DateTime.UtcNow;
         var revoker = new OAuthGrantRepository(seeded.Contexts);
         var consenting = new SuppliedContextFactory(
-            () => Context(seeded.Tenant, new BeforeStatement(
+            () => Context(seeded.Tenant, Before(
                 NthGrantStatement(2),
                 () => revoker.RevokeAsync([revoked], revokedAt, CancellationToken.None))));
 
@@ -248,7 +204,7 @@ public class GrantConsentPostgresTests(GrantConsentPostgresTests.Database databa
         var seeded = await SeedAsync();
         var grant = await SeedGrantAsync(seeded, OAuthGrantTypes.App, ["glucose.read", "entries.read"]);
         var consenting = new SuppliedContextFactory(
-            () => Context(seeded.Tenant, new BeforeStatement(NthGrantStatement(2), async () =>
+            () => Context(seeded.Tenant, Before(NthGrantStatement(2), async () =>
             {
                 await using var editor = Context(seeded.Tenant);
                 var row = await editor.OAuthGrants.SingleAsync(g => g.Id == grant);
@@ -300,7 +256,7 @@ public class GrantConsentPostgresTests(GrantConsentPostgresTests.Database databa
         var consentIsAboutToCreate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseConsent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var consenting = new SuppliedContextFactory(
-            () => Context(seeded.Tenant, new BeforeStatement(WritesGrant, () =>
+            () => Context(seeded.Tenant, Before(WritesGrant, () =>
             {
                 consentIsAboutToCreate.SetResult();
                 return releaseConsent.Task.WaitAsync(Eventually.DefaultPatience);
@@ -327,7 +283,7 @@ public class GrantConsentPostgresTests(GrantConsentPostgresTests.Database databa
         var consentIsAboutToCreate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseConsent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var consenting = new SuppliedContextFactory(
-            () => Context(seeded.Tenant, failures, new BeforeStatement(WritesGrant, () =>
+            () => Context(seeded.Tenant, failures, Before(WritesGrant, () =>
             {
                 consentIsAboutToCreate.SetResult();
                 return releaseConsent.Task.WaitAsync(Eventually.DefaultPatience);
@@ -337,7 +293,7 @@ public class GrantConsentPostgresTests(GrantConsentPostgresTests.Database databa
         var consent = Task.Run(() => ConsentAsync(consenting, seeded, "glucose.read"));
         await consentIsAboutToCreate.Task.WaitAsync(Eventually.DefaultPatience);
         var deletion = Task.Run(() =>
-            new SubjectRepository(deleting, AccountLinkRoutes.Off).DeleteAsync(seeded.Subject, CancellationToken.None));
+            SubjectDeletions.DeleteAsync(deleting, AccountLinkRoutes.Off, seeded.Subject, CancellationToken.None));
 
         var finishedAhead = await Task.WhenAny(deletion, Task.Delay(DeadlockDetection));
         finishedAhead.Should().NotBe(deletion, "the deletion waits for the consent to commit");
@@ -371,7 +327,7 @@ public class GrantConsentPostgresTests(GrantConsentPostgresTests.Database databa
         var grant = await SeedGrantAsync(seeded, OAuthGrantTypes.App, ["glucose.read", "entries.read"]);
         StagedGrantConsent? merged = null;
         var editing = new SuppliedContextFactory(
-            () => Context(seeded.Tenant, new BeforeStatement(
+            () => Context(seeded.Tenant, Before(
                 command => command.CommandText.StartsWith("UPDATE", StringComparison.Ordinal)
                     && command.CommandText.Contains("oauth_grants", StringComparison.Ordinal),
                 async () => merged = await ConsentAsync(seeded.Contexts, seeded, "treatments.read"))));
@@ -380,13 +336,12 @@ public class GrantConsentPostgresTests(GrantConsentPostgresTests.Database databa
             editing,
             new OAuthGrantRepository(editing),
             Mock.Of<IOAuthClientService>(),
-            guestSessions,
-            new GrantRevocationService(guestSessions),
+            new GrantRevocationService(guestSessions, new MemoryCache(new MemoryCacheOptions())),
             new GrantConsentService(NullLogger<GrantConsentService>.Instance),
             TimeProvider.System,
             NullLogger<OAuthGrantService>.Instance);
 
-        var edited = await service.UpdateGrantAsync(grant, seeded.Subject, new GrantScopeBounds(new HashSet<string> { Scope.FullAccess }, new HashSet<string> { Scope.FullAccess }), scopes: ["glucose.read"]);
+        var edited = await service.UpdateOwnAppGrantAsync(grant, seeded.Subject, new HashSet<string> { Scope.FullAccess }, scopes: ["glucose.read"]);
 
         merged.Should().NotBeNull("the consent merged while the edit was paused before its save");
         merged!.Created.Should().BeFalse();

@@ -11,6 +11,7 @@ using Nocturne.Core.Models;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.ClientDevices;
 using Nocturne.Core.Models.Identity;
+using Nocturne.Tests.Shared.Infrastructure;
 using Xunit;
 
 namespace Nocturne.API.Tests.Services.Identity;
@@ -51,7 +52,7 @@ public class TeamStaffAnnouncerTests
             _tenants.Setup(t => t.GetAsync(site, It.IsAny<CancellationToken>())).ReturnsAsync(new TenantRecord(
                 site, $"s-{site:N}", "Site", true, false, false, false, null, null, null, null, null,
                 null, null, null, null, null, null, DateTime.UtcNow, DateTime.UtcNow, null));
-            Reads(site, TeamId, () => new TeamStaffWaiting("Ward 4", _waiting.ToList()));
+            Reads(site, TeamId, () => new TeamStaffWaiting("Ward 4", _waiting.ToList(), false));
         }
     }
 
@@ -61,7 +62,7 @@ public class TeamStaffAnnouncerTests
             .Returns((Guid _, Guid _, DateTime _, Func<TeamStaffWaiting?, Task> work, CancellationToken _) => work(read()));
 
     private static TenantMemberRecord Member(Guid site, Guid subject, string role) => new(
-        Guid.CreateVersion7(), site, subject, "Person", null, true, false, false, false, false,
+        Guid.CreateVersion7(), site, subject, "Person", null, true, false, false, Nocturne.Core.Models.Authorization.SubjectKind.Local, null, false, false,
         [new TenantMemberRoleRecord(Guid.CreateVersion7(), role, role, [Scope.GlucoseRead])],
         null, null, null, false, null, null, null, DateTime.UtcNow, []);
 
@@ -82,7 +83,7 @@ public class TeamStaffAnnouncerTests
 
     private IEnumerable<RecordingNotices.Notice> Live(string type) => _notices.Live.Where(n => n.Type == type);
 
-    private static int CountOf(RecordingNotices.Notice notice) => int.Parse(notice.Metadata![TeamStaffAnnouncer.CountKey].ToString()!);
+    private static int CountOf(RecordingNotices.Notice notice) => int.Parse(notice.Metadata.TextAt(TeamStaffAnnouncer.CountKey));
 
     [Fact]
     public async Task Each_owner_in_force_gets_one_notice_in_that_sites_scope_and_no_one_else_does()
@@ -91,10 +92,10 @@ public class TeamStaffAnnouncerTests
 
         await Announcer().AnnounceAsync(Recount(Site));
 
-        Live(TeamStaffAnnouncer.WaitingType).Select(n => (n.Tenant, n.User, n.Source, n.Title)).Should().BeEquivalentTo(new (Guid?, string, string, string)[]
+        Live(InAppNotificationType.TeamStaffWaiting.ToWireString()).Select(n => (n.Tenant, n.User, n.Source, n.Title)).Should().BeEquivalentTo(new (Guid?, string, string, string)[]
         {
-            (Site, OwnerA.ToString(), TeamId.ToString(), TeamStaffAnnouncer.WaitingTitleKey),
-            (Site, OwnerB.ToString(), TeamId.ToString(), TeamStaffAnnouncer.WaitingTitleKey),
+            (Site, OwnerA.ToString(), TeamId.ToString(), NotificationLabel.TeamStaffWaiting.ToWireString()),
+            (Site, OwnerB.ToString(), TeamId.ToString(), NotificationLabel.TeamStaffWaiting.ToWireString()),
         });
     }
 
@@ -105,7 +106,7 @@ public class TeamStaffAnnouncerTests
 
         await Announcer().AnnounceAsync(Recount(Site));
 
-        Live(TeamStaffAnnouncer.WaitingType).First().Metadata.Should().Equal(new Dictionary<string, object>
+        Live(InAppNotificationType.TeamStaffWaiting.ToWireString()).First().Metadata.Should().Equal(new Dictionary<string, object>
         {
             [TeamStaffAnnouncer.TeamKey] = "Ward 4",
             [TeamStaffAnnouncer.TeamIdKey] = TeamId,
@@ -121,7 +122,7 @@ public class TeamStaffAnnouncerTests
 
         await Announcer().AnnounceAsync(Recount(Site));
 
-        Live(TeamStaffAnnouncer.WaitingType).Should().OnlyContain(n => CountOf(n) == 2);
+        Live(InAppNotificationType.TeamStaffWaiting.ToWireString()).Should().OnlyContain(n => CountOf(n) == 2);
     }
 
     [Fact]
@@ -138,7 +139,7 @@ public class TeamStaffAnnouncerTests
         Waiting(3);
         await announcer.AnnounceAsync(Recount(Site));
 
-        Live(TeamStaffAnnouncer.WaitingType).Should().HaveCount(2).And.OnlyContain(n => CountOf(n) == 3);
+        Live(InAppNotificationType.TeamStaffWaiting.ToWireString()).Should().HaveCount(2).And.OnlyContain(n => CountOf(n) == 3);
         _notices.All.Where(n => n.Archived is not null).Should().OnlyContain(n => n.Archived == NotificationArchiveReason.Superseded);
     }
 
@@ -176,14 +177,14 @@ public class TeamStaffAnnouncerTests
     {
         var announcer = Announcer();
         Waiting(2);
-        Reads(Site, OtherTeam, () => new TeamStaffWaiting("Ward 5", [Guid.CreateVersion7()]));
+        Reads(Site, OtherTeam, () => new TeamStaffWaiting("Ward 5", [Guid.CreateVersion7()], false));
         await announcer.AnnounceAsync(new StaffNotices(
             [new TeamSiteKey(Site, TeamId), new TeamSiteKey(Site, OtherTeam), new TeamSiteKey(OtherSite, TeamId)], []));
 
         Waiting(0);
         await announcer.AnnounceAsync(Recount(Site));
 
-        Live(TeamStaffAnnouncer.WaitingType).Select(n => (n.Tenant, n.Source)).Should().BeEquivalentTo(new (Guid?, string)[]
+        Live(InAppNotificationType.TeamStaffWaiting.ToWireString()).Select(n => (n.Tenant, n.Source)).Should().BeEquivalentTo(new (Guid?, string)[]
         {
             (Site, OtherTeam.ToString()), (Site, OtherTeam.ToString()), (OtherSite, TeamId.ToString()), (OtherSite, TeamId.ToString()),
         });
@@ -199,11 +200,11 @@ public class TeamStaffAnnouncerTests
         Waiting(0);
         await announcer.AnnounceAsync(Recount(Site));
 
-        var joined = Live(TeamStaffAnnouncer.JoinedType).ToList();
+        var joined = Live(InAppNotificationType.TeamStaffJoined.ToWireString()).ToList();
         joined.Select(n => (n.User, n.Source, n.Title)).Should().BeEquivalentTo(new[]
         {
-            (OwnerA.ToString(), TeamId.ToString(), TeamStaffAnnouncer.JoinedTitleKey),
-            (OwnerB.ToString(), TeamId.ToString(), TeamStaffAnnouncer.JoinedTitleKey),
+            (OwnerA.ToString(), TeamId.ToString(), NotificationLabel.TeamStaffJoined.ToWireString()),
+            (OwnerB.ToString(), TeamId.ToString(), NotificationLabel.TeamStaffJoined.ToWireString()),
         });
         joined.Should().OnlyContain(n => n.Metadata!.Count == 2 && (string)n.Metadata[TeamStaffAnnouncer.TeamKey] == "Ward 4");
         _notices.All.Should().HaveCount(2, "the second announcement files nothing while one is active");
@@ -226,34 +227,34 @@ public class TeamStaffAnnouncerTests
 
         await Announcer().AnnounceAsync(new StaffNotices([new TeamSiteKey(Site, TeamId)], [new TeamSiteKey(Site, TeamId)]));
 
-        _notices.Live.Select(n => n.Type).Distinct().Should().BeEquivalentTo(TeamStaffAnnouncer.WaitingType, TeamStaffAnnouncer.JoinedType);
+        _notices.Live.Select(n => n.Type).Distinct().Should().BeEquivalentTo(InAppNotificationType.TeamStaffWaiting.ToWireString(), InAppNotificationType.TeamStaffJoined.ToWireString());
     }
 
     [Fact]
     public async Task An_owner_change_recounts_every_team_with_access_to_the_site()
     {
         Waiting(2);
-        Reads(Site, OtherTeam, () => new TeamStaffWaiting("Ward 5", [Guid.CreateVersion7()]));
+        Reads(Site, OtherTeam, () => new TeamStaffWaiting("Ward 5", [Guid.CreateVersion7()], false));
         _teams.Setup(t => t.ListAccessOfTenantAsync(Site, It.IsAny<DateTime>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([Access(TeamId), Access(OtherTeam)]);
 
         await Announcer().RecountOwnerChangeAsync(Site, Guid.CreateVersion7());
 
-        Live(TeamStaffAnnouncer.WaitingType).Select(n => (n.Source, CountOf(n))).Should().BeEquivalentTo(new[]
+        Live(InAppNotificationType.TeamStaffWaiting.ToWireString()).Select(n => (n.Source, CountOf(n))).Should().BeEquivalentTo(new[]
         {
             (TeamId.ToString(), 2), (TeamId.ToString(), 2), (OtherTeam.ToString(), 1), (OtherTeam.ToString(), 1),
         });
     }
 
     private static TenantTeamAccess Access(Guid team) =>
-        new(team, "Ward", [], false, null, false, null, null, DateTime.UtcNow, false, []);
+        new(team, "Ward", [], false, null, false, null, null, DateTime.UtcNow, TeamStaffRule.OwnerApproves, TeamStaffReach.EveryPerson, []);
 
     [Fact]
     public void The_waiting_the_joined_and_the_rename_notice_each_have_a_source_of_their_own()
     {
         var templates = new NotificationTemplateRegistry().AddBuiltInTemplates();
 
-        var sources = new[] { TeamStaffAnnouncer.WaitingType, TeamStaffAnnouncer.JoinedType, TeamRenameAnnouncer.NotificationType }
+        var sources = new[] { InAppNotificationType.TeamStaffWaiting, InAppNotificationType.TeamStaffJoined, InAppNotificationType.TeamRenamed }
             .Select(type => templates.GetTemplate(type)!.Source)
             .ToList();
 
@@ -262,19 +263,23 @@ public class TeamStaffAnnouncerTests
     }
 
     [Theory]
-    [InlineData(TeamStaffAnnouncer.WaitingType, TeamStaffAnnouncer.WaitingTitleKey)]
-    [InlineData(TeamStaffAnnouncer.JoinedType, TeamStaffAnnouncer.JoinedTitleKey)]
-    public void A_notice_never_reaches_a_device(string type, string title)
+    [InlineData(InAppNotificationType.TeamStaffWaiting, NotificationLabel.TeamStaffWaiting)]
+    [InlineData(InAppNotificationType.TeamStaffJoined, NotificationLabel.TeamStaffJoined)]
+    public void A_notice_never_reaches_a_device(InAppNotificationType notificationType, NotificationLabel label)
     {
-        DeviceNotificationMirror.Qualifies(new InAppNotificationDto
+        var template = new NotificationTemplateRegistry().AddBuiltInTemplates().GetTemplate(notificationType)!;
+        InAppNotificationDto InWords(NotificationCategory category) => new()
         {
-            Type = type,
-            Title = title,
-            Category = NotificationCategory.Informational,
-            Urgency = NotificationUrgency.Info,
-        }).Should().BeFalse("a label key reads as nothing on a device, which has no translations");
-        DeviceNotificationMirror.IsLabelKey(title).Should().BeTrue();
-        new NotificationTemplateRegistry().AddBuiltInTemplates().GetTemplate(type)!.Category.Should().Be(NotificationCategory.Informational);
+            Type = notificationType.ToWireString(),
+            Title = $"The words of {label}",
+            Category = category,
+            Urgency = template.DefaultUrgency,
+        };
+
+        DeviceNotificationMirror.Qualifies(InWords(template.Category), template.MirroredToDevices)
+            .Should().BeFalse("a notice about staff is informational");
+        DeviceNotificationMirror.Qualifies(InWords(NotificationCategory.ActionRequired), template.MirroredToDevices)
+            .Should().BeTrue("nothing but its category keeps it off");
     }
 
     [Theory]

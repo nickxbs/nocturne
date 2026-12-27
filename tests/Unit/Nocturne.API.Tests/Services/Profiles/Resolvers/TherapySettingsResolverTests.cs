@@ -39,19 +39,30 @@ public class TherapySettingsResolverTests : IDisposable
 
     private static TherapySettings MakeSettings(
         double dia = 5.0,
-        int carbsHr = 25,
+        int? carbsHr = 25,
         string? timezone = "America/New_York",
         string? units = "mg/dL",
         bool isExternallyManaged = false) => new()
+        {
+            Id = Guid.NewGuid(),
+            ProfileName = "Default",
+            Dia = dia,
+            CarbsHr = carbsHr,
+            Timezone = timezone,
+            Units = units,
+            IsExternallyManaged = isExternallyManaged,
+        };
+
+    [Fact]
+    public async Task GetTimezone_ReadsThePatientRecordThroughTheCache()
     {
-        Id = Guid.NewGuid(),
-        ProfileName = "Default",
-        Dia = dia,
-        CarbsHr = carbsHr,
-        Timezone = timezone,
-        Units = units,
-        IsExternallyManaged = isExternallyManaged,
-    };
+        _patientRecordRepo.Setup(r => r.GetAsync(default)).ReturnsAsync(new PatientRecord { Timezone = "Australia/Sydney" });
+
+        (await _sut.GetTimezoneAsync()).Should().Be("Australia/Sydney");
+        (await _sut.GetTimezoneAsync()).Should().Be("Australia/Sydney");
+
+        _patientRecordRepo.Verify(r => r.GetAsync(default), Times.Once);
+    }
 
     [Fact]
     public async Task GetDIA_ReturnsPatientInsulinDia_WhenNotExternallyManaged()
@@ -95,23 +106,47 @@ public class TherapySettingsResolverTests : IDisposable
     }
 
     [Fact]
-    public async Task GetDIA_ReturnsDefault_WhenNoSettingsExist()
+    public async Task GetDIA_IsUnset_WhenNothingSetsIt()
     {
         _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
             .ReturnsAsync(Array.Empty<TherapySettings>());
 
         var result = await _sut.GetDIAAsync(NoonMills);
 
-        result.Should().Be(3.0);
+        result.Should().Be(null);
+    }
+
+    [Fact]
+    public async Task GetDIA_IsUnset_WhenThePrimaryInsulinIsWrittenWithoutOne()
+    {
+        _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
+            .ReturnsAsync(Array.Empty<TherapySettings>());
+        _insulinRepo.Setup(r => r.GetPrimaryBolusInsulinAsync(default))
+            .ReturnsAsync(new PatientInsulin { Name = "Unnamed", IsPrimary = true });
+
+        var result = await _sut.GetDIAAsync(NoonMills);
+
+        result.Should().Be(null);
+    }
+
+    [Fact]
+    public async Task GetDIA_IsUnset_WhenSettingsAreWrittenWithoutOne()
+    {
+        _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
+            .ReturnsAsync(new[] { new TherapySettings { Id = Guid.NewGuid(), ProfileName = "Default", CarbsHr = 25 } });
+
+        var result = await _sut.GetDIAAsync(NoonMills);
+
+        result.Should().Be(null);
     }
 
     [Theory]
     [InlineData(false, 5.0, 4.5, InsulinActionTimeSource.PrimaryInsulin, 4.5)]
     [InlineData(true, 6.0, 4.5, InsulinActionTimeSource.ExternalProfile, 6.0)]
     [InlineData(false, 5.0, null, InsulinActionTimeSource.Profile, 5.0)]
-    [InlineData(false, 0.0, null, InsulinActionTimeSource.Default, 3.0)]
+    [InlineData(false, 0.0, null, InsulinActionTimeSource.Unset, null)]
     public async Task GetActionTime_NamesTheSourceGetDIAUses(
-        bool external, double profileDia, double? insulinDia, InsulinActionTimeSource source, double hours)
+        bool external, double profileDia, double? insulinDia, InsulinActionTimeSource source, double? hours)
     {
         _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
             .ReturnsAsync(new[] { MakeSettings(dia: profileDia, isExternallyManaged: external) });
@@ -134,6 +169,124 @@ public class TherapySettingsResolverTests : IDisposable
 
         (await _sut.GetActionTimeAsync(NoonMills))
             .Should().Be(new InsulinActionTime(InsulinActionTimeSource.PrimaryInsulin, 3.5, "Fiasp"));
+    }
+
+    [Theory]
+    [InlineData(InsulinRole.Bolus, 0.0, "Insulin Lispro")]
+    [InlineData(InsulinRole.Both, 0.0, "Insulin Lispro")]
+    [InlineData(InsulinRole.Basal, 0.0, null)]
+    public async Task GetActionTime_WithNoPrimaryAndNothingSet_NamesACurrentBolusInsulinWithNoActionTime(
+        InsulinRole role, double dia, string? expectedName)
+    {
+        _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
+            .ReturnsAsync(Array.Empty<TherapySettings>());
+        _insulinRepo.Setup(r => r.GetCurrentAsync(default))
+            .ReturnsAsync([
+                new PatientInsulin { Name = "Lantus", Role = InsulinRole.Basal, Dia = 24, IsCurrent = true },
+                new PatientInsulin { Name = "Insulin Lispro", Role = role, Dia = dia, IsCurrent = true },
+            ]);
+
+        (await _sut.GetActionTimeAsync(NoonMills))
+            .Should().Be(new InsulinActionTime(InsulinActionTimeSource.Unset, null, expectedName));
+    }
+
+    [Theory]
+    [InlineData(InsulinRole.Bolus)]
+    [InlineData(InsulinRole.Both)]
+    public async Task GetActionTime_WithNoPrimaryAndNothingSet_NamesABolusInsulinWithAnActionTimeAsNotPrimary(
+        InsulinRole role)
+    {
+        _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
+            .ReturnsAsync(Array.Empty<TherapySettings>());
+        _insulinRepo.Setup(r => r.GetCurrentAsync(default))
+            .ReturnsAsync([
+                new PatientInsulin { Name = "Lantus", Role = InsulinRole.Basal, Dia = 24, IsCurrent = true },
+                new PatientInsulin { Name = "Insulin Aspart", Role = InsulinRole.Bolus, Dia = 0, IsCurrent = true },
+                new PatientInsulin { Name = "Fiasp", Role = role, Dia = 3.5, IsCurrent = true },
+            ]);
+
+        (await _sut.GetActionTimeAsync(NoonMills))
+            .Should().Be(new InsulinActionTime(InsulinActionTimeSource.Unset, null, "Fiasp", InsulinNotPrimary: true));
+    }
+
+    [Fact]
+    public async Task GetActionTime_WithAPrimaryThatHasNoActionTime_NamesThePrimaryOverABolusInsulinWithOne()
+    {
+        _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
+            .ReturnsAsync(Array.Empty<TherapySettings>());
+        _insulinRepo.Setup(r => r.GetPrimaryBolusInsulinAsync(default))
+            .ReturnsAsync(new PatientInsulin { Name = "Insulin Aspart", Role = InsulinRole.Bolus, IsPrimary = true, IsCurrent = true });
+        _insulinRepo.Setup(r => r.GetCurrentAsync(default))
+            .ReturnsAsync([new PatientInsulin { Name = "Fiasp", Role = InsulinRole.Bolus, Dia = 3.5, IsCurrent = true }]);
+
+        (await _sut.GetActionTimeAsync(NoonMills))
+            .Should().Be(new InsulinActionTime(InsulinActionTimeSource.Unset, null, "Insulin Aspart"));
+    }
+
+    [Fact]
+    public async Task GetActionTime_FromTheProfile_DoesNotNameAnInsulinThatIsNotPrimary()
+    {
+        _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
+            .ReturnsAsync(new[] { MakeSettings(dia: 5.0) });
+        _insulinRepo.Setup(r => r.GetCurrentAsync(default))
+            .ReturnsAsync([new PatientInsulin { Name = "Insulin Lispro", Role = InsulinRole.Bolus, IsCurrent = true }]);
+
+        (await _sut.GetActionTimeAsync(NoonMills))
+            .Should().Be(new InsulinActionTime(InsulinActionTimeSource.Profile, 5.0, null));
+    }
+
+    [Fact]
+    public void SnapshotDia_IsUnset_WhenTheActivationWasUploadedWithoutOne()
+    {
+        TherapySettingsResolver.SnapshotDia(new ProfileActivationSnapshot { Dia = null, Insulin = null })
+            .Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void SnapshotDia_IsUnset_WhenTheActivationsDiaIsNotPositive(double dia)
+    {
+        TherapySettingsResolver.SnapshotDia(new ProfileActivationSnapshot { Dia = dia }).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(7, 7)]
+    [InlineData(0, 6)]
+    public void SnapshotDia_IsItsInsulins_ElseItsOwn(double insulinDia, double expected)
+    {
+        TherapySettingsResolver.SnapshotDia(new ProfileActivationSnapshot
+        {
+            Dia = 6,
+            Insulin = new TreatmentInsulinContext { InsulinName = "Fiasp", Dia = insulinDia, Peak = 55 },
+        }).Should().Be(expected);
+    }
+
+    [Fact]
+    public async Task GetActionTime_AnActivationWithoutADia_FallsThroughToThePrimaryInsulin()
+    {
+        _activeProfileResolver.SetupActive(schedules: new ProfileActivationSnapshot
+        {
+            Dia = null,
+            CarbRatio = [new ScheduleEntry { Time = "00:00", TimeAsSeconds = 0, Value = 9 }],
+        });
+        _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
+            .ReturnsAsync(new[] { MakeSettings(dia: 6.0) });
+        _insulinRepo.Setup(r => r.GetPrimaryBolusInsulinAsync(default))
+            .ReturnsAsync(new PatientInsulin { Name = "Fiasp", Dia = 4.5, IsPrimary = true });
+
+        (await _sut.GetActionTimeAsync(NoonMills))
+            .Should().Be(new InsulinActionTime(InsulinActionTimeSource.PrimaryInsulin, 4.5, "Fiasp"));
+    }
+
+    [Fact]
+    public async Task GetDIA_AnActivationsOwnDia_WinsOverThePrimaryInsulin()
+    {
+        _activeProfileResolver.SetupActive(schedules: new ProfileActivationSnapshot { Dia = 3.5 });
+        _insulinRepo.Setup(r => r.GetPrimaryBolusInsulinAsync(default))
+            .ReturnsAsync(new PatientInsulin { Dia = 4.5, IsPrimary = true });
+
+        (await _sut.GetDIAAsync(NoonMills)).Should().Be(3.5);
     }
 
     [Fact]
@@ -194,7 +347,7 @@ public class TherapySettingsResolverTests : IDisposable
     }
 
     [Fact]
-    public async Task GetDIA_ReturnsDefault_WhenNoSettingsAndPrimaryInsulinDiaNotPositive()
+    public async Task GetDIA_IsUnset_WhenNoSettingsAndPrimaryInsulinDiaNotPositive()
     {
         _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
             .ReturnsAsync(Array.Empty<TherapySettings>());
@@ -203,7 +356,7 @@ public class TherapySettingsResolverTests : IDisposable
 
         var result = await _sut.GetDIAAsync(NoonMills);
 
-        result.Should().Be(3.0);
+        result.Should().Be(null);
     }
 
     [Fact]
@@ -219,14 +372,112 @@ public class TherapySettingsResolverTests : IDisposable
     }
 
     [Fact]
-    public async Task GetCarbAbsorptionRate_ReturnsDefault_WhenNoSettings()
+    public async Task GetCarbAbsorptionRate_IsUnknown_WhenNoSettings()
     {
         _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
             .ReturnsAsync(Array.Empty<TherapySettings>());
 
         var result = await _sut.GetCarbAbsorptionRateAsync(NoonMills);
 
-        result.Should().Be(20.0);
+        result.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0)]
+    [InlineData(-20)]
+    public async Task GetCarbAbsorptionRate_IsUnknown_WhenTheSettingsSetNoneAboveZero(int? carbsHr)
+    {
+        _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
+            .ReturnsAsync(new[] { MakeSettings(carbsHr: carbsHr) });
+
+        var result = await _sut.GetCarbAbsorptionRateAsync(NoonMills);
+
+        result.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(true, false, false, true)]
+    [InlineData(false, false, false, false)]
+    [InlineData(true, true, false, false)]
+    [InlineData(true, false, true, false)]
+    public async Task TakesNoInsulin_OnlyForAPersonWithNoPumpAndNoCurrentInsulin(
+        bool answered, bool pump, bool insulin, bool expected)
+    {
+        _patientRecordRepo.Setup(r => r.GetFactsAsync(true, It.IsAny<CancellationToken>())).ReturnsAsync(new PatientFacts(
+            null, answered, pump ? [new PatientDevice { DeviceCategory = DeviceCategory.InsulinPump }] : [], insulin));
+
+        (await _sut.TakesNoInsulinAsync()).Should().Be(expected);
+    }
+
+    [Fact]
+    public async Task GetCarbAbsorptionRate_ThePatientsOwnRate_StandsWhenTheProfileSetsNone()
+    {
+        _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
+            .ReturnsAsync(new[] { MakeSettings(carbsHr: null) });
+        _patientRecordRepo.Setup(r => r.GetCarbAbsorptionRateAsync(It.IsAny<CancellationToken>())).ReturnsAsync(25);
+
+        (await _sut.GetCarbAbsorptionRateAsync(NoonMills)).Should().Be(25.0);
+    }
+
+    [Fact]
+    public async Task GetCarbAbsorptionRate_AnActivationsOwnRate_WinsOverTheStoredOne_UnlessAProfileIsNamed()
+    {
+        _activeProfileResolver.SetupActive(schedules: new ProfileActivationSnapshot { CarbsHr = 40 });
+        _repo.Setup(r => r.GetByProfileNameAsync("Default", It.IsAny<CancellationToken>()))
+            .ReturnsAsync([MakeSettings(carbsHr: 20)]);
+        _repo.Setup(r => r.GetByProfileNameAsync("Weekend", It.IsAny<CancellationToken>()))
+            .ReturnsAsync([MakeSettings(carbsHr: 25)]);
+
+        (await _sut.GetCarbAbsorptionRateAsync(NoonMills)).Should().Be(40);
+        (await _sut.GetCarbAbsorptionRateAsync(NoonMills, "Weekend")).Should().Be(25);
+    }
+
+    [Fact]
+    public async Task GetDIAAndGetTimezone_OfANamedProfile_ReadThatProfileAndNotTheActivation()
+    {
+        _activeProfileResolver.SetupActive(schedules: new ProfileActivationSnapshot { Dia = 7, Timezone = "America/New_York" });
+        _repo.Setup(r => r.GetByProfileNameAsync("Weekend", It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new TherapySettings { ProfileName = "Weekend", Dia = 4, Timezone = "Europe/Berlin" }]);
+
+        (await _sut.GetDIAAsync(NoonMills, "Weekend")).Should().Be(4);
+        (await _sut.GetTimezoneAsync("Weekend")).Should().Be("Europe/Berlin");
+    }
+
+    [Fact]
+    public async Task GetCarbAbsorptionRate_AnActivationThatSetsNone_FallsThroughToTheStoredRate()
+    {
+        _activeProfileResolver.SetupActive(schedules: new ProfileActivationSnapshot
+        {
+            CarbsHr = null,
+            CarbRatio = [new ScheduleEntry { Time = "00:00", TimeAsSeconds = 0, Value = 9 }],
+        });
+        _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
+            .ReturnsAsync(new[] { MakeSettings(carbsHr: 25) });
+
+        (await _sut.GetCarbAbsorptionRateAsync(NoonMills)).Should().Be(25.0);
+    }
+
+    [Fact]
+    public async Task GetCarbAbsorptionRate_TheProfilesOwnRate_WinsOverThePatientsOwn()
+    {
+        _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
+            .ReturnsAsync(new[] { MakeSettings(carbsHr: 30) });
+        _patientRecordRepo.Setup(r => r.GetCarbAbsorptionRateAsync(It.IsAny<CancellationToken>())).ReturnsAsync(25);
+
+        (await _sut.GetCarbAbsorptionRateAsync(NoonMills)).Should().Be(30.0);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(0)]
+    public async Task GetCarbAbsorptionRate_IsUnknown_WhenNeitherSetsOneAboveZero(int? ownRate)
+    {
+        _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
+            .ReturnsAsync(Array.Empty<TherapySettings>());
+        _patientRecordRepo.Setup(r => r.GetCarbAbsorptionRateAsync(It.IsAny<CancellationToken>())).ReturnsAsync(ownRate);
+
+        (await _sut.GetCarbAbsorptionRateAsync(NoonMills)).Should().BeNull();
     }
 
     [Fact]
@@ -252,14 +503,25 @@ public class TherapySettingsResolverTests : IDisposable
         // fallback so existing data keeps working until backfill / next save.
         _patientRecordRepo.Setup(r => r.GetAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(new PatientRecord { Timezone = null });
-        _activeProfileResolver.Setup(r => r.GetActiveProfileNameAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync("A");
+        _activeProfileResolver.SetupActive("A");
         _repo.Setup(r => r.GetByProfileNameAsync("A", default))
             .ReturnsAsync(new[] { MakeSettings(timezone: "Europe/London") });
 
         var result = await _sut.GetTimezoneAsync();
 
         result.Should().Be("Europe/London");
+    }
+
+    [Theory]
+    [InlineData("America/New_York", "America/New_York")]
+    [InlineData(null, "Europe/London")]
+    public async Task GetTimezone_ReadsTheSwitchesOwnBeforeTheProfiles_WhenThePatientsIsEmpty(string? switchTimezone, string expected)
+    {
+        _patientRecordRepo.Setup(r => r.GetAsync(default)).ReturnsAsync(new PatientRecord { Timezone = "" });
+        _activeProfileResolver.SetupActive(schedules: new ProfileActivationSnapshot { Timezone = switchTimezone });
+        _repo.Setup(r => r.GetByProfileNameAsync("Default", default)).ReturnsAsync([MakeSettings(timezone: "Europe/London")]);
+
+        (await _sut.GetTimezoneAsync()).Should().Be(expected);
     }
 
     [Fact]
@@ -270,8 +532,7 @@ public class TherapySettingsResolverTests : IDisposable
         // timezone. The fallback path must consult the active profile.
         _patientRecordRepo.Setup(r => r.GetAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(new PatientRecord { Timezone = null });
-        _activeProfileResolver.Setup(r => r.GetActiveProfileNameAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync("A");
+        _activeProfileResolver.SetupActive("A");
         _repo.Setup(r => r.GetByProfileNameAsync("Default", default))
             .ReturnsAsync(Array.Empty<TherapySettings>());
         _repo.Setup(r => r.GetByProfileNameAsync("A", default))
@@ -287,8 +548,6 @@ public class TherapySettingsResolverTests : IDisposable
     {
         _patientRecordRepo.Setup(r => r.GetAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync((PatientRecord?)null);
-        _activeProfileResolver.Setup(r => r.GetActiveProfileNameAsync(It.IsAny<long>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((string?)null);
         _repo.Setup(r => r.GetByProfileNameAsync(It.IsAny<string>(), default))
             .ReturnsAsync(Array.Empty<TherapySettings>());
 
@@ -357,8 +616,8 @@ public class TherapySettingsResolverTests : IDisposable
                 at < editedVersion.Timestamp ? olderVersion : editedVersion);
         var beforeEdit = NoonMills - 2 * 3_600_000;
 
-        double early;
-        double late;
+        double? early;
+        double? late;
         if (earlyLookupFirst)
         {
             early = await _sut.GetDIAAsync(beforeEdit);

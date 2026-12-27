@@ -8,6 +8,7 @@ using Nocturne.API.Filters;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Nocturne.API.Controllers.V3;
+using Nocturne.Core.Contracts.Platform;
 using Nocturne.Core.Contracts.Alerts;
 using Nocturne.Core.Contracts;
 using Nocturne.Core.Contracts.DeviceStatuses;
@@ -41,7 +42,7 @@ public class V3SortTests
         result.Should().BeAssignableTo<ObjectResult>().Subject;
 
     private static List<JsonNode?> ResultItems(IActionResult result) =>
-        JsonSerializer.SerializeToNode(AsObject(result).Value)!["result"]!.AsArray().ToList();
+        JsonSerializer.SerializeToNode(AsObject(result).Value, JsonSerializerOptions.Web)!["result"]!.AsArray().ToList();
 
     private static EntriesController EntriesControllerFor(Mock<IEntryService> entries, string queryString) =>
         new(
@@ -66,7 +67,8 @@ public class V3SortTests
             profiles.Object,
             Mock.Of<IProfileWriteService>(),
             Mock.Of<IDocumentProcessingService>(),
-            NullLogger<ProfileController>.Instance)
+            NullLogger<ProfileController>.Instance,
+            Mock.Of<ICollectionLastModifiedReader>())
         {
             ControllerContext = Context(queryString),
         };
@@ -194,14 +196,7 @@ public class V3SortTests
     [MemberData(nameof(RejectedParameters))]
     public void ParameterFilter_AnswersARejectedParameterWith400AndNightscoutsBody(V3ParameterException exception, string message)
     {
-        var context = new ExceptionContext(
-            new ActionContext(new DefaultHttpContext(), new Microsoft.AspNetCore.Routing.RouteData(), new Microsoft.AspNetCore.Mvc.Abstractions.ActionDescriptor()),
-            [])
-        {
-            Exception = exception,
-        };
-
-        new V3ParameterExceptionFilterAttribute().OnException(context);
+        var context = V3Pipeline.Filter(exception);
 
         context.ExceptionHandled.Should().BeTrue();
         var response = context.Result.Should().BeOfType<ObjectResult>().Subject;
@@ -220,14 +215,7 @@ public class V3SortTests
     [Fact]
     public void ParameterFilter_LeavesOtherExceptionsAlone()
     {
-        var context = new ExceptionContext(
-            new ActionContext(new DefaultHttpContext(), new Microsoft.AspNetCore.Routing.RouteData(), new Microsoft.AspNetCore.Mvc.Abstractions.ActionDescriptor()),
-            [])
-        {
-            Exception = new InvalidOperationException(),
-        };
-
-        new V3ParameterExceptionFilterAttribute().OnException(context);
+        var context = V3Pipeline.Filter(new InvalidOperationException());
 
         context.ExceptionHandled.Should().BeFalse();
     }
@@ -256,11 +244,8 @@ public class V3SortTests
         captured!.ReverseResults.Should().BeFalse();
     }
 
-    [Theory]
-    [InlineData("", true)]
-    [InlineData("?sort=date", true)]
-    [InlineData("?sort$desc=date", false)]
-    public async Task Profile_AscendingPagesFromTheOldestProfile(string queryString, bool ascending)
+    [Fact]
+    public async Task Profile_WithoutASort_PagesFromTheOldestProfile()
     {
         var profiles = new Mock<IProfileProjectionService>();
         profiles
@@ -270,10 +255,10 @@ public class V3SortTests
             .Setup(s => s.CountProfilesAsync(It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(0);
 
-        await ProfileControllerFor(profiles, queryString).GetProfiles();
+        await ProfileControllerFor(profiles, "?limit=5&skip=2").GetProfiles();
 
         profiles.Verify(
-            s => s.GetProfilesAsync(It.IsAny<int>(), It.IsAny<int>(), !ascending, It.IsAny<CancellationToken>()),
+            s => s.GetProfilesAsync(5, 2, false, It.IsAny<CancellationToken>()),
             Times.Once);
     }
 

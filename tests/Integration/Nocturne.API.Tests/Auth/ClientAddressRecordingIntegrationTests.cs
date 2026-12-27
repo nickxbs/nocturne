@@ -1,7 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
-using System.Text;
 using FluentAssertions;
 using Nocturne.API.Tests.Integration.Infrastructure;
 using Nocturne.Core.Constants;
@@ -19,7 +18,7 @@ namespace Nocturne.API.Tests.Integration.Auth;
 /// different depths: the credential handler's last-used stamp (before the audit context exists), the
 /// mutation audit (from the audit context) and an auth audit row (passed in by a controller).
 /// </summary>
-[Collection(ApiIntegrationShards.Three)]
+[Collection(ApiIntegrationShards.Six)]
 [Trait("Category", "Integration")]
 public class ClientAddressRecordingIntegrationTests : ApiIntegrationTestBase
 {
@@ -106,8 +105,8 @@ public class ClientAddressRecordingIntegrationTests : ApiIntegrationTestBase
         client.DefaultRequestHeaders.Add(ServiceNames.Headers.ClientIp, address);
         if (signWith is not null)
         {
-            client.DefaultRequestHeaders.Add(ServiceNames.Headers.ClientIpSignature, Convert.ToHexStringLower(
-                HMACSHA256.HashData(Encoding.UTF8.GetBytes(signWith), Encoding.UTF8.GetBytes(address))));
+            client.DefaultRequestHeaders.Add(ServiceNames.Headers.ClientIpSignature,
+                ClientAddressSignature.Of(address, signWith));
         }
 
         return client;

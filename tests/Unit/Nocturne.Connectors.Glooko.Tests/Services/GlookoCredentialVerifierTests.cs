@@ -10,6 +10,8 @@ using Nocturne.Connectors.Core.Services;
 using Nocturne.Connectors.Glooko.Configurations;
 using Nocturne.Connectors.Glooko.Services;
 using Nocturne.Core.Contracts.Connectors;
+using Nocturne.Core.Models.Connectors;
+using Nocturne.Tests.Shared.Infrastructure;
 using Xunit;
 
 namespace Nocturne.Connectors.Glooko.Tests.Services;
@@ -38,7 +40,7 @@ public class GlookoCredentialVerifierTests
     }
 
     [Fact]
-    public async Task VerifyAsync_RejectedCredentials_FailsWithoutEchoingSecrets()
+    public async Task VerifyAsync_RejectedCredentials_FailsWithTheRefusal()
     {
         var handler = new SignInHandler(acceptCredentials: false);
         var verifier = BuildVerifier(handler);
@@ -47,9 +49,7 @@ public class GlookoCredentialVerifierTests
 
         result.Supported.Should().BeTrue();
         result.Success.Should().BeFalse();
-        result.Message.Should().NotBeNullOrEmpty();
-        result.Message.Should().NotContain(Password);
-        result.Message.Should().NotContain(Email);
+        result.Reason.Should().Be(ConnectorSyncReason.SignInCredentialsRefused);
     }
 
     [Fact]
@@ -63,7 +63,7 @@ public class GlookoCredentialVerifierTests
 
         result.Supported.Should().BeTrue();
         result.Success.Should().BeFalse();
-        result.Message.Should().NotBeNullOrEmpty();
+        result.Reason.Should().Be(ConnectorSyncReason.NotSetUp);
         handler.SignInRequests.Should().Be(0, "required-field validation must run before any network call");
     }
 
@@ -138,7 +138,6 @@ public class GlookoCredentialVerifierTests
             .VerifyAsync(null, [], ["password"], CancellationToken.None);
 
         stored.Should().BeEquivalentTo(submitted);
-        stored.Message.Should().NotContain(Password);
     }
 
     [Fact]
@@ -202,6 +201,74 @@ public class GlookoCredentialVerifierTests
         handler.SignInRequests.Should().Be(0);
     }
 
+    [Fact]
+    public async Task VerifyAsync_GlookoUnavailableEveryTime_SaysTheFailureIsTemporary()
+    {
+        var verifier = BuildVerifier(new ScriptedHandler(_ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)));
+
+        var result = await verifier.VerifyAsync(BuildConfigurationJson(), BuildSecrets(), [], CancellationToken.None);
+
+        result.Success.Should().BeFalse();
+        result.Reason.Should().Be(ConnectorSyncReason.SignInUnavailable);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized, ConnectorSyncReason.SignInCredentialsRefused)]
+    [InlineData(HttpStatusCode.Forbidden, ConnectorSyncReason.SignInUnavailable)]
+    public async Task VerifyAsync_GlookoRefusesTheSignIn_NamesTheCredentialsOnlyFor401(
+        HttpStatusCode refusal, ConnectorSyncReason expected)
+    {
+        var verifier = BuildVerifier(new ScriptedHandler(_ => new HttpResponseMessage(refusal)));
+
+        var result = await verifier.VerifyAsync(BuildConfigurationJson(), BuildSecrets(), [], CancellationToken.None);
+
+        result.Success.Should().BeFalse();
+        result.Reason.Should().Be(expected);
+    }
+
+    [Fact]
+    public async Task VerifyAsync_GlookoCannotBeReached_SaysTheFailureIsTemporary()
+    {
+        var verifier = BuildVerifier(new ScriptedHandler(_ => throw new HttpRequestException("No such host is known")));
+
+        var result = await verifier.VerifyAsync(BuildConfigurationJson(), BuildSecrets(), [], CancellationToken.None);
+
+        result.Success.Should().BeFalse();
+        result.Reason.Should().Be(ConnectorSyncReason.SignInUnavailable);
+    }
+
+    [Fact]
+    public async Task VerifyAsync_V3ProfileFetchFailsAfterAGoodSignIn_SaysTheFailureIsTemporary()
+    {
+        var verifier = BuildVerifier(new ScriptedHandler(request => request.Method == HttpMethod.Post
+            ? SignInSuccess("""{"success":true,"two_fa_required":false}""")
+            : new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)));
+        var configuration = JsonDocument.Parse(
+            $$"""{"email":"{{Email}}","server":"{{GlookoConstants.RegionEU}}","useV3Api":true}""");
+
+        var result = await verifier.VerifyAsync(configuration, BuildSecrets(), [], CancellationToken.None);
+
+        result.Success.Should().BeFalse();
+        result.Reason.Should().Be(ConnectorSyncReason.SignInUnavailable);
+    }
+
+    [Fact]
+    public async Task VerifyAsync_ARefusalDoesNotLeakIntoTheNextVerificationOfTheSameProvider()
+    {
+        var answers = new Queue<Func<HttpResponseMessage>>(
+        [
+            () => new HttpResponseMessage(HttpStatusCode.Unauthorized),
+            () => throw new HttpRequestException("No such host is known"),
+        ]);
+        var verifier = BuildVerifier(new ScriptedHandler(_ => answers.Dequeue()()));
+
+        var first = await verifier.VerifyAsync(BuildConfigurationJson(), BuildSecrets(), [], CancellationToken.None);
+        var second = await verifier.VerifyAsync(BuildConfigurationJson(), BuildSecrets(), [], CancellationToken.None);
+
+        first.Reason.Should().Be(ConnectorSyncReason.SignInCredentialsRefused);
+        second.Reason.Should().Be(ConnectorSyncReason.SignInUnavailable);
+    }
+
     // ── Test infrastructure ─────────────────────────────────────────────
 
     private sealed record StoredConnector(
@@ -224,7 +291,7 @@ public class GlookoCredentialVerifierTests
     /// must neither read or write a cached session nor require a tenant context.
     /// </summary>
     private static GlookoCredentialVerifier BuildVerifier(
-        SignInHandler handler,
+        HttpMessageHandler handler,
         Mock<IRetryDelayStrategy>? retryDelayStrategy = null,
         GlookoConnectorConfiguration? defaults = null,
         StoredConnector? stored = null,
@@ -237,9 +304,9 @@ public class GlookoCredentialVerifierTests
             new HttpClient(handler),
             new Mock<IConnectorTokenCache>(MockBehavior.Strict).Object,
             new ConnectorServerResolver<GlookoConnectorConfiguration>(null, null, null),
-            new UnresolvedTenantAccessor(),
+            new SettableTenantAccessor(),
             NullLogger<GlookoAuthTokenProvider>.Instance,
-            retryDelay.Object);
+            retryDelay.Object, timeProvider: TimeProvider.System);
 
         if (configService == null)
         {
@@ -260,12 +327,21 @@ public class GlookoCredentialVerifierTests
             configService.Object);
     }
 
-    private sealed class UnresolvedTenantAccessor : Nocturne.Core.Contracts.Multitenancy.ITenantAccessor
+    private static HttpResponseMessage SignInSuccess(string body)
     {
-        public bool IsResolved => false;
-        public Guid TenantId => Guid.Empty;
-        public Nocturne.Core.Contracts.Multitenancy.TenantContext? Context => null;
-        public void SetTenant(Nocturne.Core.Contracts.Multitenancy.TenantContext context) { }
+        var response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json"),
+        };
+        response.Headers.Add("Set-Cookie", $"{GlookoConstants.SessionCookieName}=sess; Path=/; HttpOnly");
+        return response;
+    }
+
+    private sealed class ScriptedHandler(Func<HttpRequestMessage, HttpResponseMessage> answer) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(answer(request));
     }
 
     /// <summary>

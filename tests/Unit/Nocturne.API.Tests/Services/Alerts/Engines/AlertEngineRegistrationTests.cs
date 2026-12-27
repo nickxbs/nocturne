@@ -4,7 +4,7 @@ using Moq;
 using Nocturne.API.Extensions;
 using Nocturne.API.Services.Alerts;
 using Nocturne.API.Services.Alerts.Engines;
-using Nocturne.API.Tests.TestDoubles;
+using Nocturne.Tests.Shared.Logging;
 using Nocturne.Core.Alerts.Native;
 using Nocturne.Core.Contracts.Alerts;
 using Nocturne.Core.Contracts.Repositories;
@@ -26,6 +26,7 @@ public class AlertEngineRegistrationTests
         services.AddLogging();
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton(Mock.Of<IAlertTrackerRepository>());
+        services.AddSingleton(Mock.Of<Nocturne.Core.Contracts.Glucose.ICanonicalGlucoseService>());
         services.AddSingleton<AlertRuleEvaluationGate>();
         services.AddAlertEvaluationEngine(nativeProbe);
         return services.BuildServiceProvider();

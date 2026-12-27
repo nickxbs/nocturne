@@ -9,8 +9,18 @@ namespace Nocturne.Infrastructure.Data.Entities.V4;
 /// Maps to Nocturne.Core.Models.V4.ApsSnapshot
 /// </summary>
 [Table("aps_snapshots")]
-public class ApsSnapshotEntity : V4TimeSeriesEntityBase, ISyncDedupable, IWriteBackTracked
+public class ApsSnapshotEntity : V4TimeSeriesEntityBase, ISyncDedupable, IDeviceLinkedEntity, IPatientDeviceLinkedEntity, IWriteBackTracked, IUpstreamFingerprinted, IWriteBackSentId
 {
+    /// <inheritdoc />
+    [AuditIgnored]
+    [Column("write_back_sent_id")]
+    public string? WriteBackSentId { get; set; }
+
+    /// <inheritdoc />
+    [AuditIgnored]
+    [Column("upstream_fingerprint")]
+    public string? UpstreamFingerprint { get; set; }
+
     /// <inheritdoc />
     [AuditIgnored]
     [Column("written_live")]
@@ -127,7 +137,8 @@ public class ApsSnapshotEntity : V4TimeSeriesEntityBase, ISyncDedupable, IWriteB
     public string? EnactedJson { get; set; }
 
     /// <summary>
-    /// Default prediction curve as JSON array (jsonb)
+    /// Default prediction curve as JSON array (jsonb). Null when it equals <see cref="PredictedIobJson"/>
+    /// on a snapshot that reads its IOB curve as its default (<see cref="Mappers.V4.ApsSnapshotMapper.DefaultIsIobCurve"/>).
     /// </summary>
     [Column("predicted_default_json", TypeName = "jsonb")]
     public string? PredictedDefaultJson { get; set; }
@@ -178,7 +189,8 @@ public class ApsSnapshotEntity : V4TimeSeriesEntityBase, ISyncDedupable, IWriteB
     /// Algorithm version string (e.g. Trio app version)
     /// </summary>
     [Column("aid_version")]
-    [MaxLength(64)]
+    [MaxLength(ColumnLengths.ApsSnapshot.AidVersion)]
+    [FitToColumn]
     public string? AidVersion { get; set; }
 
     /// <summary>

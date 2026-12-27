@@ -26,20 +26,7 @@ namespace Nocturne.Infrastructure.Data.Tests.Repositories;
 public class TenantMembershipRepositoryPostgresTests(TenantMembershipRepositoryPostgresTests.Database database)
     : IClassFixture<TenantMembershipRepositoryPostgresTests.Database>
 {
-    public sealed class Database : IAsyncLifetime
-    {
-        public string AppConnectionString { get; private set; } = string.Empty;
-        public string MigratorConnectionString { get; private set; } = string.Empty;
-
-        public async Task InitializeAsync()
-        {
-            var database = await SharedPostgres.CreateMigratedDatabaseAsync("tenant_membership_repo");
-            AppConnectionString = database.AppConnectionString;
-            MigratorConnectionString = database.MigratorConnectionString;
-        }
-
-        public Task DisposeAsync() => Task.CompletedTask;
-    }
+    public sealed class Database() : MigratedDatabase("tenant_membership_repo");
 
     /// <summary>
     /// A scope whose every entry point reads as <paramref name="scope"/>, except the system pin,
@@ -82,18 +69,11 @@ public class TenantMembershipRepositoryPostgresTests(TenantMembershipRepositoryP
         await using (var conn = new NpgsqlConnection(database.MigratorConnectionString))
         {
             await conn.OpenAsync();
-            await using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-                VALUES (@id, @slug, 'membership-repo-test', true, now(), now())
-                """;
-            cmd.Parameters.Add(new NpgsqlParameter("@id", tenant));
-            cmd.Parameters.Add(new NpgsqlParameter("@slug", $"{slug}-{tenant:N}"));
-            await cmd.ExecuteNonQueryAsync();
+            await conn.SeedTenantAsync(tenant, $"{slug}-{tenant:N}", "membership-repo-test");
         }
 
         var factory = new Factory(Context, tenant);
-        var subjects = new SubjectRepository(factory, AccountLinkRoutes.Off);
+        var subjects = new SubjectRepository(factory, AccountLinkRoutes.Off, time: TimeProvider.System);
         var members = new TenantMembershipRepository(factory, AccountLinkRoutes.Off);
         var owner = await subjects.CreateAsync(new NewSubject($"{slug}-owner"), CancellationToken.None);
         var orphan = await subjects.CreateAsync(new NewSubject($"{slug}-orphan"), CancellationToken.None);
@@ -123,7 +103,7 @@ public class TenantMembershipRepositoryPostgresTests(TenantMembershipRepositoryP
         (await fromB.ReadSetupGateAsync(a.Tenant, EndNow, CancellationToken.None))
             .Should().Be(new SetupGate(true, false), "the owner can sign in and recover the caretaker");
         (await fromNoOne.ReadSetupGateAsync(a.Tenant, EndNow, CancellationToken.None)).Should().Be(new SetupGate(true, false));
-        (await fromNoOne.CountSetupCredentialsAsync(a.Tenant, CancellationToken.None)).Should().Be(new SetupCredentialCounts(2, 1, 0));
+        (await fromNoOne.CountMembersAsync(a.Tenant, CancellationToken.None)).Should().Be(2);
         (await fromNoOne.ListOrphanedMembersAsync(a.Tenant, CancellationToken.None)).Select(o => o.SubjectId).Should().Equal(a.Orphan);
         (await fromNoOne.ReadSetupGateAsync(unknown, EndNow, CancellationToken.None)).Should().BeNull();
 
@@ -132,7 +112,10 @@ public class TenantMembershipRepositoryPostgresTests(TenantMembershipRepositoryP
             await db.PasskeyCredentials.Where(c => c.SubjectId == a.Owner).ExecuteDeleteAsync();
             db.PasskeyCredentials.Add(new PasskeyCredentialEntity
             {
-                Id = Guid.CreateVersion7(), SubjectId = a.Orphan, CredentialId = Guid.NewGuid().ToByteArray(), PublicKey = [1],
+                Id = Guid.CreateVersion7(),
+                SubjectId = a.Orphan,
+                CredentialId = Guid.NewGuid().ToByteArray(),
+                PublicKey = [1],
             });
             await db.SaveChangesAsync();
         }
@@ -220,7 +203,7 @@ public class TenantMembershipRepositoryPostgresTests(TenantMembershipRepositoryP
         var members = new TenantMembershipRepository(factory, AccountLinkRoutes.Off);
         var ownerRole = (await members.FindRoleIdBySlugAsync(seeded.Tenant, RoleSeeds.Owner, CancellationToken.None))!.Value;
         var caretakerRole = (await members.FindRoleIdBySlugAsync(seeded.Tenant, RoleSeeds.Caretaker, CancellationToken.None))!.Value;
-        var secondOwner = await new SubjectRepository(factory, AccountLinkRoutes.Off).CreateAsync(new NewSubject("f-second-owner"), CancellationToken.None);
+        var secondOwner = await new SubjectRepository(factory, AccountLinkRoutes.Off, time: TimeProvider.System).CreateAsync(new NewSubject("f-second-owner"), CancellationToken.None);
         await GivePasskeyAsync(factory, secondOwner);
         await members.AddMemberAsync(new NewTenantMember(seeded.Tenant, secondOwner, [ownerRole]) { How = MembershipJoinHow.Direct, By = null }, CancellationToken.None);
         var removedId = (await members.FindMemberAsync(seeded.Tenant, seeded.Owner, CancellationToken.None))!.Id;
@@ -266,7 +249,7 @@ public class TenantMembershipRepositoryPostgresTests(TenantMembershipRepositoryP
         var factory = new Factory(Context, seeded.Tenant);
         var members = new TenantMembershipRepository(factory, AccountLinkRoutes.Off);
         var ownerRole = (await members.FindRoleIdBySlugAsync(seeded.Tenant, RoleSeeds.Owner, CancellationToken.None))!.Value;
-        var secondOwner = await new SubjectRepository(factory, AccountLinkRoutes.Off).CreateAsync(new NewSubject($"{slug}-second-owner"), CancellationToken.None);
+        var secondOwner = await new SubjectRepository(factory, AccountLinkRoutes.Off, time: TimeProvider.System).CreateAsync(new NewSubject($"{slug}-second-owner"), CancellationToken.None);
         await GivePasskeyAsync(factory, secondOwner);
         await members.AddMemberAsync(new NewTenantMember(seeded.Tenant, secondOwner, [ownerRole]) { How = MembershipJoinHow.Direct, By = null }, CancellationToken.None);
         var removedId = (await members.FindMemberAsync(seeded.Tenant, seeded.Owner, CancellationToken.None))!.Id;
@@ -296,13 +279,13 @@ public class TenantMembershipRepositoryPostgresTests(TenantMembershipRepositoryP
     public async Task OwnerLock_DeletingTheSecondOwnerWaitsForTheFirstLeavingAndIsRefused()
     {
         var raced = await RaceAgainstFirstOwnerLeavingAsync("g", (factory, second) =>
-            new SubjectRepository(factory, AccountLinkRoutes.Off).DeleteAsync(second, CancellationToken.None));
+            SubjectDeletions.DeleteAsync(factory, AccountLinkRoutes.Off, second, CancellationToken.None));
 
         raced.Removal.Should().Be(OwnerGuardedChange.Changed);
         raced.Contender.Should().BeOfType<SubjectChange.LastOwnerOf>()
             .Which.OwnedTenants.Select(t => t.TenantId).Should().Equal(raced.Seeded.Tenant);
         var factory = new Factory(Context, raced.Seeded.Tenant);
-        (await new SubjectRepository(factory, AccountLinkRoutes.Off).GetAsync(raced.SecondOwner, CancellationToken.None)).Should().NotBeNull();
+        (await new SubjectRepository(factory, AccountLinkRoutes.Off, time: TimeProvider.System).GetAsync(raced.SecondOwner, CancellationToken.None)).Should().NotBeNull();
         (await new TenantMembershipRepository(factory, AccountLinkRoutes.Off).IsMemberAsync(raced.Seeded.Tenant, raced.SecondOwner, DateTime.UtcNow, CancellationToken.None)).Should().BeTrue();
     }
 
@@ -310,25 +293,25 @@ public class TenantMembershipRepositoryPostgresTests(TenantMembershipRepositoryP
     public async Task OwnerLock_DeactivatingTheSecondOwnerWaitsForTheFirstLeavingAndIsRefused()
     {
         var raced = await RaceAgainstFirstOwnerLeavingAsync("h", (factory, second) =>
-            new SubjectRepository(factory, AccountLinkRoutes.Off).UpdateAsync(second, new SubjectEdit(IsActive: false), CancellationToken.None));
+            new SubjectRepository(factory, AccountLinkRoutes.Off, time: TimeProvider.System).UpdateAsync(second, new SubjectEdit(IsActive: false), CancellationToken.None));
 
         raced.Removal.Should().Be(OwnerGuardedChange.Changed);
         raced.Contender.Should().BeOfType<SubjectChange.LastOwnerOf>()
             .Which.OwnedTenants.Select(t => t.TenantId).Should().Equal(raced.Seeded.Tenant);
         var factory = new Factory(Context, raced.Seeded.Tenant);
-        (await new SubjectRepository(factory, AccountLinkRoutes.Off).GetAsync(raced.SecondOwner, CancellationToken.None))!.IsActive.Should().BeTrue();
+        (await new SubjectRepository(factory, AccountLinkRoutes.Off, time: TimeProvider.System).GetAsync(raced.SecondOwner, CancellationToken.None))!.IsActive.Should().BeTrue();
         (await new TenantMembershipRepository(factory, AccountLinkRoutes.Off).ListOwnersAsync(raced.Seeded.Tenant, CancellationToken.None))
             .Select(o => o.SubjectId).Should().Equal(raced.SecondOwner);
     }
 
     [Fact]
-    public async Task OwnerLock_RemovingEveryMembershipWaitsForTheFirstLeavingAndNamesTheTenantItLeavesWithoutAnOwner()
+    public async Task OwnerLock_DeletingEvenALastOwnerWaitsForTheFirstLeavingAndNamesTheTenantItLeavesWithoutAnOwner()
     {
         var raced = await RaceAgainstFirstOwnerLeavingAsync("i", (factory, second) =>
-            new TenantMembershipRepository(factory, AccountLinkRoutes.Off).RemoveMembershipsOfSubjectAsync(second, CancellationToken.None));
+            SubjectDeletions.DeleteEvenLastOwnerAsync(factory, AccountLinkRoutes.Off, second, CancellationToken.None));
 
         raced.Removal.Should().Be(OwnerGuardedChange.Changed);
-        raced.Contender.Removed.Should().Be(1);
+        raced.Contender.Change.Should().BeOfType<SubjectChange.Changed>();
         raced.Contender.TenantsLeftWithoutOwner.Select(t => t.TenantId).Should().Equal(raced.Seeded.Tenant);
         (await new TenantMembershipRepository(new Factory(Context, raced.Seeded.Tenant), AccountLinkRoutes.Off)
             .ListOwnersAsync(raced.Seeded.Tenant, CancellationToken.None)).Should().BeEmpty();
@@ -341,7 +324,7 @@ public class TenantMembershipRepositoryPostgresTests(TenantMembershipRepositoryP
         var factory = new Factory(Context, seeded.Tenant);
         var members = new TenantMembershipRepository(factory, AccountLinkRoutes.Off);
         var ownerRole = (await members.FindRoleIdBySlugAsync(seeded.Tenant, RoleSeeds.Owner, CancellationToken.None))!.Value;
-        var subject = await new SubjectRepository(factory, AccountLinkRoutes.Off).CreateAsync(new NewSubject("l-visitor"), CancellationToken.None);
+        var subject = await new SubjectRepository(factory, AccountLinkRoutes.Off, time: TimeProvider.System).CreateAsync(new NewSubject("l-visitor"), CancellationToken.None);
 
         var locked = new TaskCompletionSource();
         var release = new TaskCompletionSource();
@@ -371,7 +354,7 @@ public class TenantMembershipRepositoryPostgresTests(TenantMembershipRepositoryP
         var (low, high) = string.CompareOrdinal(a.Tenant.ToString(), b.Tenant.ToString()) < 0 ? (a.Tenant, b.Tenant) : (b.Tenant, a.Tenant);
         var factory = new Factory(Context, a.Tenant);
         var members = new TenantMembershipRepository(factory, AccountLinkRoutes.Off);
-        var subject = await new SubjectRepository(factory, AccountLinkRoutes.Off).CreateAsync(new NewSubject("j-visitor"), CancellationToken.None);
+        var subject = await new SubjectRepository(factory, AccountLinkRoutes.Off, time: TimeProvider.System).CreateAsync(new NewSubject("j-visitor"), CancellationToken.None);
         foreach (var tenant in new[] { low, high })
         {
             var caretaker = (await members.FindRoleIdBySlugAsync(tenant, RoleSeeds.Caretaker, CancellationToken.None))!.Value;
@@ -389,7 +372,7 @@ public class TenantMembershipRepositoryPostgresTests(TenantMembershipRepositoryP
         });
         await held.Task;
 
-        var removal = Task.Run(() => members.RemoveMembershipsOfSubjectAsync(subject, CancellationToken.None));
+        var removal = Task.Run(() => SubjectDeletions.DeleteEvenLastOwnerAsync(factory, AccountLinkRoutes.Off, subject, CancellationToken.None));
         await PostgresLockWaits.UntilBlockedAsync(database.AppConnectionString, removal);
 
         await using var probe = await DbUnitOfWork.OpenPlatformAsync(factory);
@@ -397,8 +380,8 @@ public class TenantMembershipRepositoryPostgresTests(TenantMembershipRepositoryP
         release.SetResult();
         await holding;
 
-        lowIsHeld.Should().BeTrue("the removal holds the lower tenant's lock while it waits for the higher's");
-        (await removal).Removed.Should().Be(2);
+        lowIsHeld.Should().BeTrue("the delete holds the lower tenant's lock while it waits for the higher's");
+        (await removal).Change.Should().BeOfType<SubjectChange.Changed>();
     }
 
     private static readonly DateTime EndNow = new(2026, 11, 22, 9, 0, 0, DateTimeKind.Utc);
@@ -416,7 +399,7 @@ public class TenantMembershipRepositoryPostgresTests(TenantMembershipRepositoryP
         var members = new TenantMembershipRepository(factory, AccountLinkRoutes.Off);
         var username = $"{slug}-{Guid.NewGuid():N}"[..20];
         var email = $"{username}@example.test";
-        var guest = await new SubjectRepository(factory, AccountLinkRoutes.Off)
+        var guest = await new SubjectRepository(factory, AccountLinkRoutes.Off, time: TimeProvider.System)
             .CreateAsync(new NewSubject($"{slug}-guest", Username: username, Email: email), CancellationToken.None);
         await using (var conn = new NpgsqlConnection(database.MigratorConnectionString))
         {
@@ -444,7 +427,7 @@ public class TenantMembershipRepositoryPostgresTests(TenantMembershipRepositoryP
         var tenant = e.Seeded.Tenant;
         var factory = new Factory(Context, tenant);
         var members = new TenantMembershipRepository(factory, AccountLinkRoutes.Off);
-        var subjects = new SubjectRepository(factory, AccountLinkRoutes.Off);
+        var subjects = new SubjectRepository(factory, AccountLinkRoutes.Off, time: TimeProvider.System);
         var none = CancellationToken.None;
         return read switch
         {
@@ -511,7 +494,7 @@ public class TenantMembershipRepositoryPostgresTests(TenantMembershipRepositoryP
         var tenant = ending.Seeded.Tenant;
         var members = new TenantMembershipRepository(new Factory(Context, tenant), AccountLinkRoutes.Off);
 
-        (await members.CountSetupCredentialsAsync(tenant, CancellationToken.None)).Members.Should().Be(3);
+        (await members.CountMembersAsync(tenant, CancellationToken.None)).Should().Be(3);
         (await members.ListPeopleAsync(tenant, CancellationToken.None)).Select(m => m.SubjectId).Should().Contain(ending.Guest);
         (await members.GetOwnerSubjectIdsAsync(tenant, CancellationToken.None)).Should().Equal(ending.Seeded.Owner);
     }
@@ -622,7 +605,7 @@ public class TenantMembershipRepositoryPostgresTests(TenantMembershipRepositoryP
             await db.PasskeyCredentials.Where(c => c.SubjectId == seeded.Owner).ExecuteDeleteAsync();
         }
 
-        var administrator = await new SubjectRepository(factory, AccountLinkRoutes.Off)
+        var administrator = await new SubjectRepository(factory, AccountLinkRoutes.Off, time: TimeProvider.System)
             .CreateAsync(new NewSubject($"{slug}-admin"), CancellationToken.None);
         await new PasskeyCredentialRepository(factory).CreateAsync(
             new NewPasskeyCredential(administrator, Guid.NewGuid().ToByteArray(), [1], 0, [], null, null, DateTime.UtcNow),
@@ -661,12 +644,128 @@ public class TenantMembershipRepositoryPostgresTests(TenantMembershipRepositoryP
             await db.PasskeyCredentials.Where(c => c.SubjectId == ending.Seeded.Owner).ExecuteDeleteAsync();
             db.PasskeyCredentials.Add(new PasskeyCredentialEntity
             {
-                Id = Guid.CreateVersion7(), SubjectId = ending.Guest, CredentialId = Guid.NewGuid().ToByteArray(), PublicKey = [1],
+                Id = Guid.CreateVersion7(),
+                SubjectId = ending.Guest,
+                CredentialId = Guid.NewGuid().ToByteArray(),
+                PublicKey = [1],
             });
             await db.SaveChangesAsync();
         }
 
         (await members.ReadSetupGateAsync(tenant, EndNow, CancellationToken.None))!.HasCredentials
             .Should().BeTrue("whether any member holds a credential reads ended memberships too");
+    }
+
+    private static string Issuer(Guid provider) => $"https://{provider:N}.issuer.example";
+
+    private static NewOidcProvider Provider(Guid id) => new("Keycloak", "oidc", Issuer(id), $"c-{id:N}", Id: id);
+
+    /// <summary>
+    /// The tenant <see cref="SeedTenantAsync"/> seeds, with the owner's passkey swapped for an
+    /// identity at a provider of its own, enabled: the owner signs in only through that provider.
+    /// </summary>
+    private async Task<(Seeded Seeded, Guid Provider)> SeedOwnerWhoSignsInThroughAProviderAsync(string slug)
+    {
+        var seeded = await SeedTenantAsync(slug);
+        var factory = new Factory(Context, seeded.Tenant);
+        await using (var db = await factory.CreateForTenantAsync(seeded.Tenant))
+        {
+            await db.PasskeyCredentials.Where(c => c.SubjectId == seeded.Owner).ExecuteDeleteAsync();
+        }
+
+        var provider = await new OidcProviderRepository(factory).CreateAsync(Provider(Guid.NewGuid()), CancellationToken.None);
+        await new SubjectRepository(factory, AccountLinkRoutes.Off, time: TimeProvider.System).AddOidcIdentityAsync(
+            new NewSubjectOidcIdentity(seeded.Owner, provider, $"ext-{seeded.Owner:N}", Issuer(provider), null, DateTime.UtcNow),
+            CancellationToken.None);
+        return (seeded, provider);
+    }
+
+    [Theory]
+    [InlineData("disabled")]
+    [InlineData("left out of the configuration")]
+    public async Task SetupGate_AnOwnerWhoseOnlyProviderIsSwitchedOffPutsTheSiteInRecoveryNotBackInSetup(string how)
+    {
+        var (seeded, provider) = await SeedOwnerWhoSignsInThroughAProviderAsync("switched-off");
+        var readingAsNoOne = new Factory(Context, Guid.Empty);
+        var members = new TenantMembershipRepository(readingAsNoOne, AccountLinkRoutes.Off);
+        var subjects = new SubjectRepository(readingAsNoOne, AccountLinkRoutes.Off, time: TimeProvider.System);
+        var providers = new OidcProviderRepository(readingAsNoOne);
+        (await members.ReadSetupGateAsync(seeded.Tenant, EndNow, CancellationToken.None))
+            .Should().Be(new SetupGate(HasCredentials: true, RecoveryMode: false), "the owner signs in through the provider");
+
+        if (how == "disabled")
+            (await providers.SetEnabledAsync(provider, false, CancellationToken.None)).Should().BeTrue();
+        else
+            await providers.SyncConfiguredAsync([Provider(Guid.NewGuid())], EndNow, CancellationToken.None);
+
+        (await providers.GetAsync(provider, CancellationToken.None))!.IsEnabled.Should().BeFalse();
+        (await members.ReadSetupGateAsync(seeded.Tenant, EndNow, CancellationToken.None))
+            .Should().Be(new SetupGate(HasCredentials: true, RecoveryMode: true),
+                "the owner set the tenant up and is now locked out, which is for recovery, not for a new owner");
+        (await subjects.TenantHasCredentialedMemberAsync(seeded.Tenant, CancellationToken.None)).Should().BeTrue();
+        (await members.ListOrphanedMembersAsync(seeded.Tenant, CancellationToken.None)).Select(o => o.SubjectId)
+            .Should().BeEquivalentTo([seeded.Owner, seeded.Orphan], "an identity at a provider that is off does not sign anyone in");
+    }
+
+    [Fact]
+    public async Task SetupGate_AnOwnerWhoseOnlyProviderHasAnUnreadableSecretPutsTheSiteInRecoveryUntilItIsEnteredAgain()
+    {
+        var (seeded, provider) = await SeedOwnerWhoSignsInThroughAProviderAsync("unreadable");
+        var readingAsNoOne = new Factory(Context, Guid.Empty);
+        var members = new TenantMembershipRepository(readingAsNoOne, AccountLinkRoutes.Off);
+        var providers = new OidcProviderRepository(readingAsNoOne);
+        Task StoreAsync(byte[] secret) => providers.UpdateAsync(provider, new OidcProviderEdit(
+            "Keycloak", "oidc", null, Issuer(provider), $"c-{provider:N}", secret, ["openid"], "{}", [], true, 0), CancellationToken.None);
+        await StoreAsync([1, 2, 3]);
+        (await members.ReadSetupGateAsync(seeded.Tenant, EndNow, CancellationToken.None))!.RecoveryMode.Should().BeFalse();
+
+        (await providers.ReplaceSecretAsync(provider, [1, 2, 3], [1, 2, 3], unreadable: true, CancellationToken.None)).Should().BeTrue();
+
+        (await members.ReadSetupGateAsync(seeded.Tenant, EndNow, CancellationToken.None))
+            .Should().Be(new SetupGate(HasCredentials: true, RecoveryMode: true));
+
+        await StoreAsync([4, 5, 6]);
+
+        (await members.ReadSetupGateAsync(seeded.Tenant, EndNow, CancellationToken.None))
+            .Should().Be(new SetupGate(HasCredentials: true, RecoveryMode: false));
+    }
+
+    [Fact]
+    public async Task SetupGate_DeletingAProviderAnIdentityStillPointsAtFailsAndLeavesSetupClosed()
+    {
+        var (seeded, provider) = await SeedOwnerWhoSignsInThroughAProviderAsync("deleted");
+        var readingAsNoOne = new Factory(Context, Guid.Empty);
+        var providers = new OidcProviderRepository(readingAsNoOne);
+
+        var delete = () => providers.DeleteAsync(provider, CancellationToken.None);
+
+        (await delete.Should().ThrowAsync<DbUpdateException>()).Which.InnerException
+            .Should().BeOfType<PostgresException>().Which.SqlState.Should().Be(PostgresErrorCodes.ForeignKeyViolation);
+        (await providers.GetAsync(provider, CancellationToken.None))!.IsEnabled.Should().BeTrue();
+        (await new TenantMembershipRepository(readingAsNoOne, AccountLinkRoutes.Off)
+                .ReadSetupGateAsync(seeded.Tenant, EndNow, CancellationToken.None))
+            .Should().Be(new SetupGate(HasCredentials: true, RecoveryMode: false), "the identity and its provider are both still there");
+    }
+
+    [Fact]
+    public async Task SetupGate_ATenantWhoseMembersHoldNoCredentialStillNeedsSetup()
+    {
+        var (claimed, provider) = await SeedOwnerWhoSignsInThroughAProviderAsync("claimed");
+        var unclaimed = await SeedTenantAsync("unclaimed");
+        var readingAsNoOne = new Factory(Context, Guid.Empty);
+        await using (var db = await readingAsNoOne.CreateForTenantAsync(unclaimed.Tenant))
+        {
+            await db.PasskeyCredentials.Where(c => c.SubjectId == unclaimed.Owner).ExecuteDeleteAsync();
+        }
+        (await new OidcProviderRepository(readingAsNoOne).SetEnabledAsync(provider, false, CancellationToken.None)).Should().BeTrue();
+        var members = new TenantMembershipRepository(readingAsNoOne, AccountLinkRoutes.Off);
+
+        (await members.ReadSetupGateAsync(unclaimed.Tenant, EndNow, CancellationToken.None))
+            .Should().Be(new SetupGate(HasCredentials: false, RecoveryMode: false),
+                "another tenant's member holding an identity does not set this one up");
+        (await new SubjectRepository(readingAsNoOne, AccountLinkRoutes.Off, time: TimeProvider.System)
+            .TenantHasCredentialedMemberAsync(unclaimed.Tenant, CancellationToken.None)).Should().BeFalse();
+        (await members.CountMembersAsync(unclaimed.Tenant, CancellationToken.None)).Should().Be(2);
+        (await members.ReadSetupGateAsync(claimed.Tenant, EndNow, CancellationToken.None))!.HasCredentials.Should().BeTrue();
     }
 }

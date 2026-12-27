@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Nocturne.Core.Contracts.Audit;
 using Nocturne.Core.Models.Connectors;
 using Nocturne.Infrastructure.Data.Extensions;
+using Nocturne.Tests.Shared.Infrastructure;
 using Npgsql;
 
 namespace Nocturne.Infrastructure.Data.Tests.Rls;
@@ -39,10 +40,7 @@ public class SourceDeleteGroupLockPlanTests(SourceDeletePlanTests.NeverAnalysedD
 
         await using var conn = await db.OpenAppConnectionAsync(tenant);
         var recorder = new GroupLockRecorder();
-        await using var ctx = new NocturneDbContext(new DbContextOptionsBuilder<NocturneDbContext>()
-            .UseNpgsql(conn)
-            .AddInterceptors(recorder)
-            .Options) { TenantId = tenant };
+        await using var ctx = TestContexts.ContextOver(conn, tenant, recorder);
 
         var deleted = await ctx.AuditedSoftDeleteAsync(
             ctx.SensorGlucose.Selected(RecordSelector.ForSource("source-a")),
@@ -54,7 +52,7 @@ public class SourceDeleteGroupLockPlanTests(SourceDeletePlanTests.NeverAnalysedD
             + string.Join(" | ", recorder.Statements.Select(s => s.CommandText)));
         foreach (var statement in recorder.Statements)
         {
-            var plan = await PlanTestSupport.ExplainAsync(conn, statement);
+            var plan = await QueryPlans.ExplainAsync(conn, statement);
             plan.Descendants("Relation Name").Should().Equal(["linked_records"], "the links are read once: " + plan);
             plan.Descendants("Function Name").Should().Equal(["unnest"], "the id array is joined as rows: " + plan);
             plan.Descendants("Filter").Concat(plan.Descendants("Index Cond")).Concat(plan.Descendants("Recheck Cond"))
@@ -135,9 +133,7 @@ public class SourceDeleteGroupLockPlanTests(SourceDeletePlanTests.NeverAnalysedD
             (await IdsAsync(conn, "SELECT id FROM sensor_glucose WHERE data_source = 'source-a'")).Should()
                 .HaveCountLessThan(LockGroups, "the clamp hides the older readings from this reader");
 
-        await using var ctx = new NocturneDbContext(new DbContextOptionsBuilder<NocturneDbContext>()
-            .UseNpgsql(conn)
-            .Options) { TenantId = tenant };
+        await using var ctx = TestContexts.ContextOver(conn, tenant);
         await using var transaction = await ctx.Database.BeginTransactionAsync();
         using (await GlucoseStreamFlags.DeferIfWideAsync(ctx, GlucoseStreamFlags.InlineRowLimit + 1, default))
             await DuplicateGroupPrimaries.LockGroupsOfAsync(ctx, RecordType.SensorGlucose, ids, default);

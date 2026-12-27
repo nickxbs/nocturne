@@ -1,3 +1,4 @@
+using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -47,12 +48,12 @@ public class ConnectorEffectiveConfigurationTests : IDisposable
 
     private ConnectorConfigurationService CreateService(IConfiguration configuration) =>
         new(
-            new ConnectorConfigurationRepository(_dbContext.AsFactory()),
-            new SubjectRepository(_dbContext.AsFactory(), AccountLinkRoutes.Off),
+            new ConnectorConfigurationRepository(_dbContext.AsFactory(), time: TimeProvider.System),
+            new SubjectRepository(_dbContext.AsFactory(), AccountLinkRoutes.Off, time: TimeProvider.System),
             new OAuthGrantRepository(_dbContext.AsFactory()),
             Mock.Of<ISecretEncryptionService>(),
             Mock.Of<ISignalRBroadcastService>(),
-            Mock.Of<IAuditContext>(),
+            new TestAuditActor(),
             configuration,
             Mock.Of<IHostEnvironment>(),
             Enumerable.Empty<IConnectorCacheInvalidator>(),
@@ -87,5 +88,70 @@ public class ConnectorEffectiveConfigurationTests : IDisposable
 
         // Secrets are never part of the effective values.
         effective.Should().NotContainKey("password");
+    }
+
+    [Theory]
+    [InlineData("https://ns.example.com/token-abc/", "ns.example.com/…")]
+    [InlineData("https://ns.example.com?token=abc", "ns.example.com")]
+    [InlineData("https://ns.example.com/site?token=abc", "ns.example.com/…")]
+    [InlineData("https://ns.example.com", "ns.example.com")]
+    public async Task GetEffectiveConfiguration_ShowsAnAddressOnlyInItsShownForm(string stored, string shown)
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Connectors:Nightscout:Url"] = stored,
+                ["Connectors:Nightscout:RealtimeUrl"] = stored,
+                ["Connectors:Nightscout:ApiSecret"] = "connector-secret",
+            })
+            .Build();
+
+        var effective = await CreateService(configuration).GetEffectiveConfigurationAsync("Nightscout");
+
+        effective.Should().NotBeNull();
+        effective!["url"].Should().Be(shown);
+        effective["realtimeUrl"].Should().Be(shown);
+        effective.Should().NotContainKey("apiSecret");
+    }
+
+    [Fact]
+    public async Task GetEffectiveConfiguration_OfTheInstancesVariables_ShowsTheAccountAndTheHostAndNoSecret()
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["CONNECT_GLOOKO_EMAIL"] = "connector-user@example.test",
+                ["CONNECT_GLOOKO_PASSWORD"] = "variable-secret",
+                ["CONNECT_NIGHTSCOUT_URL"] = "https://ns.example.com/path-secret/?token=query-secret",
+                ["CONNECT_NIGHTSCOUT_API_SECRET"] = "variable-secret",
+            })
+            .Build();
+        var service = CreateService(configuration);
+
+        var glooko = await service.GetEffectiveConfigurationAsync("Glooko");
+        var nightscout = await service.GetEffectiveConfigurationAsync("Nightscout");
+
+        glooko!["email"].Should().Be("connector-user@example.test");
+        nightscout!["url"].Should().Be("ns.example.com/…");
+        JsonSerializer.Serialize(new { glooko, nightscout }).Should().NotContain("-secret");
+    }
+
+    [Fact]
+    public async Task GetEffectiveConfiguration_LeavesAnotherConnectorsNonAddressValueAsItIs()
+    {
+        const string accountEmail = "connector-user@example.test";
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Connectors:Glooko:Email"] = accountEmail,
+                ["Connectors:Glooko:Server"] = "EU",
+            })
+            .Build();
+
+        var effective = await CreateService(configuration).GetEffectiveConfigurationAsync("Glooko");
+
+        effective.Should().NotBeNull();
+        effective!["email"].Should().Be(accountEmail);
+        effective["server"].Should().Be("EU");
     }
 }

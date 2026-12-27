@@ -48,6 +48,11 @@
           "description": "Minimum 32 characters: used for JWT signing and service authentication"
         },
         {
+          "name": "DATA_PROTECTION_KEY",
+          "label": "Data protection key",
+          "description": "Encrypts the keys that protect authenticator app secrets, sign-in provider (OIDC) client secrets and the server signing key. Keep a copy apart from database backups: without it, Nocturne does not start"
+        },
+        {
           "name": "BASE_DOMAIN",
           "label": "Base domain",
           "description": "The hostname tenant subdomains hang off, e.g. example.com or nocturne.example.com. At least two labels; not an IP address."
@@ -62,6 +67,17 @@
           "name": "ALLOWED_FRAME_ANCESTORS",
           "label": "Allowed frame ancestors",
           "description": "Space-separated origins allowed to embed the signed-in app in an iframe, e.g. https://ha.example.com:8123 for a Home Assistant dashboard. Leave empty to forbid it; share links can always be embedded."
+        },
+        {
+          "name": "PAGE_COUNTS_ENABLED",
+          "label": "Count page views",
+          "description": "Leave empty to count how often each page of the app is opened per day, summed across all sites, with nothing about who opened it, until an administrator opts out of usage tracking. false never counts; true keeps counting on this server after an opt-out."
+        },
+        {
+          "name": "NOCTURNE_INSTALL_TYPE",
+          "label": "Install type",
+          "default": "docker",
+          "description": "How this server was installed, for the usage report. Leave as-is; Podman is detected."
         },
         {
           "name": "OTEL_EXPORTER_OTLP_ENDPOINT",
@@ -85,6 +101,11 @@
           "default": "ghcr.io/nightscout/nocturne/nocturne-web:latest"
         },
         {
+          "name": "GATEWAY_IMAGE",
+          "label": "Gateway image",
+          "default": "ghcr.io/nightscout/nocturne/nocturne-gateway:latest"
+        },
+        {
           "name": "WATCHTOWER_API_TOKEN",
           "label": "Watchtower API token",
           "description": "Optional. Any random string, e.g. from openssl rand -hex 24. Lets the API read when Watchtower last checked for updates, so update notices show the install time."
@@ -94,6 +115,12 @@
           "label": "Watchtower poll interval",
           "default": "86400",
           "description": "Seconds between Watchtower\u0027s checks for new images. The API uses it to tell owners when an update installs."
+        },
+        {
+          "name": "DOCKER_SOCKET_PATH",
+          "label": "Docker socket path",
+          "default": "/var/run/docker.sock",
+          "description": "The socket on the host that Watchtower uses to update the containers. For Podman as root: /run/podman/podman.sock. For Podman without root: /run/user/\u003Cyour user ID\u003E/podman/podman.sock."
         }
       ]
     }

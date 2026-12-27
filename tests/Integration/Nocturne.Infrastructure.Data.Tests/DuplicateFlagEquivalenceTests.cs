@@ -36,21 +36,21 @@ public class DuplicateFlagEquivalenceTests(DuplicateFlagEquivalenceTests.Databas
     // A write that must not wait on a held lock has this long to finish; it is part of the assertion, not a hang guard.
     private static readonly TimeSpan MustNotWaitLongerThan = TimeSpan.FromSeconds(10);
 
-    public sealed class Database : IAsyncLifetime
+    public sealed class Database() : MigratedDatabase("duplicate_flag_equivalence")
     {
-        public string AppConnectionString { get; private set; } = string.Empty;
-        public string MigratorConnectionString { get; private set; } = string.Empty;
         public ServiceProvider Provider { get; private set; } = null!;
 
-        public async Task InitializeAsync()
+        public override async Task InitializeAsync()
         {
-            var database = await SharedPostgres.CreateMigratedDatabaseAsync("duplicate_flag_equivalence");
-            AppConnectionString = database.AppConnectionString;
-            MigratorConnectionString = database.MigratorConnectionString;
+            await base.InitializeAsync();
             Provider = TenantReaderData.BuildProvider(AppConnectionString);
         }
 
-        public async Task DisposeAsync() => await Provider.DisposeAsync();
+        public override async Task DisposeAsync()
+        {
+            await Provider.DisposeAsync();
+            await base.DisposeAsync();
+        }
     }
 
     private static readonly (string Table, RecordType Type)[] Tables =
@@ -219,9 +219,9 @@ public class DuplicateFlagEquivalenceTests(DuplicateFlagEquivalenceTests.Databas
         await using var db = await Factory(scope).CreateAsync();
         var deleted = type == RecordType.StateSpan
             ? await db.AuditedSoftDeleteAsync(
-                db.StateSpans.Where(s => s.Id == id), Audit, "test", default, DuplicateDelete.PromoteSurvivor)
+                db.StateSpans.Where(s => s.Id == id), Audit, "test", DuplicateDelete.PromoteSurvivor)
             : await db.AuditedSoftDeleteAsync(
-                db.CarbIntakes.Where(c => c.Id == id), Audit, "test", default, DuplicateDelete.PromoteSurvivor);
+                db.CarbIntakes.Where(c => c.Id == id), Audit, "test", DuplicateDelete.PromoteSurvivor);
         deleted.Should().Be(1, "the primary is inside the clamped caller's window");
     }
 
@@ -286,11 +286,11 @@ public class DuplicateFlagEquivalenceTests(DuplicateFlagEquivalenceTests.Databas
         await using var delete = Context(tenant);
         await using var transaction = await delete.Database.BeginTransactionAsync();
         var deleted = await delete.AuditedSoftDeleteWithIdsAsync(
-            delete.CarbIntakes.Where(e => e.Id == later.Primary), Audit, "test", default, DuplicateDelete.PromoteSurvivor);
+            delete.CarbIntakes.Where(e => e.Id == later.Primary), Audit, "test", DuplicateDelete.PromoteSurvivor);
         deleted.Promoted.Should().Equal(later.Copy);
 
         await using var scope = Scope(tenant);
-        var merge = Task.Run(() => Dedup(scope).MergeDuplicateGroupsAsync(RecordType.CarbIntake, null, default));
+        var merge = Task.Run(() => Dedup(scope).MergeAllAsync(RecordType.CarbIntake, default));
         await PostgresLockWaits.UntilBlockedAsync(database.AppConnectionString, merge);
 
         await transaction.CommitAsync();
@@ -322,7 +322,7 @@ public class DuplicateFlagEquivalenceTests(DuplicateFlagEquivalenceTests.Databas
         {
             await using var db = Context(tenant);
             return await db.AuditedSoftDeleteWithIdsAsync(
-                db.CarbIntakes.Where(e => e.Id == later.Primary), Audit, "test", default, DuplicateDelete.PromoteSurvivor);
+                db.CarbIntakes.Where(e => e.Id == later.Primary), Audit, "test", DuplicateDelete.PromoteSurvivor);
         });
         await PostgresLockWaits.UntilBlockedAsync(database.AppConnectionString, delete);
 
@@ -356,7 +356,7 @@ public class DuplicateFlagEquivalenceTests(DuplicateFlagEquivalenceTests.Databas
         await using var delete = Context(tenant);
         await using var transaction = await delete.Database.BeginTransactionAsync();
         await delete.AuditedSoftDeleteWithIdsAsync(
-            delete.CarbIntakes.Where(e => e.Id == earliest.Id), Audit, "test", default, DuplicateDelete.PromoteSurvivor);
+            delete.CarbIntakes.Where(e => e.Id == earliest.Id), Audit, "test", DuplicateDelete.PromoteSurvivor);
 
         var repick = Task.Run(async () =>
         {
@@ -395,7 +395,7 @@ public class DuplicateFlagEquivalenceTests(DuplicateFlagEquivalenceTests.Databas
         await using var delete = Context(tenant);
         await using var transaction = await delete.Database.BeginTransactionAsync();
         await delete.AuditedSoftDeleteWithIdsAsync(
-            delete.SensorGlucose.Where(e => e.Id == primary.Id), Audit, "test", default, DuplicateDelete.PromoteSurvivor);
+            delete.SensorGlucose.Where(e => e.Id == primary.Id), Audit, "test", DuplicateDelete.PromoteSurvivor);
 
         var restore = Task.Run(async () =>
         {
@@ -447,7 +447,7 @@ public class DuplicateFlagEquivalenceTests(DuplicateFlagEquivalenceTests.Databas
             await using var db = Context(tenant);
             await using var transaction = await db.Database.BeginTransactionAsync();
             await db.AuditedSoftDeleteAsync(
-                db.SensorGlucose.Where(e => e.DataSource == "glooko-connector"), Audit, "test", default, DuplicateDelete.PromoteSurvivor);
+                db.SensorGlucose.Where(e => e.DataSource == "glooko-connector"), Audit, "test", DuplicateDelete.PromoteSurvivor);
             written.SetResult();
             await commit.Task;
             await transaction.CommitAsync();
@@ -571,15 +571,15 @@ public class DuplicateFlagEquivalenceTests(DuplicateFlagEquivalenceTests.Databas
         [
             SpanModel("mylife-connector", "a", start, end: null),
             SpanModel("glooko-connector", "b", start.AddSeconds(10), end: null),
-        ]);
+        ], WriteOrigin.Live);
         var flagged = await FlaggedAsync(tenant, "state_spans");
         flagged.Should().ContainSingle();
 
         var copy = await LegacySpanAsync(tenant, flagged[0]);
-        await repository.BulkUpsertAsync([SpanModel(copy.Source!, copy.LegacyId!, copy.StartTimestamp, end: start.AddHours(1))]);
+        await repository.BulkUpsertAsync([SpanModel(copy.Source!, copy.LegacyId!, copy.StartTimestamp, end: start.AddHours(1))], WriteOrigin.Live);
         (await FlaggedAsync(tenant, "state_spans")).Should().Equal(flagged, "a re-send by original id");
 
-        await repository.UpdateStateSpanAsync(copy.LegacyId!, SpanModel(copy.Source!, copy.LegacyId!, copy.StartTimestamp, end: start.AddHours(2)));
+        await repository.UpdateStateSpanAsync(copy.LegacyId!, SpanModel(copy.Source!, copy.LegacyId!, copy.StartTimestamp, end: start.AddHours(2)), WriteOrigin.Live);
         (await FlaggedAsync(tenant, "state_spans")).Should().Equal(flagged, "an update by id");
         (await MismatchesAsync(tenant)).Should().BeEmpty();
     }
@@ -672,7 +672,7 @@ public class DuplicateFlagEquivalenceTests(DuplicateFlagEquivalenceTests.Databas
             await test.ExecuteAsync(tenant, correct(second.Id));
 
             await using var scope = test.Scope(tenant);
-            var merged = await Dedup(scope).MergeDuplicateGroupsAsync(type, null, default);
+            var merged = await Dedup(scope).MergeAllAsync(type, default);
             merged.Should().BePositive($"the corrected copy of {type} matches the first");
             Exercised.Add("merged");
             return $"split then merge {type}: {merged}";
@@ -698,7 +698,7 @@ public class DuplicateFlagEquivalenceTests(DuplicateFlagEquivalenceTests.Databas
         private async Task<string> MergeAsync(RecordType type)
         {
             await using var scope = test.Scope(tenant);
-            var merged = await Dedup(scope).MergeDuplicateGroupsAsync(type, null, default);
+            var merged = await Dedup(scope).MergeAllAsync(type, default);
             if (merged > 0)
                 Exercised.Add("merged");
             return $"merge {type}: {merged}";
@@ -729,7 +729,7 @@ public class DuplicateFlagEquivalenceTests(DuplicateFlagEquivalenceTests.Databas
         private static async Task<(int Deleted, int Promoted)> SoftDeleteAsync<T>(
             NocturneDbContext db, IQueryable<T> rows, DuplicateDelete mode) where T : class, IAuditable, ISoftDeletable
         {
-            var result = await db.AuditedSoftDeleteWithIdsAsync(rows, Audit, "test", default, mode);
+            var result = await db.AuditedSoftDeleteWithIdsAsync(rows, Audit, "test", mode);
             return (result.Count, result.Promoted.Count);
         }
 
@@ -936,7 +936,7 @@ public class DuplicateFlagEquivalenceTests(DuplicateFlagEquivalenceTests.Databas
         await using var conn = new NpgsqlConnection(database.AppConnectionString);
         await conn.OpenAsync();
         await using var transaction = await conn.BeginTransactionAsync();
-        await SetTenantAsync(conn, tenant);
+        await conn.PinTenantAsync(tenant, local: true);
         await using var cmd = new NpgsqlCommand(sql, conn);
         await using var reader = await cmd.ExecuteReaderAsync();
         var rows = new List<string>();
@@ -950,16 +950,9 @@ public class DuplicateFlagEquivalenceTests(DuplicateFlagEquivalenceTests.Databas
         await using var conn = new NpgsqlConnection(database.AppConnectionString);
         await conn.OpenAsync();
         await using var transaction = await conn.BeginTransactionAsync();
-        await SetTenantAsync(conn, tenant);
+        await conn.PinTenantAsync(tenant, local: true);
         await conn.ExecuteAsync(sql);
         await transaction.CommitAsync();
-    }
-
-    private static async Task SetTenantAsync(NpgsqlConnection conn, Guid tenant)
-    {
-        await using var cmd = new NpgsqlCommand("SELECT set_config('app.current_tenant_id', @t, true)", conn);
-        cmd.Parameters.AddWithValue("t", tenant.ToString());
-        await cmd.ExecuteNonQueryAsync();
     }
 
     private async Task<Guid> SeedTenantAsync()
@@ -967,14 +960,7 @@ public class DuplicateFlagEquivalenceTests(DuplicateFlagEquivalenceTests.Databas
         var tenant = Guid.CreateVersion7();
         await using var conn = new NpgsqlConnection(database.MigratorConnectionString);
         await conn.OpenAsync();
-        await using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
-            INSERT INTO tenants (id, slug, display_name, is_active, sys_created_at, sys_updated_at)
-            VALUES (@id, @slug, 'duplicate-flag', true, now(), now())
-            """;
-        cmd.Parameters.AddWithValue("id", tenant);
-        cmd.Parameters.AddWithValue("slug", $"dup-flag-{tenant:N}");
-        await cmd.ExecuteNonQueryAsync();
+        await conn.SeedTenantAsync(tenant, $"dup-flag-{tenant:N}", "duplicate-flag");
         return tenant;
     }
 }

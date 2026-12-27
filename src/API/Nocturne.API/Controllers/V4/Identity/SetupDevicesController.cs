@@ -7,6 +7,7 @@ using Nocturne.API.Attributes;
 using Nocturne.API.Authorization;
 using Nocturne.API.Extensions;
 using Nocturne.API.Services.SetupHub;
+using Nocturne.Core.Constants;
 using Nocturne.Core.Models.Authorization;
 using Nocturne.Core.Models.SetupHub;
 using Nocturne.Core.Models.V4;
@@ -53,7 +54,7 @@ public class SetupDevicesController(DeviceSetupService deviceSetup) : Controller
     [DenyDemoSubject]
     [HttpPost("confirm")]
     [RequireScope(true, Scope.FullAccess, Scope.DevicesReadWrite)]
-    [RemoteCommand(Invalidates = ["GetDeviceSetup", "GetInsulinActionTime"])]
+    [RemoteCommand(Invalidates = ["GetDeviceSetup", "GetInsulinActionTime", "Profile_GetProfileSummary"])]
     [ProducesResponseType(typeof(DeviceSetup), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
@@ -63,7 +64,7 @@ public class SetupDevicesController(DeviceSetupService deviceSetup) : Controller
     [DenyDemoSubject]
     [HttpPost("insulins")]
     [RequireScope(true, Scope.FullAccess, Scope.TherapyReadWrite)]
-    [RemoteCommand(Invalidates = ["GetDeviceSetup", "GetInsulinActionTime"])]
+    [RemoteCommand(Invalidates = ["GetDeviceSetup", "GetInsulinActionTime", "Profile_GetProfileSummary"])]
     [ProducesResponseType(typeof(DeviceSetup), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
@@ -74,7 +75,7 @@ public class SetupDevicesController(DeviceSetupService deviceSetup) : Controller
     [DenyDemoSubject]
     [HttpPut("no-insulin")]
     [RequireScope(true, Scope.FullAccess, Scope.TherapyReadWrite)]
-    [RemoteCommand(Invalidates = ["GetDeviceSetup", "GetInsulinActionTime"])]
+    [RemoteCommand(Invalidates = ["GetDeviceSetup", "GetInsulinActionTime", "Profile_GetProfileSummary"])]
     [ProducesResponseType(typeof(DeviceSetup), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status409Conflict)]
@@ -88,7 +89,7 @@ public class SetupDevicesController(DeviceSetupService deviceSetup) : Controller
     [DenyDemoSubject]
     [HttpPost("trackers")]
     [RequireScope(true, Scope.FullAccess, Scope.AlertsReadWrite)]
-    [RemoteCommand(Invalidates = ["GetDeviceSetup", "GetInsulinActionTime"])]
+    [RemoteCommand(Invalidates = ["GetDeviceSetup", "GetInsulinActionTime", "Profile_GetProfileSummary"])]
     [ProducesResponseType(typeof(DeviceSetup), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
@@ -99,7 +100,7 @@ public class SetupDevicesController(DeviceSetupService deviceSetup) : Controller
     [DenyDemoSubject]
     [HttpDelete("insulins/{formulationId}")]
     [RequireScope(true, Scope.FullAccess, Scope.TherapyReadWrite)]
-    [RemoteCommand(Invalidates = ["GetDeviceSetup", "GetInsulinActionTime"])]
+    [RemoteCommand(Invalidates = ["GetDeviceSetup", "GetInsulinActionTime", "Profile_GetProfileSummary"])]
     [ProducesResponseType(typeof(DeviceSetup), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
     [ProducesResponseType(StatusCodes.Status409Conflict)]
@@ -110,7 +111,7 @@ public class SetupDevicesController(DeviceSetupService deviceSetup) : Controller
     [DenyDemoSubject]
     [HttpDelete("trackers/{kind}")]
     [RequireScope(true, Scope.FullAccess, Scope.AlertsReadWrite)]
-    [RemoteCommand(Invalidates = ["GetDeviceSetup", "GetInsulinActionTime"])]
+    [RemoteCommand(Invalidates = ["GetDeviceSetup", "GetInsulinActionTime", "Profile_GetProfileSummary"])]
     [ProducesResponseType(typeof(DeviceSetup), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status403Forbidden)]
@@ -120,19 +121,7 @@ public class SetupDevicesController(DeviceSetupService deviceSetup) : Controller
 
     private async Task<ActionResult<DeviceSetup>> Write(Func<Task> write, CancellationToken ct)
     {
-        try
-        {
-            await write();
-        }
-        catch (ArgumentException ex)
-        {
-            return Problem(detail: ex.Message, statusCode: 400, title: "Bad Request");
-        }
-        catch (DeviceSetupConflictException ex)
-        {
-            return Problem(detail: ex.Message, statusCode: 409, title: "Conflict");
-        }
-
+        await write();
         return Ok(await deviceSetup.GetAsync(ct));
     }
 }
@@ -140,7 +129,7 @@ public class SetupDevicesController(DeviceSetupService deviceSetup) : Controller
 public record ConfirmSetupDeviceRequest
 {
     [Required]
-    [MaxLength(64)]
+    [MaxLength(ColumnLengths.PatientDevice.CatalogId)]
     public string CatalogId { get; init; } = "";
 
     /// <summary>The AID algorithm to record on a pump; ignored for a CGM.</summary>
@@ -151,7 +140,7 @@ public record ConfirmSetupDeviceRequest
 public record AddSetupInsulinRequest
 {
     [Required]
-    [MaxLength(64)]
+    [MaxLength(ColumnLengths.PatientInsulin.FormulationId)]
     public string FormulationId { get; init; } = "";
 }
 

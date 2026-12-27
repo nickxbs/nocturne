@@ -27,24 +27,29 @@ public class DexcomConnectorService
         ILogger<DexcomConnectorService> logger,
         IRetryDelayStrategy retryDelayStrategy,
         DexcomAuthTokenProvider tokenProvider,
-        IConnectorPublisher? publisher = null,
-        TimeProvider? timeProvider = null
+        TimeProvider timeProvider,
+        IConnectorPublisher? publisher = null
     )
-        : base(httpClient, serverResolver, logger, retryDelayStrategy, tokenProvider, publisher, timeProvider)
+        : base(httpClient, serverResolver, logger, retryDelayStrategy, tokenProvider, timeProvider, publisher)
     {
         _sensorGlucoseMapper = new DexcomSensorGlucoseMapper(logger);
     }
 
     public override string ServiceName => "Dexcom Share";
 
+    protected override bool RefusesSession(HttpRequestException ex) => ex is DexcomSessionEndedException;
+
+    protected override string AccessRefusedMessage =>
+        "Dexcom Share accepted the sign-in but did not accept the new session.";
+
     /// <summary>
-    ///     Fetches SensorGlucose records from the Dexcom Share API.
+    ///     Fetches SensorGlucose records from the Dexcom Share API; null when the fetch failed.
     /// </summary>
-    private async Task<IEnumerable<SensorGlucose>> FetchSensorGlucoseAsync(
-        DexcomConnectorConfiguration config, TokenSession session, DateTime? since, CancellationToken cancellationToken)
+    private async Task<List<SensorGlucose>?> FetchSensorGlucoseAsync(
+        DexcomConnectorConfiguration config, TokenSession session, DateTime since, CancellationToken cancellationToken)
     {
         var batchData = await FetchBatchDataAsync(config, session, since, cancellationToken);
-        if (batchData == null) return [];
+        if (batchData == null) return null;
 
         var records = _sensorGlucoseMapper.MapBatchData(batchData).ToList();
         _logger.LogInformation(
@@ -60,7 +65,7 @@ public class DexcomConnectorService
         ResolveActiveTypes(request, config).Contains(SyncDataType.Glucose);
 
     protected override IEnumerable<ResumeKey> ResumesFrom(SyncRequest request, DexcomConnectorConfiguration config) =>
-        WindowResumesFrom(request, ResumeFamily.Glucose);
+        [ResumeFamily.Glucose];
 
     /// <summary>
     ///     Performs sync, publishing SensorGlucose records directly to the V4 data store.
@@ -82,12 +87,24 @@ public class DexcomConnectorService
         try
         {
             var sensorGlucose = await FetchSensorGlucoseAsync(
-                config, session, WindowStart(request, ResumeFamily.Glucose), cancellationToken);
+                config, session, ConcreteGaplessWindowStart(request, ResumeFamily.Glucose), cancellationToken);
+
+            if (sensorGlucose == null)
+            {
+                RecordFetchFailure(result, SyncDataType.Glucose, activeTypes);
+                return result;
+            }
+
+            if (sensorGlucose == null)
+            {
+                RecordFetchFailure(result, SyncDataType.Glucose, activeTypes);
+                return result;
+            }
 
             await PublishRecordTypeAsync(result, activeTypes,
-                sensorGlucose.ToList(), config, cancellationToken);
+                sensorGlucose, config, cancellationToken);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException || ConnectorFaults.IsTimeout(ex, cancellationToken))
+        catch (Exception ex) when (CallerCancellation.IsNot(ex, cancellationToken))
         {
             RecordSyncError(result, ex);
         }
@@ -96,7 +113,7 @@ public class DexcomConnectorService
     }
 
     private async Task<DexcomEntry[]?> FetchBatchDataAsync(
-        DexcomConnectorConfiguration config, TokenSession session, DateTime? since, CancellationToken cancellationToken)
+        DexcomConnectorConfiguration config, TokenSession session, DateTime since, CancellationToken cancellationToken)
     {
         var fetched = await ExecuteWithRetryAsync(
             async () => await FetchRawDataCoreAsync(config, session.Token, since, cancellationToken),
@@ -124,16 +141,11 @@ public class DexcomConnectorService
         return result;
     }
 
-    internal static DateTime CalculateStartTime(DateTime? since, DateTime now) =>
-        since ?? now.AddDays(-2);
-
     private async Task<DexcomEntry[]?> FetchRawDataCoreAsync(
-        DexcomConnectorConfiguration config, string sessionId, DateTime? since, CancellationToken cancellationToken)
+        DexcomConnectorConfiguration config, string sessionId, DateTime since, CancellationToken cancellationToken)
     {
         var now = Clock.GetUtcNow().UtcDateTime;
-        var startTime = CalculateStartTime(since, now);
-
-        var timeDiff = now - startTime;
+        var timeDiff = now - since;
         var maxCount = Math.Ceiling(timeDiff.TotalMinutes / 5);
         var minutes = (int)(maxCount * 5);
 
@@ -145,6 +157,12 @@ public class DexcomConnectorService
             new StringContent("{}", Encoding.UTF8, "application/json"),
             cancellationToken
         );
+
+        if (!response.IsSuccessStatusCode
+            && DexcomAuthTokenProvider.ReadJsonString(
+                await response.Content.ReadAsStringAsync(cancellationToken), DexcomConstants.ErrorCodeProperty) is { } code
+            && DexcomConstants.EndedSessionCodes.Contains(code))
+            throw new DexcomSessionEndedException(code, response.StatusCode);
 
         await response.EnsureSuccessWithBodyAsync(cancellationToken);
 

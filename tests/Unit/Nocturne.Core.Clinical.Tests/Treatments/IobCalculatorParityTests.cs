@@ -1,12 +1,8 @@
-using Moq;
 using Nocturne.Core.Clinical.Treatments;
-using Nocturne.Core.Contracts.Repositories;
 using Nocturne.Core.Contracts.Profiles.Resolvers;
-using Nocturne.Core.Contracts.Treatments;
 using Nocturne.Core.Contracts.V4.Repositories;
-using Nocturne.Core.Models;
 using Nocturne.Core.Models.V4;
-using Xunit;
+using Nocturne.Tests.Shared.Mocks;
 
 namespace Nocturne.Core.Clinical.Tests.Treatments;
 
@@ -34,7 +30,7 @@ public class IobCalculatorParityTests
 
         var sensitivityResolver = new Mock<ISensitivityResolver>();
         sensitivityResolver
-            .Setup(s => s.GetSensitivityAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Setup(s => s.FindSensitivityAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(DefaultSensitivity);
 
         var basalSegments = MockBasalSegments.Flat(DefaultBasalRate);
@@ -68,7 +64,7 @@ public class IobCalculatorParityTests
 
         var sensitivityResolver = new Mock<ISensitivityResolver>();
         sensitivityResolver
-            .Setup(s => s.GetSensitivityAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Setup(s => s.FindSensitivityAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(DefaultSensitivity);
 
         var basalSegments = MockBasalSegments.Flat(DefaultBasalRate);
@@ -94,7 +90,7 @@ public class IobCalculatorParityTests
 
         var sensitivityResolver = new Mock<ISensitivityResolver>();
         sensitivityResolver
-            .Setup(s => s.GetSensitivityAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Setup(s => s.FindSensitivityAsync(It.IsAny<long>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(sens);
 
         var basalSegments = MockBasalSegments.Flat(DefaultBasalRate);
@@ -129,7 +125,7 @@ public class IobCalculatorParityTests
         var time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var bolus = MakeBolus(time - 1, 1.0);
 
-        var result = _calculator.CalcBolus(bolus, time);
+        var result = _calculator.CalcBolus(bolus, time).Value();
 
         Assert.Equal(1.0, result.IobContrib, 2);
     }
@@ -140,7 +136,7 @@ public class IobCalculatorParityTests
         var time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var bolus = MakeBolus(time - 1, 1.0);
 
-        var result = _calculator.CalcBolus(bolus, time + 60 * 60 * 1000);
+        var result = _calculator.CalcBolus(bolus, time + 60 * 60 * 1000).Value();
 
         Assert.True(result.IobContrib < 1.0);
         Assert.True(result.IobContrib > 0.0);
@@ -152,7 +148,7 @@ public class IobCalculatorParityTests
         var time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var bolus = MakeBolus(time - 1, 1.0);
 
-        var result = _calculator.CalcBolus(bolus, time + 3 * 60 * 60 * 1000);
+        var result = _calculator.CalcBolus(bolus, time + 3 * 60 * 60 * 1000).Value();
 
         Assert.Equal(0.0, result.IobContrib, 3);
     }
@@ -163,7 +159,7 @@ public class IobCalculatorParityTests
         var time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var bolus = MakeBolus(time, 5.0);
 
-        var result = _calculator.CalcBolus(bolus, time + 3 * 60 * 60 * 1000 - 90 * 1000);
+        var result = _calculator.CalcBolus(bolus, time + 3 * 60 * 60 * 1000 - 90 * 1000).Value();
 
         Assert.True(result.IobContrib >= 0.0);
     }
@@ -175,8 +171,8 @@ public class IobCalculatorParityTests
         var calculator = CreateCalculatorWithDIA(4.0);
         var bolus = MakeBolus(time - 1, 1.0);
 
-        var rightAfter = calculator.CalcBolus(bolus, time);
-        var afterHour = calculator.CalcBolus(bolus, time + 60 * 60 * 1000);
+        var rightAfter = calculator.CalcBolus(bolus, time).Value();
+        var afterHour = calculator.CalcBolus(bolus, time + 60 * 60 * 1000).Value();
 
         Assert.Equal(1.0, rightAfter.IobContrib, 2);
         Assert.True(afterHour.IobContrib > 0.5);
@@ -230,7 +226,7 @@ public class IobCalculatorParityTests
             .Setup(r => r.GetAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new[] { apsSnapshot });
 
-        var result = await _calculator.CalculateTotalAsync(boluses, null, time);
+        var result = await _calculator.CalculateTotalAsync(boluses, null, PumpSuspensions.None, time);
 
         Assert.Equal(1.5, result.Iob);
         Assert.Equal("Loop", result.Source);
@@ -259,7 +255,7 @@ public class IobCalculatorParityTests
             .Setup(r => r.GetAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new[] { apsSnapshot });
 
-        var result = await _calculator.CalculateTotalAsync(boluses, null, time);
+        var result = await _calculator.CalculateTotalAsync(boluses, null, PumpSuspensions.None, time);
 
         Assert.Equal(0.5, result.Iob);
         Assert.Equal("OpenAPS", result.Source);
@@ -287,7 +283,7 @@ public class IobCalculatorParityTests
             .Setup(r => r.GetAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new[] { apsSnapshot });
 
-        var result = await _calculator.CalculateTotalAsync(boluses, null, time);
+        var result = await _calculator.CalculateTotalAsync(boluses, null, PumpSuspensions.None, time);
 
         Assert.Equal(0.8, result.Iob);
         Assert.Equal("OpenAPS", result.Source);
@@ -306,7 +302,7 @@ public class IobCalculatorParityTests
             .Setup(r => r.GetAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(Enumerable.Empty<ApsSnapshot>());
 
-        var result = await _calculator.CalculateTotalAsync(boluses, null, time);
+        var result = await _calculator.CalculateTotalAsync(boluses, null, PumpSuspensions.None, time);
 
         Assert.True(result.Iob > 0);
         Assert.Equal("Care Portal", result.Source);
@@ -341,7 +337,7 @@ public class IobCalculatorParityTests
             .Setup(r => r.GetAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new[] { pumpSnapshot });
 
-        var result = await _calculator.CalculateTotalAsync(boluses, null, time);
+        var result = await _calculator.CalculateTotalAsync(boluses, null, PumpSuspensions.None, time);
 
         Assert.Equal(0.87, result.Iob);
         Assert.Equal("Pump", result.Source);
@@ -369,7 +365,7 @@ public class IobCalculatorParityTests
             .Setup(r => r.GetAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new[] { pumpSnapshot });
 
-        var result = await _calculator.CalculateTotalAsync(boluses, null, time);
+        var result = await _calculator.CalculateTotalAsync(boluses, null, PumpSuspensions.None, time);
 
         Assert.Equal(1.23, result.Iob);
         Assert.Equal("Pump", result.Source);
@@ -404,7 +400,7 @@ public class IobCalculatorParityTests
             .Setup(r => r.GetAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new[] { pumpSnapshot });
 
-        var result = await _calculator.CalculateTotalAsync(boluses, null, time);
+        var result = await _calculator.CalculateTotalAsync(boluses, null, PumpSuspensions.None, time);
 
         Assert.Equal(1.5, result.Iob);
         Assert.Equal("Loop", result.Source);
@@ -423,7 +419,7 @@ public class IobCalculatorParityTests
             MakeBolus(time - 30 * 60 * 1000, 2.0),
         };
 
-        var result = await _calculator.CalculateTotalAsync(boluses, null, time);
+        var result = await _calculator.CalculateTotalAsync(boluses, null, PumpSuspensions.None, time);
 
         Assert.True(result.Iob > 0);
         Assert.Equal("Care Portal", result.Source);
@@ -450,7 +446,7 @@ public class IobCalculatorParityTests
             .Setup(r => r.GetAsync(It.IsAny<DateTime?>(), It.IsAny<DateTime?>(), It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new[] { apsSnapshot });
 
-        var result = await _calculator.CalculateTotalAsync(boluses, null, time);
+        var result = await _calculator.CalculateTotalAsync(boluses, null, PumpSuspensions.None, time);
 
         Assert.Equal(1.5, result.Iob);
         Assert.True(result.TreatmentIob.HasValue);
@@ -467,8 +463,8 @@ public class IobCalculatorParityTests
         var now = DateTimeOffset.UtcNow;
         var at = now.ToUnixTimeMilliseconds();
 
-        var running = await _calculator.CalculateTotalAsync([], [HighTemp(now.AddMinutes(-30), end: null)], at);
-        var endedNow = await _calculator.CalculateTotalAsync([], [HighTemp(now.AddMinutes(-30), now)], at);
+        var running = await _calculator.CalculateTotalAsync([], [HighTemp(now.AddMinutes(-30), end: null)], PumpSuspensions.None, at);
+        var endedNow = await _calculator.CalculateTotalAsync([], [HighTemp(now.AddMinutes(-30), now)], PumpSuspensions.None, at);
 
         Assert.True(running.BasalIob > 0);
         Assert.Equal(endedNow.BasalIob, running.BasalIob);
@@ -487,8 +483,8 @@ public class IobCalculatorParityTests
             Origin = TempBasalOrigin.Algorithm,
         };
 
-        var cancelled = await _calculator.CalculateTotalAsync([], [HighTemp(now.AddMinutes(-30), now.AddMinutes(30)), cancel], at);
-        var endedAtTheCancel = await _calculator.CalculateTotalAsync([], [HighTemp(now.AddMinutes(-30), now.AddMinutes(-20))], at);
+        var cancelled = await _calculator.CalculateTotalAsync([], [HighTemp(now.AddMinutes(-30), now.AddMinutes(30)), cancel], PumpSuspensions.None, at);
+        var endedAtTheCancel = await _calculator.CalculateTotalAsync([], [HighTemp(now.AddMinutes(-30), now.AddMinutes(-20))], PumpSuspensions.None, at);
 
         Assert.True(cancelled.BasalIob > 0);
         Assert.Equal(endedAtTheCancel.BasalIob, cancelled.BasalIob);
@@ -516,7 +512,7 @@ public class IobCalculatorParityTests
             Dia = 5.0, Peak = 90, Curve = "rapid-acting", Concentration = 100,
         });
 
-        var result = _calculator.CalcBolus(bolus, time + 3 * 60 * 60 * 1000);
+        var result = _calculator.CalcBolus(bolus, time + 3 * 60 * 60 * 1000).Value();
 
         Assert.True(result.IobContrib > 0, "IOB should still be active at 3hrs with 5hr DIA");
     }
@@ -527,7 +523,7 @@ public class IobCalculatorParityTests
         var time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var bolus = MakeBolus(time - 1, 1.0);
 
-        var result = _calculator.CalcBolus(bolus, time + 3 * 60 * 60 * 1000);
+        var result = _calculator.CalcBolus(bolus, time + 3 * 60 * 60 * 1000).Value();
 
         Assert.Equal(0.0, result.IobContrib, 3);
     }
@@ -544,8 +540,8 @@ public class IobCalculatorParityTests
         var bolusWithoutContext = MakeBolus(time - 1, 1.0);
 
         var atTime = time + 80 * 60 * 1000;
-        var resultWithContext = _calculator.CalcBolus(bolusWithContext, atTime);
-        var resultWithoutContext = _calculator.CalcBolus(bolusWithoutContext, atTime);
+        var resultWithContext = _calculator.CalcBolus(bolusWithContext, atTime).Value();
+        var resultWithoutContext = _calculator.CalcBolus(bolusWithoutContext, atTime).Value();
 
         Assert.NotEqual(Math.Round(resultWithContext.IobContrib, 5), Math.Round(resultWithoutContext.IobContrib, 5));
     }
@@ -583,7 +579,7 @@ public class IobCalculatorParityTests
 
         var result = calculator.FromBoluses(boluses, time);
 
-        Assert.Equal(1.0, result.Iob, 2);
+        Assert.Equal(1.0, result.Iob!.Value, 2);
         Assert.Equal(0.0, result.Activity ?? 0.0, 3);
     }
 
@@ -593,7 +589,7 @@ public class IobCalculatorParityTests
         var time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var bolus = MakeBolus(time - 30 * 60 * 1000, 1.0);
 
-        var result = _calculator.CalcBolus(bolus, time);
+        var result = _calculator.CalcBolus(bolus, time).Value();
 
         var expectedIob = 1.0 * (1.0 - 0.001852 * 49.0 + 0.001852 * 7.0);
         Assert.Equal(expectedIob, result.IobContrib, 5);
@@ -605,7 +601,7 @@ public class IobCalculatorParityTests
         var time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var bolus = MakeBolus(time - 120 * 60 * 1000, 1.0);
 
-        var result = _calculator.CalcBolus(bolus, time);
+        var result = _calculator.CalcBolus(bolus, time).Value();
 
         var expectedIob = 1.0 * (0.001323 * 81.0 - 0.054233 * 9.0 + 0.55556);
         Assert.Equal(expectedIob, result.IobContrib, 5);

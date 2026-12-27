@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Text.Json;
 
@@ -38,6 +39,14 @@ public static class KeptField
             _ => null,
         };
 
+    public static long? Long(IReadOnlyDictionary<string, object?>? record, string key) =>
+        record?.GetValueOrDefault(key) switch
+        {
+            long number => number,
+            JsonElement { ValueKind: JsonValueKind.Number } number when number.TryGetInt64(out var whole) => whole,
+            _ => null,
+        };
+
     public static bool? Bool(IReadOnlyDictionary<string, object?>? record, string key) =>
         record?.GetValueOrDefault(key) switch
         {
@@ -57,6 +66,18 @@ public static class KeptField
         JsonElement { ValueKind: JsonValueKind.String } text => text.GetString(),
         null => null,
         _ => Convert.ToString(value, CultureInfo.InvariantCulture),
+    };
+
+    /// <summary>A number, or text that spells a whole one, as a whole number; 0 for anything else.</summary>
+    public static long LenientLong(object? value) => value switch
+    {
+        long l => l,
+        int i => i,
+        double d => (long)d,
+        JsonElement { ValueKind: JsonValueKind.Number } number => number.TryGetInt64(out var n) ? n : (long)number.GetDouble(),
+        JsonElement { ValueKind: JsonValueKind.String } text when long.TryParse(text.GetString(), out var parsed) => parsed,
+        string s when long.TryParse(s, out var parsed) => parsed,
+        _ => 0,
     };
 
     /// <summary>
@@ -91,4 +112,26 @@ public static class KeptField
         JsonElement element => element,
         var other => JsonSerializer.SerializeToElement(other),
     };
+
+    /// <summary><paramref name="kept"/> copied into the metadata of the span or activation it is kept in.</summary>
+    public static void CopyInto(IDictionary<string, object> metadata, Dictionary<string, object?>? kept)
+    {
+        foreach (var (key, value) in kept ?? [])
+            metadata[key] = value!;
+    }
+
+    /// <summary>
+    /// Span or activation metadata read as a record is, for the readers above. The same instance when it is
+    /// already read-only, as a <see cref="Dictionary{TKey, TValue}"/> is.
+    /// </summary>
+    public static IReadOnlyDictionary<string, object?>? OfMetadata(IDictionary<string, object>? metadata) =>
+        Nullable(metadata as IReadOnlyDictionary<string, object>
+            ?? (metadata is null ? null : new ReadOnlyDictionary<string, object>(metadata)));
+
+    /// <summary>
+    /// <see cref="IReadOnlyDictionary{TKey, TValue}"/> is invariant in its value, so the compiler cannot see
+    /// that a bag of non-null values is a bag of nullable ones.
+    /// </summary>
+    public static IReadOnlyDictionary<string, object?>? Nullable(IReadOnlyDictionary<string, object>? bag) =>
+        (IReadOnlyDictionary<string, object?>?)(object?)bag;
 }
