@@ -8,7 +8,11 @@
   import { ReservoirReportKind } from "#lib/api/index.js";
   import { createEntry } from "#lib/api/entries.remote.js";
   import { remoteErrorMessage } from "#lib/api/remote-error.js";
-  import { getProfileSummary } from "#lib/api/generated/profiles.generated.remote.js";
+  import {
+    getProfileSummary,
+    editProfile,
+  } from "#lib/api/generated/profiles.generated.remote.js";
+  import { enterTherapySettings } from "#lib/api/generated/setupTherapies.generated.remote.js";
   import { create as createReservoirReport } from "#lib/api/generated/reservoirReports.generated.remote.js";
   import { getRealtimeStore } from "#lib/stores/realtime-store.svelte.js";
   import { timeStringToSeconds } from "#lib/utils/formatting.js";
@@ -86,6 +90,7 @@
   );
 
   const activeProfileName = $derived.by(() => {
+    if (profileSummary?.defaultProfileName) return profileSummary.defaultProfileName;
     const settings = profileSummary?.therapySettings ?? [];
     const def = settings.find((s) => s.isDefault) ?? settings[0];
     return def?.profileName ?? "Default";
@@ -165,6 +170,35 @@
     };
   }
 
+  async function saveBasalSchedule(entries: Array<{ time: string; value: number }>) {
+    await profileQuery.refresh();
+    const summary = profileQuery.current;
+    const settings = summary?.therapySettings ?? [];
+    const currentProfile =
+      (summary?.defaultProfileName
+        ? settings.find((s) => s.profileName === summary.defaultProfileName)
+        : undefined) ??
+      settings.find((s) => s.isDefault) ??
+      settings[0];
+
+    if (currentProfile?.id) {
+      await editProfile({
+        profileName: currentProfile.profileName ?? activeProfileName,
+        versionId: currentProfile.id,
+        glucoseUnits: "mg/dl",
+        basal: entries,
+      });
+    } else if (entries.some((e) => e.value > 0)) {
+      await enterTherapySettings({
+        glucoseUnits: "mg/dl",
+        basal: entries,
+        carbRatio: [],
+        sensitivity: [],
+        targetRange: [],
+      });
+    }
+  }
+
   async function setPumpActiveState(nextEnabled: boolean) {
     if (togglingPump || submitting) return;
     togglingPump = true;
@@ -177,21 +211,13 @@
         const afternoon = basalAfternoon > 0 ? basalAfternoon : 0.8;
         const evening = basalEvening > 0 ? basalEvening : 0.8;
         const night = basalNight > 0 ? basalNight : 0.8;
-        await createEntry({
-          kind: "basalSchedule",
-          data: {
-            profileName: activeProfileName,
-            timestamp: meta.timestamp,
-            dataSource: "manual",
-            entries: [
-              { time: "00:00", timeAsSeconds: 0, value: night },
-              { time: "06:00", timeAsSeconds: 6 * 3600, value: morning },
-              { time: "11:00", timeAsSeconds: 11 * 3600, value: afternoon },
-              { time: "18:00", timeAsSeconds: 18 * 3600, value: evening },
-              { time: "23:00", timeAsSeconds: 23 * 3600, value: night },
-            ],
-          },
-        });
+        await saveBasalSchedule([
+          { time: "00:00", value: night },
+          { time: "06:00", value: morning },
+          { time: "11:00", value: afternoon },
+          { time: "18:00", value: evening },
+          { time: "23:00", value: night },
+        ]);
         if (displayReservoir == null) {
           const snapshot = await createReservoirReport({
             units: reservoirCapacity,
@@ -206,15 +232,7 @@
         }
         toast.success("Microinfusore attivato (Pump ON)");
       } else {
-        await createEntry({
-          kind: "basalSchedule",
-          data: {
-            profileName: activeProfileName,
-            timestamp: meta.timestamp,
-            dataSource: "manual",
-            entries: [{ time: "00:00", timeAsSeconds: 0, value: 0 }],
-          },
-        });
+        await saveBasalSchedule([{ time: "00:00", value: 0 }]);
         toast.success("Microinfusore disattivato (Modalità Basali MDI)");
       }
       await profileQuery.refresh();
@@ -256,21 +274,13 @@
 
     try {
       if (pumpEnabled) {
-        await createEntry({
-          kind: "basalSchedule",
-          data: {
-            profileName: activeProfileName,
-            timestamp: meta.timestamp,
-            dataSource: "manual",
-            entries: [
-              { time: "00:00", timeAsSeconds: 0, value: basalNight },
-              { time: "06:00", timeAsSeconds: 6 * 3600, value: basalMorning },
-              { time: "11:00", timeAsSeconds: 11 * 3600, value: basalAfternoon },
-              { time: "18:00", timeAsSeconds: 18 * 3600, value: basalEvening },
-              { time: "23:00", timeAsSeconds: 23 * 3600, value: basalNight },
-            ],
-          },
-        });
+        await saveBasalSchedule([
+          { time: "00:00", value: basalNight },
+          { time: "06:00", value: basalMorning },
+          { time: "11:00", value: basalAfternoon },
+          { time: "18:00", value: basalEvening },
+          { time: "23:00", value: basalNight },
+        ]);
         await profileQuery.refresh();
         realtimeStore.noteTreatmentWrite();
         toast.success("Profilo basale aggiornato");

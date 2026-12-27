@@ -9,9 +9,9 @@
   import { getWizardPreview } from "#lib/api/generated/cgmSims.generated.remote.js";
   import {
     getProfileSummary,
-    createCarbRatioSchedule,
-    createSensitivitySchedule,
+    editProfile,
   } from "#lib/api/generated/profiles.generated.remote.js";
+  import { enterTherapySettings } from "#lib/api/generated/setupTherapies.generated.remote.js";
   import { getRealtimeStore } from "#lib/stores/realtime-store.svelte.js";
   import { toast } from "svelte-sonner";
   import Check from "@lucide/svelte/icons/check";
@@ -58,7 +58,9 @@
 
   const profileQuery = getProfileSummary(undefined);
   const activeProfileName = $derived.by(() => {
-    const settings = profileQuery.current?.therapySettings ?? [];
+    const summary = profileQuery.current;
+    if (summary?.defaultProfileName) return summary.defaultProfileName;
+    const settings = summary?.therapySettings ?? [];
     const def = settings.find((s) => s.isDefault) ?? settings[0];
     return def?.profileName ?? "Default";
   });
@@ -115,21 +117,33 @@
 
     savingRatios = true;
     try {
-      const nowIso = new Date().toISOString();
-      await Promise.all([
-        createCarbRatioSchedule({
-          profileName: activeProfileName,
-          timestamp: nowIso,
-          dataSource: "manual",
-          entries: [{ time: "00:00", timeAsSeconds: 0, value: crVal }],
-        }),
-        createSensitivitySchedule({
-          profileName: activeProfileName,
-          timestamp: nowIso,
-          dataSource: "manual",
-          entries: [{ time: "00:00", timeAsSeconds: 0, value: isfVal }],
-        }),
-      ]);
+      await profileQuery.refresh();
+      const summary = profileQuery.current;
+      const settings = summary?.therapySettings ?? [];
+      const currentProfile =
+        (summary?.defaultProfileName
+          ? settings.find((s) => s.profileName === summary.defaultProfileName)
+          : undefined) ??
+        settings.find((s) => s.isDefault) ??
+        settings[0];
+
+      if (currentProfile?.id) {
+        await editProfile({
+          profileName: currentProfile.profileName ?? activeProfileName,
+          versionId: currentProfile.id,
+          glucoseUnits: "mg/dl",
+          carbRatio: [{ time: "00:00", value: crVal }],
+          sensitivity: [{ time: "00:00", value: isfVal }],
+        });
+      } else {
+        await enterTherapySettings({
+          glucoseUnits: "mg/dl",
+          basal: [],
+          carbRatio: [{ time: "00:00", value: crVal }],
+          sensitivity: [{ time: "00:00", value: isfVal }],
+          targetRange: [],
+        });
+      }
       await profileQuery.refresh();
       await wizardQuery?.refresh();
       editingRatios = false;
