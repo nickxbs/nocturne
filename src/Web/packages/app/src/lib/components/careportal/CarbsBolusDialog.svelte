@@ -22,6 +22,7 @@
   import Save from "@lucide/svelte/icons/save";
   import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
   import Syringe from "@lucide/svelte/icons/syringe";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import Utensils from "@lucide/svelte/icons/utensils";
   import Wheat from "@lucide/svelte/icons/wheat";
 
@@ -61,6 +62,21 @@
     const def = settings.find((s) => s.isDefault) ?? settings[0];
     return def?.profileName ?? "Default";
   });
+  const pumpEnabled = $derived.by(() => {
+    const schedule = (profileQuery.current?.basalSchedules ?? []).find(
+      (b) => b.profileName === activeProfileName,
+    );
+    return (schedule?.entries ?? []).some(
+      (e) => typeof e.value === "number" && e.value > 0,
+    );
+  });
+  const reservoirUnits = $derived(realtimeStore.currentReservoir);
+  const reservoirBlocksBolus = $derived(
+    pumpEnabled &&
+      reservoirUnits != null &&
+      pendingBolusUnits > 0 &&
+      (reservoirUnits <= 0 || pendingBolusUnits > reservoirUnits),
+  );
 
   const wizardQuery = $derived(
     open && activeTab === "wizard"
@@ -166,7 +182,7 @@
   });
 
   const canSubmit = $derived.by(() => {
-    if (submitting || editingRatios) return false;
+    if (submitting || editingRatios || reservoirBlocksBolus) return false;
     if (activeTab === "wizard") return wizardCarbs > 0 || recommendedBolus > 0;
     if (activeTab === "carbs") return manualCarbs > 0;
     if (activeTab === "bolus") return manualBolus > 0;
@@ -188,6 +204,7 @@
     const meta = commonMeta();
 
     try {
+      const deliveredBolus = pendingBolusUnits;
       if (activeTab === "wizard") {
         if (wizardCarbs > 0 && recommendedBolus > 0) {
           await createEntry({
@@ -246,7 +263,12 @@
         toast.success(`Bolo (${manualBolus.toFixed(1)}U) registrato`);
       }
 
-      realtimeStore.noteTreatmentWrite();
+      if (pumpEnabled && deliveredBolus > 0 && reservoirUnits != null) {
+        realtimeStore.setCurrentReservoir(
+          Math.max(0, Math.round((reservoirUnits - deliveredBolus) * 10) / 10),
+        );
+      }
+      realtimeStore.treatmentRevision++;
       await realtimeStore.refreshCurrentTherapyState();
       confirmingBolus = false;
       open = false;
@@ -317,6 +339,19 @@
     </div>
 
     <div class="p-5 space-y-4">
+      {#if reservoirBlocksBolus && reservoirUnits != null}
+        <div class="flex items-start gap-2 rounded-xl border border-destructive/50 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive">
+          <TriangleAlert class="size-4 shrink-0 mt-0.5" />
+          <div>
+            {#if reservoirUnits <= 0}
+              <strong>Serbatoio pompa vuoto (0.0 U).</strong> Ricarica il serbatoio dalla sezione Pump prima di erogare boli.
+            {:else}
+              <strong>Insulina insufficiente nel serbatoio ({reservoirUnits.toFixed(1)} U residue).</strong> Ricarica il serbatoio dalla sezione Pump o riduci il bolo.
+            {/if}
+          </div>
+        </div>
+      {/if}
+
       {#if confirmingBolus}
         <!-- Safety Confirmation View -->
         <div class="rounded-2xl border-2 border-primary/40 bg-primary/5 p-5 text-center space-y-3">

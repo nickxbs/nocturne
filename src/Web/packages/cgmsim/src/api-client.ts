@@ -329,6 +329,27 @@ export class NocturneApiClient {
   }
 
   /**
+   * Fetches the estimated current pump reservoir level (in units), or null if unavailable.
+   */
+  async getReservoirEstimate(tenantSlug: string): Promise<{ found: boolean; units?: number } | null> {
+    try {
+      const res = await fetch(`${this.config.apiUrl}/api/v4/reservoir`, {
+        headers: await this.getHeaders(tenantSlug),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+
+      if (!res.ok) {
+        return null;
+      }
+
+      return await parseJson<{ found: boolean; units?: number }>(res);
+    } catch (err) {
+      console.warn(`[${tenantSlug}] Failed to fetch reservoir estimate:`, formatError(err));
+      return null;
+    }
+  }
+
+  /**
    * Fetches the most recent CGM sensor start or change timestamp (in Unix ms), if any.
    */
   async getLatestSensorTimestamp(tenantSlug: string): Promise<number | null> {

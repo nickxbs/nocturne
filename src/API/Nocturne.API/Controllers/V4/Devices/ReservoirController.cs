@@ -34,6 +34,7 @@ public class ReservoirController(IReservoirEstimationService estimation) : Contr
     [HttpGet]
     [RequireScope(Scope.DevicesRead)]
     [RemoteQuery]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     [ProducesResponseType(typeof(ReservoirEstimateResponse), StatusCodes.Status200OK)]
     public async Task<ActionResult<ReservoirEstimateResponse>> GetEstimate(CancellationToken ct = default)
     {

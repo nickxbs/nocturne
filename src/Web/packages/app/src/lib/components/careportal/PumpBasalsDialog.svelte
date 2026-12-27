@@ -3,6 +3,7 @@
   import { Button } from "#lib/components/ui/button/index.js";
   import { Input } from "#lib/components/ui/input/index.js";
   import { Label } from "#lib/components/ui/label/index.js";
+  import { Progress } from "#lib/components/ui/progress/index.js";
   import { Switch } from "#lib/components/ui/switch/index.js";
   import { ReservoirReportKind } from "#lib/api/index.js";
   import { createEntry } from "#lib/api/entries.remote.js";
@@ -73,6 +74,15 @@
   let reservoirCapacity = $state<100 | 200 | 300>(200);
   const displayReservoir = $derived(
     realtimeStore.currentReservoir ?? currentReservoir,
+  );
+  const reservoirPct = $derived.by(() => {
+    if (displayReservoir == null) return 0;
+    const denom = Math.max(reservoirCapacity, displayReservoir, 100);
+    return Math.min(100, Math.max(0, (displayReservoir / denom) * 100));
+  });
+  const isReservoirEmpty = $derived(displayReservoir != null && displayReservoir <= 0);
+  const isReservoirLow = $derived(
+    displayReservoir != null && displayReservoir > 0 && displayReservoir <= 20,
   );
 
   const activeProfileName = $derived.by(() => {
@@ -191,7 +201,7 @@
             app: meta.app,
           }).catch(() => null);
           if (snapshot?.reservoir != null) {
-            realtimeStore.currentReservoir = snapshot.reservoir;
+            realtimeStore.setCurrentReservoir(snapshot.reservoir);
           }
         }
         toast.success("Microinfusore attivato (Pump ON)");
@@ -228,8 +238,8 @@
         utcOffset: meta.utcOffset,
         app: meta.app,
       });
-      realtimeStore.currentReservoir = snapshot?.reservoir ?? reservoirCapacity;
-      realtimeStore.noteTreatmentWrite();
+      realtimeStore.setCurrentReservoir(snapshot?.reservoir ?? reservoirCapacity);
+      realtimeStore.treatmentRevision++;
       await realtimeStore.refreshCurrentTherapyState();
       toast.success(`Serbatoio ricaricato (${reservoirCapacity} U)`);
     } catch (err) {
@@ -578,19 +588,50 @@
         </div>
 
         <!-- 2. Reservoir (Serbatoio) -->
-        <div class="rounded-xl border bg-muted/20 p-3.5 space-y-2.5">
-          <div class="flex items-center justify-between">
+        <div
+          class="rounded-xl border p-3.5 space-y-2.5 {isReservoirEmpty
+            ? 'border-destructive/50 bg-destructive/5'
+            : isReservoirLow
+              ? 'border-amber-500/50 bg-amber-500/5'
+              : 'bg-muted/20'}"
+        >
+          <div class="flex items-center justify-between gap-2">
             <span class="text-xs font-semibold flex items-center gap-1.5">
-              <Droplet class="size-3.5 text-primary" />
+              <Droplet
+                class="size-3.5 {isReservoirEmpty
+                  ? 'text-destructive'
+                  : isReservoirLow
+                    ? 'text-amber-500'
+                    : 'text-sky-600 dark:text-sky-400'}"
+              />
               Serbatoio Insulina
             </span>
-            <span class="font-mono text-xs">
-              Livello attuale:
-              <strong>
+            <div class="flex items-center gap-1.5 font-mono text-xs">
+              <span class="text-muted-foreground">Residuo:</span>
+              <strong
+                class="tabular-nums {isReservoirEmpty
+                  ? 'text-destructive'
+                  : isReservoirLow
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : ''}"
+              >
                 {displayReservoir != null ? `${displayReservoir.toFixed(1)} U` : "N/D"}
               </strong>
-            </span>
+              {#if isReservoirEmpty}
+                <span class="rounded bg-destructive/15 px-1.5 py-0.5 text-[10px] font-bold text-destructive">
+                  VUOTO
+                </span>
+              {:else if isReservoirLow}
+                <span class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-600 dark:text-amber-400">
+                  BASSO
+                </span>
+              {/if}
+            </div>
           </div>
+
+          {#if displayReservoir != null}
+            <Progress value={reservoirPct} class="h-1.5" />
+          {/if}
 
           <div class="flex items-center justify-between gap-2">
             <div class="grid grid-cols-3 gap-1.5 flex-1">
@@ -600,7 +641,7 @@
                   onclick={() => (reservoirCapacity = cap)}
                   class="py-1.5 rounded-lg border text-xs font-mono transition-colors {reservoirCapacity ===
                   cap
-                    ? 'border-primary bg-primary/10 text-primary font-bold'
+                    ? 'border-sky-600 bg-sky-600/10 text-sky-700 dark:text-sky-300 font-bold'
                     : 'bg-background hover:bg-accent text-muted-foreground'}"
                 >
                   {cap} U
@@ -612,7 +653,7 @@
               type="button"
               variant="default"
               size="xs"
-              class="h-8 px-3 text-xs font-semibold shrink-0"
+              class="h-8 px-3 text-xs font-semibold shrink-0 bg-sky-600 hover:bg-sky-700 text-white border-transparent"
               disabled={savingReservoir}
               onclick={() => void handleRefillReservoir()}
             >

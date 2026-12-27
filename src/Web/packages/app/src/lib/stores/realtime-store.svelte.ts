@@ -294,6 +294,15 @@ export class RealtimeStore {
     void this.refreshCurrentTherapyState();
   }
 
+  /**
+   * Optimistically updates the displayed reservoir level after a local write (refill or bolus),
+   * superseding any older in-flight therapy-state read so it cannot overwrite the new value.
+   */
+  setCurrentReservoir(units: number | null): void {
+    this.therapyStateApplied = ++this.therapyStateStarted;
+    this.currentReservoir = units;
+  }
+
   /** V4 record types — used by dashboard and entry components */
   boluses = $state.raw<Bolus[]>([]);
   carbIntakes = $state.raw<CarbIntake[]>([]);
@@ -477,6 +486,8 @@ export class RealtimeStore {
         if (document.visibilityState !== 'visible') return;
         if (this.isDataStale()) {
           this.performBackfillIfNeeded(true);
+        } else {
+          void this.refreshCurrentTherapyState();
         }
       }, RealtimeStore.FOREGROUND_POLL_MS);
 
@@ -720,6 +731,7 @@ export class RealtimeStore {
       this.entries = [...this.entries, ...newEntries]
         .sort((a, b) => (b.mills || 0) - (a.mills || 0))
         .slice(0, 1000); // Keep last 1000 entries
+      void this.refreshCurrentTherapyState();
     }
   }
 
@@ -737,6 +749,7 @@ export class RealtimeStore {
     switch (event.recordType) {
       case "bolus":
         this.boluses = apply<Bolus>(this.boluses, CARE_RECORD_CAP);
+        void this.refreshCurrentTherapyState();
         break;
       case "carbIntake":
         this.carbIntakes = apply<CarbIntake>(this.carbIntakes, CARE_RECORD_CAP);
@@ -750,6 +763,7 @@ export class RealtimeStore {
       case "deviceEvent":
         this.deviceEvents = apply<DeviceEvent>(this.deviceEvents, CARE_RECORD_CAP);
         this.scheduleLegacyFallbacksRefresh();
+        void this.refreshCurrentTherapyState();
         break;
       case "apsSnapshot":
         this.apsSnapshots = apply<ApsSnapshot>(this.apsSnapshots, APS_SNAPSHOT_CAP);
@@ -814,6 +828,7 @@ export class RealtimeStore {
       this.entries = [...additions.reverse(), ...this.entries]
         .sort((a, b) => (b.mills || 0) - (a.mills || 0))
         .slice(0, 1000);
+      void this.refreshCurrentTherapyState();
     }
   }
 
@@ -1337,10 +1352,16 @@ export class RealtimeStore {
     }, RealtimeStore.DECOMPOSITION_REFRESH_MS);
   }
 
+  private therapyStateStarted = 0;
+  private therapyStateApplied = 0;
+
   /** Re-read the pump reservoir and chart thresholds from the current therapy state. */
   async refreshCurrentTherapyState(): Promise<void> {
+    const read = ++this.therapyStateStarted;
     try {
       const therapyState = await currentTherapyStateClient().getCurrentTherapyState();
+      if (read <= this.therapyStateApplied) return;
+      this.therapyStateApplied = read;
       this.currentReservoir = therapyState?.reservoir ?? null;
       this.currentLinkBatteryVoltage = therapyState?.linkBatteryVoltage ?? null;
       this.chartThresholds = therapyState?.thresholds ?? null;

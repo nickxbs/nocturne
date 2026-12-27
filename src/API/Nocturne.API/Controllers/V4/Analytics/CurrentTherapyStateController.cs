@@ -55,6 +55,7 @@ public class CurrentTherapyStateController : ControllerBase
     [HttpGet]
     [RemoteQuery]
     [RequireScope(Scope.GlucoseRead, Scope.DevicesRead, Scope.TherapyRead)]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     [ProducesResponseType(typeof(CurrentTherapyStateResponse), StatusCodes.Status200OK)]
     public async Task<ActionResult<CurrentTherapyStateResponse>> GetCurrentTherapyState(
         CancellationToken cancellationToken = default)

@@ -373,14 +373,33 @@
         <Button
           variant="default"
           size="xs"
-          class="h-8 @lg:h-7 w-full @lg:w-auto gap-1 text-xs font-semibold justify-center bg-sky-600 hover:bg-sky-700 text-white border-transparent shadow-xs"
+          class="h-8 @lg:h-7 w-full @lg:w-auto gap-1 text-xs font-semibold justify-center text-white border-transparent shadow-xs {pumpEnabled &&
+          realtimeStore.currentReservoir != null &&
+          realtimeStore.currentReservoir <= 0
+            ? 'bg-destructive hover:bg-destructive/90'
+            : pumpEnabled &&
+                realtimeStore.currentReservoir != null &&
+                realtimeStore.currentReservoir <= 20
+              ? 'bg-orange-600 hover:bg-orange-700'
+              : 'bg-sky-600 hover:bg-sky-700'}"
           onclick={openPumpBasalsDialog}
           aria-label={pumpEnabled ? "Open Pump" : "Open Basal"}
-          title={pumpEnabled ? "Pump" : "Basal"}
+          title={pumpEnabled
+            ? realtimeStore.currentReservoir != null
+              ? `Pump (${realtimeStore.currentReservoir.toFixed(1)} U)`
+              : "Pump"
+            : "Basal"}
           data-testid="open-pump-basals-btn"
         >
           <Syringe class="size-3 shrink-0" />
-          <span class="truncate">{pumpEnabled ? "Pump" : "Basal"}</span>
+          <span class="truncate">
+            {#if pumpEnabled}
+              Pump{#if realtimeStore.currentReservoir != null}
+                · {realtimeStore.currentReservoir.toFixed(0)}U{/if}
+            {:else}
+              Basal
+            {/if}
+          </span>
         </Button>
 
         <Button

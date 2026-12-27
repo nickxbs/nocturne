@@ -74,6 +74,16 @@ async function main() {
           // Fetch basal schedule from therapy profile if available (for pump mode)
           const therapy = await apiClient.getTherapyParameters(tenant.slug, now);
           const basalProfile = therapy?.basalProfile ?? [];
+          const reservoirEstimate =
+            basalProfile.length > 0
+              ? await apiClient.getReservoirEstimate(tenant.slug)
+              : null;
+          const isReservoirEmpty =
+            basalProfile.length > 0 &&
+            reservoirEstimate?.found === true &&
+            typeof reservoirEstimate.units === "number" &&
+            reservoirEstimate.units <= 0;
+          const effectiveBasalProfile = isReservoirEmpty ? [] : basalProfile;
 
           // CGMSIM parameters are independent from therapy profile
           const effectiveParams = {
@@ -157,8 +167,12 @@ async function main() {
             const scheduleSummary = basalProfile
               .map((b) => `${String(b.hour).padStart(2, "0")}:00=${b.rate}U/h`)
               .join(", ");
+            const reservoirSummary =
+              reservoirEstimate?.found && typeof reservoirEstimate.units === "number"
+                ? ` | Reservoir: ${reservoirEstimate.units.toFixed(1)}U${isReservoirEmpty ? " (EMPTY - basal suspended!)" : ""}`
+                : "";
             console.log(
-              `  │ Pump / Basal:      ENABLED (Pump mode, ${basalProfile.length} segments: ${scheduleSummary})`
+              `  │ Pump / Basal:      ${isReservoirEmpty ? "SUSPENDED (EMPTY RESERVOIR)" : "ENABLED"} (Pump mode, ${basalProfile.length} segments: ${scheduleSummary})${reservoirSummary}`
             );
           } else {
             const basalNotes = treatments
@@ -241,7 +255,7 @@ async function main() {
             effectiveParams,
             treatments,
             currentEntry,
-            basalProfile,
+            effectiveBasalProfile,
             { debug: config.debug, logger: customLogger, noise: currentNoise }
           );
 
