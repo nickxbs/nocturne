@@ -95,6 +95,11 @@
     const def = settings.find((s) => s.isDefault) ?? settings[0];
     return def?.profileName ?? "Default";
   });
+  const hasProfile = $derived((profileSummary?.therapySettings?.length ?? 0) > 0);
+  const profileOrigin = $derived(
+    (profileSummary?.origins ?? []).find((o) => o.profileName === activeProfileName),
+  );
+  const isProfileReadOnly = $derived(hasProfile && profileOrigin?.isEditable === false);
 
   const activeBasalScheduleEntries = $derived.by(() => {
     const schedule = (profileSummary?.basalSchedules ?? []).find(
@@ -200,7 +205,7 @@
   }
 
   async function setPumpActiveState(nextEnabled: boolean) {
-    if (togglingPump || submitting) return;
+    if (togglingPump || submitting || isProfileReadOnly) return;
     togglingPump = true;
     pumpEnabled = nextEnabled;
 
@@ -268,7 +273,7 @@
   }
 
   async function handlePrimarySave() {
-    if (submitting) return;
+    if (submitting || (pumpEnabled && isProfileReadOnly)) return;
     submitting = true;
     const meta = commonMeta();
 
@@ -357,7 +362,7 @@
         <Switch
           id="pump-enabled-switch"
           checked={pumpEnabled}
-          disabled={togglingPump}
+          disabled={togglingPump || isProfileReadOnly}
           onCheckedChange={(checked) => void setPumpActiveState(checked)}
         />
       </div>
@@ -365,6 +370,11 @@
 
     <!-- 2. BODY CONTENT -->
     <div class="p-5 space-y-4 max-h-[78vh] overflow-y-auto">
+      {#if isProfileReadOnly}
+        <div class="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-300">
+          Profilo terapia sincronizzato{profileOrigin?.sourceName ? ` (${profileOrigin.sourceName})` : ""}: le impostazioni Pump/Basali sono in sola lettura qui.
+        </div>
+      {/if}
       {#if !pumpEnabled}
         <!-- ============================================== -->
         <!-- PUMP OFF: 4 BASALI + QTA DA EROGARE            -->
@@ -692,7 +702,7 @@
 
       <Button
         type="button"
-        disabled={submitting}
+        disabled={submitting || (pumpEnabled && isProfileReadOnly)}
         onclick={() => void handlePrimarySave()}
         class="min-w-44"
       >

@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore;
 using OpenApi.Remote.Attributes;
 using Nocturne.API.Attributes;
 using Nocturne.API.Controllers.V4.Base;
+using Nocturne.API.Services.Profiles;
 using Nocturne.Core.Contracts.Entries;
 using Nocturne.Core.Contracts.Glucose;
 using Nocturne.Core.Contracts.Health;
@@ -42,6 +43,7 @@ public class CgmSimController : ControllerBase, IWriteScopedController
     private readonly IPatientRecordRepository _patientRecordRepository;
     private readonly IBodyWeightService _bodyWeightService;
     private readonly IPumpSnapshotRepository? _pumpSnapshotRepository;
+    private readonly IHandEnteredProfiles? _handEnteredProfiles;
 
     public CgmSimController(
         INocturneDbContextFactory contextFactory,
@@ -57,7 +59,8 @@ public class CgmSimController : ControllerBase, IWriteScopedController
         ICarbRatioResolver carbRatioResolver,
         IPatientRecordRepository patientRecordRepository,
         IBodyWeightService bodyWeightService,
-        IPumpSnapshotRepository? pumpSnapshotRepository = null)
+        IPumpSnapshotRepository? pumpSnapshotRepository = null,
+        IHandEnteredProfiles? handEnteredProfiles = null)
     {
         _contextFactory = contextFactory;
         _entryService = entryService;
@@ -73,6 +76,7 @@ public class CgmSimController : ControllerBase, IWriteScopedController
         _patientRecordRepository = patientRecordRepository;
         _bodyWeightService = bodyWeightService;
         _pumpSnapshotRepository = pumpSnapshotRepository;
+        _handEnteredProfiles = handEnteredProfiles;
     }
 
     [HttpGet("subject")]
@@ -290,6 +294,51 @@ public class CgmSimController : ControllerBase, IWriteScopedController
         entity.IsInitialized = true;
 
         await db.SaveChangesAsync(ct);
+
+        // Seed a hand-entered Default profile when the tenant has none yet so all subsequent
+        // UI edits flow through ProfileController.EditProfile without 409 origin refusals.
+        if (_handEnteredProfiles is not null && !await db.TherapySettings.AnyAsync(ct))
+        {
+            var initialSchedules = new ProfileSchedules(
+                Basal: null,
+                CarbRatio:
+                [
+                    new Nocturne.Core.Models.V4.ScheduleEntry
+                    {
+                        Time = "00:00",
+                        TimeAsSeconds = 0,
+                        Value = entity.Cr,
+                    }
+                ],
+                Sensitivity:
+                [
+                    new Nocturne.Core.Models.V4.ScheduleEntry
+                    {
+                        Time = "00:00",
+                        TimeAsSeconds = 0,
+                        Value = entity.Isf,
+                    }
+                ],
+                TargetRange:
+                [
+                    new Nocturne.Core.Models.V4.TargetRangeEntry
+                    {
+                        Time = "00:00",
+                        TimeAsSeconds = 0,
+                        Low = 70.0,
+                        High = 180.0,
+                    }
+                ]);
+
+            try
+            {
+                await _handEnteredProfiles.EnterFirstAsync(initialSchedules, patient.Timezone, ct);
+            }
+            catch (ConflictRefusedException)
+            {
+                // Another request created the tenant's first profile concurrently.
+            }
+        }
 
         var subject = await ResolveEffectiveSubjectAsync(entity, ct);
 

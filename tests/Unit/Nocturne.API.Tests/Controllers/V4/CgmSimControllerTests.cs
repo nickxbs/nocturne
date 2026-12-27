@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Moq;
 using Nocturne.API.Controllers.V4.CgmSim;
+using Nocturne.API.Services.Profiles;
 using Nocturne.Core.Contracts.Entries;
 using Nocturne.Core.Contracts.Glucose;
 using Nocturne.Core.Contracts.Health;
@@ -374,6 +375,37 @@ public class CgmSimControllerTests
         preview.RecommendedBolus.Should().Be(5.5);
     }
 
+    [Fact]
+    public async Task Initialize_WhenNoTherapyProfileExists_CreatesHandEnteredDefaultProfile()
+    {
+        var handEnteredMock = new Mock<IHandEnteredProfiles>();
+        ProfileSchedules? capturedSchedules = null;
+        handEnteredMock
+            .Setup(h => h.EnterFirstAsync(It.IsAny<ProfileSchedules>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Callback<ProfileSchedules, string?, CancellationToken>((s, _, _) => capturedSchedules = s)
+            .ReturnsAsync(new TherapySettings { ProfileName = "Default" });
+
+        var (controller, _) = NewController(handEnteredProfiles: handEnteredMock.Object);
+
+        var request = new CgmSimInitializeRequest
+        {
+            Subject = new CgmSimSubject { Sex = "male", Weight = 70.0, Age = 30 },
+            Parameters = new CgmSimParameters { Isf = 45.0, Cr = 12.0, Dia = 6.0, CarbsAbsTime = 360, InsulinPeak = 75 },
+        };
+
+        var result = await controller.Initialize(request, CancellationToken.None);
+
+        result.Result.Should().BeOfType<OkObjectResult>();
+        handEnteredMock.Verify(
+            h => h.EnterFirstAsync(It.IsAny<ProfileSchedules>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()),
+            Times.Once);
+        capturedSchedules.Should().NotBeNull();
+        capturedSchedules!.Basal.Should().BeNull();
+        capturedSchedules.CarbRatio.Should().ContainSingle(e => e.Time == "00:00" && e.Value == 12.0);
+        capturedSchedules.Sensitivity.Should().ContainSingle(e => e.Time == "00:00" && e.Value == 45.0);
+        capturedSchedules.TargetRange.Should().ContainSingle(e => e.Time == "00:00" && e.Low == 70.0 && e.High == 180.0);
+    }
+
     private static (CgmSimController Controller, DbContextOptions<NocturneDbContext> Options) NewController(
         IEntryService? entryService = null,
         IIobCalculator? iobCalculator = null,
@@ -383,7 +415,8 @@ public class CgmSimControllerTests
         ICarbIntakeRepository? carbIntakeRepository = null,
         ITargetRangeResolver? targetRangeResolver = null,
         IPatientRecordRepository? patientRecordRepository = null,
-        IBodyWeightService? bodyWeightService = null)
+        IBodyWeightService? bodyWeightService = null,
+        IHandEnteredProfiles? handEnteredProfiles = null)
     {
         var options = new DbContextOptionsBuilder<NocturneDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString())
@@ -497,7 +530,8 @@ public class CgmSimControllerTests
             sensitivityMock.Object,
             carbRatioMock.Object,
             patientRecordRepository ?? patientRecordMock.Object,
-            bodyWeightService ?? bodyWeightMock.Object);
+            bodyWeightService ?? bodyWeightMock.Object,
+            handEnteredProfiles: handEnteredProfiles);
 
         return (controller, options);
     }

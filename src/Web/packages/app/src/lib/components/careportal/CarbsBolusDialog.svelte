@@ -64,6 +64,11 @@
     const def = settings.find((s) => s.isDefault) ?? settings[0];
     return def?.profileName ?? "Default";
   });
+  const hasProfile = $derived((profileQuery.current?.therapySettings?.length ?? 0) > 0);
+  const profileOrigin = $derived(
+    (profileQuery.current?.origins ?? []).find((o) => o.profileName === activeProfileName),
+  );
+  const isProfileReadOnly = $derived(hasProfile && profileOrigin?.isEditable === false);
   const pumpEnabled = $derived.by(() => {
     const schedule = (profileQuery.current?.basalSchedules ?? []).find(
       (b) => b.profileName === activeProfileName,
@@ -98,12 +103,14 @@
   });
 
   function openRatiosEditor() {
+    if (isProfileReadOnly) return;
     draftCr = String(wizardPreview?.cr ?? 10);
     draftIsf = String(wizardPreview?.isf ?? 50);
     editingRatios = true;
   }
 
   async function saveWizardRatios() {
+    if (isProfileReadOnly) return;
     const crVal = Number(draftCr);
     const isfVal = Number(draftIsf);
     if (!draftCr || Number.isNaN(crVal) || crVal < 0.1 || crVal > 200) {
@@ -564,16 +571,22 @@
                   <strong>{wizardPreview?.isf ?? 50}</strong> mg/dL/U
                 </span>
               </div>
-              <Button
-                type="button"
-                variant="default"
-                size="xs"
-                class="h-7 gap-1 text-xs font-semibold"
-                onclick={openRatiosEditor}
-              >
-                <SlidersHorizontal class="size-3" />
-                <span>CR / ISF</span>
-              </Button>
+              {#if isProfileReadOnly}
+                <span class="text-[11px] text-muted-foreground">
+                  Sola lettura{profileOrigin?.sourceName ? ` (${profileOrigin.sourceName})` : ""}
+                </span>
+              {:else}
+                <Button
+                  type="button"
+                  variant="default"
+                  size="xs"
+                  class="h-7 gap-1 text-xs font-semibold"
+                  onclick={openRatiosEditor}
+                >
+                  <SlidersHorizontal class="size-3" />
+                  <span>CR / ISF</span>
+                </Button>
+              {/if}
             </div>
           {/if}
 
