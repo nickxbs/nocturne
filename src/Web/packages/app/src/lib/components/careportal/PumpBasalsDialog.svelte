@@ -700,9 +700,10 @@
         Chiudi
       </Button>
 
+      {#if !(pumpEnabled && isProfileReadOnly)}
       <Button
         type="button"
-        disabled={submitting || (pumpEnabled && isProfileReadOnly)}
+        disabled={submitting}
         onclick={() => void handlePrimarySave()}
         class="min-w-44"
       >
@@ -717,6 +718,7 @@
           Eroga {selectedBasalDrug} {basalMdiUnits} U
         {/if}
       </Button>
+      {/if}
     </Dialog.Footer>
   </Dialog.Content>
 </Dialog.Root>

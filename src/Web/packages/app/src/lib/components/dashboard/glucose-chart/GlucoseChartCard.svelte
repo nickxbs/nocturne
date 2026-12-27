@@ -323,12 +323,24 @@
   }
 
   const profileSummaryQuery = getProfileSummary(undefined);
+  const activeProfileName = $derived.by(() => {
+    const summary = profileSummaryQuery.current;
+    if (summary?.defaultProfileName) return summary.defaultProfileName;
+    const settings = summary?.therapySettings ?? [];
+    const def = settings.find((s) => s.isDefault) ?? settings[0];
+    return def?.profileName ?? "Default";
+  });
+  const showCareportalActions = $derived.by(() => {
+    const summary = profileSummaryQuery.current;
+    if (!summary) return false;
+    const hasProfile = (summary.therapySettings?.length ?? 0) > 0;
+    if (!hasProfile) return true;
+    const origin = (summary.origins ?? []).find((o) => o.profileName === activeProfileName);
+    return origin?.isEditable !== false;
+  });
   const pumpEnabled = $derived.by(() => {
     const summary = profileSummaryQuery.current;
     if (!summary) return true;
-    const settings = summary.therapySettings ?? [];
-    const def = settings.find((s) => s.isDefault) ?? settings[0];
-    const activeProfileName = def?.profileName ?? "Default";
     const schedule = (summary.basalSchedules ?? []).find(
       (b) => b.profileName === activeProfileName,
     );
@@ -417,6 +429,7 @@
         </div>
       </div>
 
+      {#if showCareportalActions}
       <div class="grid grid-cols-3 @lg:flex @lg:items-center gap-1.5 print:hidden">
         <Button
           variant="default"
@@ -476,6 +489,7 @@
           <span class="truncate">CGM Sensor</span>
         </Button>
       </div>
+      {/if}
     </CardHeader>
   {/if}
 
